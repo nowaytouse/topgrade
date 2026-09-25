@@ -1,0 +1,85 @@
+class JpegXl < Formula
+  desc "JPEG XL reference implementation - upstream HEAD"
+  homepage "https://jpeg.org/jpegxl/index.html"
+  license "BSD-3-Clause"
+
+  head "https://github.com/libjxl/libjxl.git", branch: "main"
+
+  depends_on "asciidoc" => :build
+  depends_on "cmake" => :build
+  depends_on "docbook-xsl" => :build
+  depends_on "pkgconf" => [:build, :test]
+  depends_on "sphinx-doc" => :build
+
+  depends_on "brotli"
+  depends_on "giflib"
+  depends_on "highway"
+  depends_on "imath"
+  depends_on "jpeg-turbo"
+  depends_on "libavif"
+  depends_on "libpng"
+  depends_on "little-cms2"
+  depends_on "openexr"
+  depends_on "webp"
+
+  uses_from_macos "libxml2" => :build
+  uses_from_macos "libxslt" => :build
+
+  def install
+    ENV.append_path "XML_CATALOG_FILES", etc/"xml/catalog"
+
+    args = %W[
+      -DBUILD_SHARED_LIBS=ON
+      -DCMAKE_BUILD_TYPE=Release
+
+      -DJPEGXL_ENABLE_BENCHMARK=ON
+      -DJPEGXL_ENABLE_BOXES=ON
+      -DJPEGXL_ENABLE_DOXYGEN=ON
+      -DJPEGXL_ENABLE_EXAMPLES=ON
+      -DJPEGXL_ENABLE_HWY_NEON=ON
+      -DJPEGXL_ENABLE_JNI=ON
+      -DJPEGXL_ENABLE_MANPAGES=ON
+      -DJPEGXL_ENABLE_OPENEXR=ON
+      -DJPEGXL_ENABLE_SJPEG=ON
+      -DJPEGXL_ENABLE_SKCMS=ON
+      -DJPEGXL_ENABLE_TOOLS=ON
+      -DJPEGXL_ENABLE_TRANSCODE_JPEG=ON
+      -DJPEGXL_ENABLE_VIEWERS=OFF
+
+      -DJPEGXL_FORCE_SYSTEM_BROTLI=ON
+      -DJPEGXL_FORCE_SYSTEM_GTEST=OFF
+      -DJPEGXL_FORCE_SYSTEM_HWY=ON
+      -DJPEGXL_FORCE_SYSTEM_LCMS2=ON
+
+      -DJPEGXL_STATIC=OFF
+      -DCMAKE_INSTALL_RPATH=#{rpath}
+    ]
+
+    system "cmake", "-S", ".", "-B", "build", *args, *std_cmake_args
+    system "cmake", "--build", "build", "--parallel", ENV.make_jobs
+    system "cmake", "--install", "build"
+
+    inreplace (lib/"pkgconfig").glob("*.pc"), prefix, opt_prefix
+  end
+
+  test do
+    system bin/"cjxl", test_fixtures("test.jpg"), "test.jxl"
+    assert_path_exists testpath/"test.jxl"
+
+    (testpath/"jxl_test.c").write <<~C
+      #include <jxl/encode.h>
+      #include <stdlib.h>
+
+      int main(void) {
+        JxlEncoder *enc = JxlEncoderCreate(NULL);
+        if (enc == NULL) return EXIT_FAILURE;
+        JxlEncoderDestroy(enc);
+        return EXIT_SUCCESS;
+      }
+    C
+
+    flags = shell_output("pkgconf --cflags --libs libjxl").chomp.split
+    system ENV.cc, "jxl_test.c", *flags, "-o", "jxl_test"
+    system "./jxl_test"
+  end
+end
