@@ -33,16 +33,21 @@ class Gpac < Formula
   depends_on "libx11"
   depends_on "libxext"
   depends_on "openjpeg"
-  depends_on "openssl@3"
   depends_on "sdl2-compat"
   depends_on "theora"
   depends_on "xz"
 
   on_macos do
+    depends_on "jack"
+    depends_on "libcaca"
+    depends_on "libnghttp3"
     depends_on "libogg"
+    depends_on "openssl@4"
+    depends_on "xvid"
   end
 
   on_linux do
+    depends_on "openssl@3"
     depends_on "alsa-lib"
     depends_on "libxv"
     depends_on "pulseaudio"
