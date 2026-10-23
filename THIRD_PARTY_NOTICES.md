@@ -1,6 +1,6 @@
 # Third-party notices
 
-LTSC Studio is an independent MIT-licensed Rust application. Selected registry behavior is mapped from the following MIT projects, with the original copyright and full license notices preserved in this distribution.
+DevEnv Studio is an independent MIT-licensed Rust application. Selected registry behavior is mapped from the following MIT projects, with the original copyright and full license notices preserved in this distribution.
 
 | Project | Reviewed revision | License copy |
 | --- | --- | --- |
@@ -8,13 +8,13 @@ LTSC Studio is an independent MIT-licensed Rust application. Selected registry b
 | [farag2/Sophia-Script-for-Windows](https://github.com/farag2/Sophia-Script-for-Windows) | `eeef532fc5f37129fe77ee58342f112f3bb71d39` | [Sophia MIT](third-party/sophia-script-LICENSE) |
 | [Raphire/Win11Debloat](https://github.com/Raphire/Win11Debloat) | `a2d63c7c1b9c7cb6554d4fce3aa7f377567f7f9e` | [Win11Debloat MIT](third-party/win11debloat-LICENSE) |
 
-The application does not download or execute upstream scripts. Per-action evidence and intentionally narrower behavior are documented in [INTEGRATIONS.md](docs/INTEGRATIONS.md). All selected original mapping and notice information remains attributed to its respective author.
+The registry integration does not download or execute WinUtil, Sophia Script or Win11Debloat scripts. Per-action evidence and intentionally narrower behavior are documented in [INTEGRATIONS.md](docs/INTEGRATIONS.md). The merged deployment engine can invoke reviewed package providers and installers when explicitly selected. All selected original mapping and notice information remains attributed to its respective author.
 
-[LTSC_Tools_Backup](https://github.com/nowaytouse/LTSC_Tools_Backup) is a design predecessor. No code or personal inventory files from that repository have been copied. Its previous Windows-only GUI constraints do not apply to this newly requested cross-platform project.
+[LTSC_Tools_Backup](https://github.com/nowaytouse/LTSC_Tools_Backup/tree/a8523abbe08147b4d5de8746f26d99d056057ab0) is the owner's predecessor project. With the owner's explicit permission, seven Rust backend modules are adapted into the internal `studio-legacy` crate, and its visual layout informs the native GUI. Its reviewed main history is retained in DevEnv Studio; ongoing maintenance moves to this application. The predecessor has no standalone license declaration and is not represented as a third-party MIT dependency. Bundled fonts, personal inventory, skills and plugins are not imported or relicensed. Its previous Windows-only GUI constraints do not apply to this cross-platform project. See [LEGACY_MERGE.md](docs/LEGACY_MERGE.md) for provenance and execution boundaries.
 
 ## Development-environment integrations
 
-The following projects supply documented native formats, command contracts or design references. LTSC Studio invokes supported tools already present on the user's machine; it does not bundle their executables or copy their source code. These references do not imply that every upstream feature is integrated.
+The following projects supply documented native formats, command contracts or design references. DevEnv Studio invokes supported tools already present on the user's machine; it does not bundle their executables or copy their source code. These references do not imply that every upstream feature is integrated.
 
 | Project | Reviewed revision | Upstream license | Integration |
 | --- | --- | --- | --- |

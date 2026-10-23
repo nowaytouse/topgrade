@@ -1,4 +1,28 @@
-# LTSC Studio — design record
+# DevEnv Studio — design record
+
+## Unreleased — legacy engine consolidation
+
+Seven owner-authorized Rust backend modules from LTSC_Tools_Backup are adapted into studio-legacy. Extended deployment is a page of the same GUI and uses the root worker, cancellation flag and the same Windows mutation.lock as modern registry/power workflows. It introduces no second executable, window, UAC identity or independent maintenance project. Cross-platform parsing/review is separated from a supported-Windows-only execute boundary; a canonical reviewed configuration is checked again before mutation.
+
+Compatibility configuration retains the legacy provider matrix and explicit domains without silently translating unknown fields into trusted catalog tasks. Default scopes are off; invalid target/scope combinations fail review. Old generated block markers and journal locations stay distinct from authenticated modern journals. File originals, request, bounded event log and terminal report are retained locally before reporting success. Unaudited resource bundles, embedded fonts, personal inventories and unauthenticated command-journal replay are excluded from the runtime; original source history remains traceable. See LEGACY_MERGE.md for retirement and preservation details.
+
+## Unreleased — native GUI hierarchy
+
+The owner's LTSC_Tools_Backup GUI at a8523abbe08147b4d5de8746f26d99d056057ab0 supplies visual reference for layered surfaces, selection markers and card spacing. The current implementation adapts those ideas to both appearance modes and all five accent colors, without importing its font assets, execution logic or fixed-width log sidebar. The palette distinguishes canvas, navigation and working surfaces; accent is reserved for selection, focus and primary actions. System fonts remain in use.
+
+Application tools stay in a fixed navigation footer while workspace pages scroll independently. Windows selection controls only occupy Windows-related workspaces. The environment landing page groups inventory, Rust and Homebrew work into separate surfaces, with secondary detail expandable; confirmation, scope, result and failure states continue to use the existing backend state. Settings retain explicit saving, safe cancellation of unsaved previews and corrupt-file protection. No new dependency, schema or mutation pathway is introduced by these layout changes.
+
+## Unreleased — DevEnv Studio identity and release cadence
+
+DevEnv Studio is the current macOS/Windows development-environment product name, with `devenv-studio` as its canonical package/command and nowaytouse/devenv-studio as its repository. The old `ltsc-studio` command remains a wrapper around the same implementation. Product branding is separate from compatibility identity: the existing LTSC Studio data directory, io.github.nowaytouse.ltsc-studio bundle identity, profile schemas, task IDs and authenticated history stay stable. This preserves existing preferences, network profiles and recovery keys without moving user data.
+
+The package baseline stays at 0.10.0. Changes accumulate under Unreleased rather than incrementing with each conversation or feature commit. A reviewed release checkpoint determines the next semantic pre-1.0 milestone or patch; local builds are distinguished by their source commit. Tags, release publishing and historical version records are not rewritten by a rename. See RELEASING.md for the policy. The numbered sections below remain historical design records.
+
+## 0.10 application-scoped developer networking
+
+The GUI keeps a separate validated network draft and active profile. Activation preserves exact prior bytes, records the reviewed request under a cooperative file lock, replaces only the application profile and verifies readback before success. Imports never activate automatically. Network-aware deployment workers clone and scope the active profile for their whole lifetime; registry recovery and read-only inventory remain independent.
+
+The process adapter applies validated source arguments before the package delimiter and proxy environment after provider isolation. npm/pip fixed sources are explicitly rewritten; custom Cargo sparse mirrors use source replacement; uv receives a default index. Existing TLS, no-script, wheel-only, install-scope and result checks remain. Homebrew/rustup/Windows deployment evidence records network.json before mutations. Native exports create new files and cannot claim to control inherited global tool config, SSH, OS proxy or DNS. No new external dependency was added.
 
 ## 0.9 channel-aware redeployment
 

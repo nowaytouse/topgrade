@@ -48,15 +48,28 @@ impl Studio {
         });
         settings_section(ui, tx("外观", "Appearance"), |ui| {
             ui.horizontal_wrapped(|ui| {
-                ui.label(tx("主题", "Theme"));
                 for (value, zh, en) in [
                     (Appearance::System, "跟随系统", "System"),
                     (Appearance::Light, "浅色", "Light"),
                     (Appearance::Dark, "深色", "Dark"),
                 ] {
-                    ui.radio_value(&mut self.preferences.appearance, value, tx(zh, en));
+                    ui.vertical(|ui| {
+                        ui.set_width(136.0);
+                        appearance_preview(ui, value, self.preferences.accent);
+                        if ui
+                            .add_sized(
+                                [136.0, 32.0],
+                                egui::Button::new(tx(zh, en))
+                                    .selected(self.preferences.appearance == value),
+                            )
+                            .clicked()
+                        {
+                            self.preferences.appearance = value;
+                        }
+                    });
                 }
             });
+            ui.add_space(8.0);
             ui.label(tx("强调色", "Accent color"));
             ui.horizontal_wrapped(|ui| {
                 for (value, zh, en) in [
@@ -69,20 +82,27 @@ impl Studio {
                     let selected = self.preferences.accent == value;
                     let swatch =
                         theme::Palette::for_theme(ui.ctx().theme() == egui::Theme::Dark, value);
-                    let label = format!("{} {}", if selected { "●" } else { "○" }, tx(zh, en));
+                    let label = format!("{}{}", tx(zh, en), if selected { " ✓" } else { "" });
                     if ui
                         .add(
-                            egui::Button::new(RichText::new(label).color(if selected {
-                                swatch.on_accent
-                            } else {
-                                palette().ink
-                            }))
+                            egui::Button::new((
+                                RichText::new("●").color(swatch.accent),
+                                RichText::new(label).color(palette().ink),
+                            ))
+                            .selected(selected)
                             .fill(if selected {
-                                swatch.accent
+                                swatch.wash
                             } else {
-                                palette().surface
+                                palette().canvas
                             })
-                            .stroke(Stroke::new(1.0, swatch.accent)),
+                            .stroke(Stroke::new(
+                                1.0,
+                                if selected {
+                                    swatch.accent
+                                } else {
+                                    palette().line
+                                },
+                            )),
                         )
                         .clicked()
                     {
@@ -155,13 +175,19 @@ impl Studio {
                 self.preferences = Preferences::default();
             }
             ui.label(
-                RichText::new(if self.preferences == self.saved_preferences {
+                RichText::new(if self.preferences_error.is_some() {
+                    tx("设置文件不可用", "Preferences unavailable")
+                } else if self.preferences == self.saved_preferences {
                     tx("已保存", "Saved")
                 } else {
                     tx("有未保存的界面设置", "Unsaved interface settings")
                 })
                 .size(12.0)
-                .color(palette().muted),
+                .color(if self.preferences_error.is_some() {
+                    palette().danger
+                } else {
+                    palette().muted
+                }),
             );
         });
         if let Some(error) = &self.preferences_error {
@@ -509,6 +535,14 @@ impl Studio {
                 ui.label(tx("Windows 备份在迁移页按可信身份映射；筛选和分页保留勾选。Windows 配置使用原有方案和提供程序，WinGet 导出仅含所选 WinGet 软件；其他工具继续使用应用档案。", "Windows backups map trusted identities on the review page; filtering and paging preserve checks. Windows configuration uses the existing workspace and providers. WinGet export contains only selected WinGet applications; other tools remain in app profiles."));
             },
         );
+        settings_section(
+            ui,
+            tx("开发网络环境", "Developer network environment"),
+            |ui| {
+                ui.label(tx("网络页保存本应用部署使用的继承、直连或明确 HTTP 代理与 npm/Python/Cargo 软件源。先审核草稿并启用，后续适用任务才会使用；每次任务固定一份配置。原值可从历史 before.json 重新载入并审核恢复。", "The network page saves inherited, direct or explicit HTTP proxy and npm/Python/Cargo package sources for this app. Review and activate the draft before supported tasks use it; each task pins one profile. Restore prior values by loading and reviewing before.json from history."));
+                ui.label(tx("可导出 Git/Cargo/npm/Pip/uv 原生配置新文件；不覆盖全局文件，不修改系统代理、DNS、VPN、WinGet、DISM、VS Code 或 SSH，也不自动测试连接。自定义源需自行审核服务方。", "Export new native Git/Cargo/npm/Pip/uv configuration files. Global files, system proxy, DNS, VPN, WinGet, DISM, VS Code and SSH are not changed, and connectivity is not automatically tested. Review custom source operators."));
+            },
+        );
         settings_section(ui, tx("开始使用", "Get started"), |ui| {
             for (zh, en) in [
                 (
@@ -573,11 +607,16 @@ impl Studio {
     pub(super) fn about_page(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             logo(ui, 34.0);
-            ui.heading("LTSC Studio");
+            ui.heading("DevEnv Studio");
         });
-        property(ui, tx("版本", "Version"), env!("CARGO_PKG_VERSION"));
+        property(
+            ui,
+            tx("开发基线", "Development baseline"),
+            env!("CARGO_PKG_VERSION"),
+        );
+        ui.label(tx("当前为开发构建；改进先累计到 Unreleased，版本号在发布检查点确定。", "This is a development build. Changes accumulate in Unreleased; version numbers are chosen at release checkpoints."));
         property(ui, tx("许可证", "License"), env!("CARGO_PKG_LICENSE"));
-        ui.label(tx("为 Windows LTSC 提供可检查、可导出的显式工作方案。每项修改、安装与维护均由用户选择。","Explicit, reviewable and exportable work plans for Windows LTSC. Every setting, installation and maintenance task is chosen by the user."));
+        ui.label(tx("面向 macOS 与 Windows 的开发环境备份、配置、网络方案与重部署。Windows LTSC 系统配置是其中的独立区域；每项变更由用户选择。", "Development environment backup, configuration, networking and redeployment for macOS and Windows. Windows LTSC system configuration is a separate area; every change is chosen by the user."));
         ui.hyperlink_to(
             tx("项目仓库", "Project repository"),
             env!("CARGO_PKG_REPOSITORY"),
@@ -596,9 +635,20 @@ impl Studio {
             for source in &catalog.sources {
                 ui.hyperlink_to(&source.name, &source.url);
                 ui.label(
-                    RichText::new(format!("{} / {}", source.revision, t(&source.license)))
-                        .size(12.0)
-                        .color(palette().muted),
+                    RichText::new(format!(
+                        "{} / {}",
+                        source.revision,
+                        if source.name == "LTSC_Tools_Backup" {
+                            tx(
+                                "所有者授权的 Rust 后端整合",
+                                "Owner-authorized Rust engine integration",
+                            )
+                        } else {
+                            t(&source.license)
+                        }
+                    ))
+                    .size(12.0)
+                    .color(palette().muted),
                 );
             }
         }
@@ -606,19 +656,57 @@ impl Studio {
     }
 }
 
+fn appearance_preview(ui: &mut egui::Ui, appearance: Appearance, accent: Accent) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(136.0, 58.0), egui::Sense::hover());
+    let colors = theme::Palette::for_theme(matches!(appearance, Appearance::Dark), accent);
+    let painter = ui.painter();
+    painter.rect_filled(rect, 7, colors.canvas);
+    let sidebar =
+        egui::Rect::from_min_size(rect.min + egui::vec2(4.0, 4.0), egui::vec2(29.0, 50.0));
+    painter.rect_filled(sidebar, 4, colors.sidebar);
+    painter.rect_filled(
+        egui::Rect::from_min_size(sidebar.min + egui::vec2(4.0, 10.0), egui::vec2(21.0, 5.0)),
+        2,
+        colors.accent,
+    );
+    for (offset, width) in [(10.0, 65.0), (22.0, 88.0), (36.0, 88.0)] {
+        painter.rect_filled(
+            egui::Rect::from_min_size(rect.min + egui::vec2(40.0, offset), egui::vec2(width, 7.0)),
+            3,
+            colors.surface,
+        );
+    }
+    if matches!(appearance, Appearance::System) {
+        let dark = theme::Palette::for_theme(true, accent);
+        painter.rect_filled(
+            egui::Rect::from_min_max(rect.center_top(), rect.right_bottom()),
+            7,
+            dark.surface,
+        );
+        painter.line_segment(
+            [
+                rect.center_top() + egui::vec2(8.0, 18.0),
+                rect.center_top() + egui::vec2(48.0, 18.0),
+            ],
+            Stroke::new(3.0, dark.accent),
+        );
+    }
+    painter.rect_stroke(
+        rect,
+        7,
+        Stroke::new(1.0, palette().line),
+        egui::StrokeKind::Inside,
+    );
+}
+
 fn settings_section(ui: &mut egui::Ui, title: &str, content: impl FnOnce(&mut egui::Ui)) {
     ui.add_space(10.0);
-    egui::Frame::new()
-        .fill(palette().surface)
-        .stroke(Stroke::new(1.0, palette().line))
-        .corner_radius(8)
-        .inner_margin(16.0)
-        .show(ui, |ui| {
-            ui.set_width(ui.available_width());
-            ui.label(RichText::new(title).size(16.0).strong());
-            ui.add_space(5.0);
-            content(ui);
-        });
+    surface_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.label(RichText::new(title).size(16.0).strong());
+        ui.add_space(5.0);
+        content(ui);
+    });
 }
 fn property(ui: &mut egui::Ui, label: &str, value: &str) {
     ui.horizontal_wrapped(|ui| {

@@ -18,8 +18,10 @@ mod i18n;
 use i18n::{lf, t, tx};
 mod app_pages;
 mod backup;
+mod compatibility;
 mod environment;
 mod hybrid;
+mod network;
 mod power;
 mod rust_toolchains;
 mod storage;
@@ -34,7 +36,7 @@ pub fn run() -> eframe::Result<()> {
 /// Screenshot mode is an explicit development aid, never enabled in normal sessions.
 pub fn run_with_options(screenshot: Option<PathBuf>) -> eframe::Result<()> {
     eframe::run_native(
-        "LTSC Studio",
+        "DevEnv Studio",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1240.0, 860.0])
@@ -51,9 +53,11 @@ pub fn run_with_options(screenshot: Option<PathBuf>) -> eframe::Result<()> {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Page {
+    Compatibility,
     Recipes,
     Backup,
     Environment,
+    Network,
     Migration,
     Developer,
     Workbench,
@@ -86,6 +90,9 @@ enum FileOperation {
     ExportRustToolchain,
     ExportMise,
     SaveRustReport,
+    NetworkSave,
+    NetworkLoad,
+    NetworkExportConfig,
 }
 
 impl FileOperation {
@@ -106,6 +113,11 @@ impl FileOperation {
             }
             Self::ExportMise => tx("导出 mise.toml", "Export mise.toml"),
             Self::SaveRustReport => tx("保存 Rust 重部署结果", "Save Rust redeployment result"),
+            Self::NetworkSave => tx("保存网络方案", "Save network profile"),
+            Self::NetworkLoad => tx("载入网络方案", "Load network profile"),
+            Self::NetworkExportConfig => {
+                tx("导出工具网络配置", "Export tool network configuration")
+            }
         }
     }
 }
@@ -133,6 +145,7 @@ struct Worker {
 }
 
 enum WorkerResult {
+    Compatibility(studio_legacy::Report),
     Registry(RunReport),
     Power(RunReport),
     Deployment(studio_deployment::DeploymentReport),
@@ -156,8 +169,10 @@ struct Notice {
 }
 
 struct Studio {
+    compatibility: compatibility::UiState,
     hybrid: hybrid::HybridState,
     backup: backup::BackupUiState,
+    network: network::NetworkUiState,
     power: power::PowerUiState,
     storage_status: Option<Result<studio_deployment::StorageStatus, String>>,
     preferences: Preferences,
@@ -197,8 +212,10 @@ impl Studio {
             Err(error) => (Preferences::default(), Some(format!("{error:#}"))),
         };
         let mut app = Self {
+            compatibility: compatibility::UiState::default(),
             hybrid: hybrid::HybridState::default(),
             backup: backup::BackupUiState::default(),
+            network: network::NetworkUiState::default(),
             power: power::PowerUiState::default(),
             storage_status: None,
             saved_preferences: preferences.clone(),
@@ -217,7 +234,7 @@ impl Studio {
             setting_states: BTreeMap::new(),
             deployment_states: BTreeMap::new(),
             last_event: None,
-            page: Page::Recipes,
+            page: Page::Environment,
             category: String::new(),
             query: String::new(),
             dialog: None,
@@ -228,6 +245,7 @@ impl Studio {
             screenshot,
             frames: 0,
         };
+        app.network = network::NetworkUiState::load();
         app.refresh_recovery();
         app
     }
@@ -323,6 +341,14 @@ impl Studio {
                     ),
                     error: report.cancelled,
                 },
+                Ok(WorkerResult::Compatibility(report)) => {
+                    let notice = Notice {
+                        text: report.summary.clone(),
+                        error: !report.succeeded,
+                    };
+                    self.compatibility.report = Some(report);
+                    notice
+                }
                 Ok(WorkerResult::Backup(snapshot)) => self.accept_backup(snapshot),
                 Ok(WorkerResult::Rust(report)) => {
                     let notice = Notice {
@@ -487,6 +513,64 @@ impl Studio {
         self.setting_states.clear();
     }
 
+    fn network_summary(&mut self, ui: &mut egui::Ui) {
+        ui.horizontal_wrapped(|ui| {
+            if ui
+                .button(tx("开发网络方案…", "Developer network profile…"))
+                .clicked()
+            {
+                self.page = Page::Network;
+            }
+            match &self.network.active {
+                Ok(profile) => {
+                    let mode = match profile.mode {
+                        studio_deployment::network::ProxyMode::Inherit => {
+                            tx("继承进程代理", "Inherit process proxy")
+                        }
+                        studio_deployment::network::ProxyMode::Direct => {
+                            tx("HTTP 直连", "Direct HTTP")
+                        }
+                        studio_deployment::network::ProxyMode::Manual => profile.proxy_url.as_str(),
+                    };
+                    ui.label(lf!("本次部署将使用：{}", "Next deployment uses: {}", mode));
+                }
+                Err(_) => {
+                    ui.colored_label(
+                        palette().danger,
+                        tx(
+                            "网络方案不可用，部署将停止。",
+                            "Network profile unavailable; deployment will stop.",
+                        ),
+                    );
+                }
+            }
+        });
+        ui.label(RichText::new(tx("仅影响本应用启动的受支持开发工具；系统代理、DNS、WinGet、DISM、VS Code 与 SSH 不在此范围。", "Applies only to supported developer tools launched by this app; system proxy, DNS, WinGet, DISM, VS Code and SSH are outside this scope.")).size(12.0).color(palette().muted));
+    }
+
+    fn start_network_worker<F>(&mut self, label: &'static str, operation: F)
+    where
+        F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult> + Send + 'static,
+    {
+        let profile = match &self.network.active {
+            Ok(profile) => profile.clone(),
+            Err(error) => {
+                self.notice = Some(Notice {
+                    text: lf!(
+                        "网络方案不可用：{error}",
+                        "Network profile unavailable: {error}",
+                        error = error
+                    ),
+                    error: true,
+                });
+                return;
+            }
+        };
+        self.start_worker(label, move |cancel| {
+            studio_deployment::network::with_profile(&profile, || operation(cancel))
+        });
+    }
+
     fn start_worker<F>(&mut self, label: &'static str, operation: F)
     where
         F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult> + Send + 'static,
@@ -600,7 +684,7 @@ impl Studio {
             }
         };
         let (sender, receiver) = mpsc::channel();
-        self.start_worker("正在执行部署 / 功能 / 维护", move |cancel| {
+        self.start_network_worker("正在执行部署 / 功能 / 维护", move |cancel| {
             studio_deployment::execute(plan, cancel, Some(sender)).map(WorkerResult::Deployment)
         });
         if let Some(worker) = &mut self.worker {
@@ -609,44 +693,107 @@ impl Studio {
         self.deployment_states.clear();
     }
 
+    fn navigate_to(&mut self, page: Page) {
+        self.page = page;
+        self.query.clear();
+        self.hybrid.visible_tasks = 60;
+    }
+
     fn rail(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("navigation")
-            .exact_size(210.0)
+            .exact_size(224.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
-                    .fill(palette().surface)
+                    .fill(palette().sidebar)
                     .inner_margin(14.0)
                     .stroke(Stroke::new(1.0, palette().line)),
             )
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    logo(ui, 25.0);
-                    ui.label(RichText::new("LTSC Studio").size(18.0).strong());
+                    logo(ui, 29.0);
+                    ui.vertical(|ui| {
+                        ui.label(RichText::new("DevEnv Studio").size(17.0).strong());
+                        ui.label(
+                            RichText::new(format!(
+                                "{} · {}",
+                                tx("开发预览", "Development"),
+                                env!("CARGO_PKG_VERSION")
+                            ))
+                            .size(11.0)
+                            .color(palette().muted),
+                        );
+                    });
                 });
-                ui.label(
-                    RichText::new(format!("v{}", env!("CARGO_PKG_VERSION")))
-                        .size(11.0)
-                        .color(palette().muted),
-                );
-                ui.add_space(14.0);
+                ui.add_space(18.0);
+                egui::Panel::bottom("navigation-tools")
+                    .resizable(false)
+                    .frame(egui::Frame::new())
+                    .show(ui, |ui| {
+                        ui.separator();
+                        ui.add_space(4.0);
+                        let width = (ui.available_width() - 8.0) / 2.0;
+                        egui::Grid::new("navigation-tool-grid")
+                            .spacing([8.0, 5.0])
+                            .show(ui, |ui| {
+                                for (index, (page, title)) in [
+                                    (Page::Settings, tx("设置", "Settings")),
+                                    (Page::Help, tx("帮助", "Help")),
+                                    (Page::About, tx("关于", "About")),
+                                    (Page::Sources, tx("项目来源", "Sources")),
+                                ]
+                                .into_iter()
+                                .enumerate()
+                                {
+                                    if navigation_button(ui, title, self.page == page, width)
+                                        .clicked()
+                                    {
+                                        self.navigate_to(page);
+                                    }
+                                    if index % 2 == 1 {
+                                        ui.end_row();
+                                    }
+                                }
+                            });
+                        if ui
+                            .add_sized(
+                                [ui.available_width(), 28.0],
+                                egui::Button::new(
+                                    RichText::new(tx("退出 DevEnv Studio", "Quit DevEnv Studio"))
+                                        .size(12.0)
+                                        .color(palette().muted),
+                                )
+                                .frame(false),
+                            )
+                            .clicked()
+                        {
+                            self.request_close(ui.ctx());
+                        }
+                    });
                 egui::ScrollArea::vertical()
                     .id_salt("navigation-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 4.0;
                         for (group, pages) in [
                             (
-                                tx("工作空间", "Workspace"),
+                                tx("跨平台环境", "Environments"),
                                 vec![
-                                    (Page::Recipes, tx("方案工作区", "Workspace recipes")),
-                                    (Page::Backup, tx("环境备份", "Environment backup")),
                                     (
                                         Page::Environment,
                                         tx("环境配置", "Environment configuration"),
                                     ),
+                                    (Page::Backup, tx("环境备份", "Environment backup")),
+                                    (Page::Network, tx("网络环境", "Network environment")),
+                                ],
+                            ),
+                            (
+                                tx("Windows 配置", "Windows configuration"),
+                                vec![
+                                    (Page::Recipes, tx("方案工作区", "Workspace recipes")),
+                                    (Page::Developer, tx("开发工具", "Developer tools")),
                                     (Page::Migration, tx("迁移与映射", "Migration & mapping")),
-                                    (Page::Developer, tx("开发环境", "Developer tools")),
-                                    (Page::Status, tx("状态", "Status")),
+                                    (Page::Compatibility, tx("扩展部署", "Extended deployment")),
                                     (Page::Workbench, t("配置工作台")),
                                     (Page::Power, tx("电源与节能", "Power & energy")),
                                     (Page::Storage, tx("存储与磁盘", "Storage & disks")),
@@ -657,77 +804,58 @@ impl Studio {
                             ),
                             (
                                 tx("执行与记录", "Execution"),
-                                vec![(Page::Plan, t("变更方案")), (Page::Recovery, t("恢复记录"))],
-                            ),
-                            (
-                                tx("应用", "Application"),
                                 vec![
-                                    (Page::Settings, tx("设置", "Settings")),
-                                    (Page::Help, tx("帮助", "Help")),
-                                    (Page::About, tx("关于", "About")),
-                                    (Page::Sources, t("项目来源")),
+                                    (Page::Plan, t("变更方案")),
+                                    (Page::Recovery, t("恢复记录")),
+                                    (Page::Status, tx("状态", "Status")),
                                 ],
                             ),
                         ] {
                             ui.label(RichText::new(group).size(11.0).color(palette().muted));
+                            ui.add_space(4.0);
                             for (page, title) in pages {
-                                let active = self.page == page;
-                                if ui
-                                    .add_sized(
-                                        [180.0, 32.0],
-                                        egui::Button::new(
-                                            RichText::new(title)
-                                                .color(if active {
-                                                    palette().accent
-                                                } else {
-                                                    palette().ink
-                                                })
-                                                .strong(),
-                                        )
-                                        .fill(if active {
-                                            palette().wash
-                                        } else {
-                                            palette().surface
-                                        })
-                                        .stroke(Stroke::NONE)
-                                        .corner_radius(6),
-                                    )
-                                    .clicked()
+                                if navigation_button(
+                                    ui,
+                                    title,
+                                    self.page == page,
+                                    ui.available_width(),
+                                )
+                                .clicked()
                                 {
-                                    self.page = page;
-                                    self.query.clear();
-                                    self.hybrid.visible_tasks = 60;
+                                    self.navigate_to(page);
                                 }
                             }
-                            ui.add_space(10.0);
+                            ui.add_space(12.0);
                         }
-                        ui.separator();
-                        if ui
-                            .button(tx("退出 LTSC Studio", "Quit LTSC Studio"))
-                            .clicked()
-                        {
-                            self.request_close(ui.ctx());
-                        }
-                        ui.label(
-                            RichText::new(tx("所有操作均需明确选择", "Every operation is opt-in"))
-                                .size(11.0)
-                                .color(palette().muted),
-                        );
                     });
             });
     }
 
     fn tray(&mut self, ui: &mut egui::Ui) {
+        if matches!(
+            self.page,
+            Page::Compatibility
+                | Page::Environment
+                | Page::Backup
+                | Page::Network
+                | Page::Settings
+                | Page::Help
+                | Page::About
+                | Page::Sources
+                | Page::Status
+        ) {
+            return;
+        }
         egui::Panel::bottom("selection-tray")
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(palette().surface)
                     .stroke(Stroke::new(1.0, palette().line))
-                    .inner_margin(egui::Margin::symmetric(28, 16)),
+                    .inner_margin(egui::Margin::symmetric(24, 12)),
             )
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new(lf!(
                             "已选择 {} 项",
@@ -735,7 +863,7 @@ impl Studio {
                             self.selection_count()
                         ))
                         .strong()
-                        .size(17.0),
+                        .size(15.0),
                     );
                     ui.label(
                         RichText::new(lf!(
@@ -745,41 +873,43 @@ impl Studio {
                             self.power_selected.len(),
                             self.deployment_selected.len()
                         ))
-                        .size(13.0)
+                        .size(12.0)
                         .color(palette().muted),
                     );
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if primary(
-                            ui,
-                            t("检查变更方案"),
+                });
+                ui.horizontal_wrapped(|ui| {
+                    if primary(
+                        ui,
+                        t("检查变更方案"),
+                        self.selection_count() > 0 && self.worker.is_none(),
+                    )
+                    .clicked()
+                    {
+                        self.page = Page::Plan;
+                    }
+                    if ui
+                        .add_enabled(
                             self.selection_count() > 0 && self.worker.is_none(),
+                            egui::Button::new(t("清空选择")).frame(false),
                         )
                         .clicked()
-                        {
-                            self.page = Page::Plan;
-                        }
-                        if ui
-                            .add_enabled(
-                                self.selection_count() > 0 && self.worker.is_none(),
-                                egui::Button::new(t("清空选择")).frame(false),
-                            )
-                            .clicked()
-                        {
-                            self.clear_selection();
-                        }
-                    });
+                    {
+                        self.clear_selection();
+                    }
                 });
             });
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.label(
                 RichText::new(match self.page {
                     Page::Recipes => tx("方案工作区", "Workspace recipes"),
                     Page::Backup => tx("环境备份", "Environment backup"),
                     Page::Environment => tx("环境配置", "Environment configuration"),
+                    Page::Network => tx("网络环境", "Network environment"),
                     Page::Migration => tx("迁移与映射", "Migration & mapping"),
+                    Page::Compatibility => tx("扩展部署", "Extended deployment"),
                     Page::Developer => tx("开发环境", "Developer tools"),
                     Page::Workbench => t("配置工作台"),
                     Page::Power => tx("电源与节能", "Power & energy"),
@@ -808,7 +938,7 @@ impl Studio {
                         } else {
                             preview_host_name()
                         },
-                        if matches!(self.page, Page::Backup | Page::Environment)
+                        if matches!(self.page, Page::Backup | Page::Environment | Page::Network)
                             && cfg!(any(target_os = "macos", windows))
                         {
                             tx("本机开发环境", "Local developer environment")
@@ -1389,6 +1519,7 @@ impl Studio {
     }
 
     fn plan(&mut self, ui: &mut egui::Ui) {
+        self.network_summary(ui);
         ui.heading(t("检查完整工作方案"));
         ui.label(
             RichText::new(lf!(
@@ -1698,7 +1829,7 @@ impl Studio {
                 .show(ui, |ui| {
                     ui.hyperlink_to(RichText::new(&source.name).strong().size(18.0), &source.url);
                     ui.label(
-                        RichText::new(t(&source.description))
+                        RichText::new(if source.name == "LTSC_Tools_Backup" { tx("旧版部署逻辑已合并到扩展部署；恢复日志与未审查资源保留独立边界。", "The retained deployment engine is integrated into Extended deployment, with separate boundaries for old journals and unaudited resources.") } else { t(&source.description) })
                             .size(14.0)
                             .color(palette().muted),
                     );
@@ -1711,7 +1842,7 @@ impl Studio {
                         RichText::new(lf!(
                             "许可证 / 使用范围：{}",
                             "License / scope: {}",
-                            t(&source.license)
+                            if source.name == "LTSC_Tools_Backup" { tx("所有者授权的 Rust 后端整合；旧项目退役", "Owner-authorized Rust engine integration; predecessor retired") } else { t(&source.license) }
                         ))
                         .size(12.0)
                         .color(palette().muted),
@@ -1768,7 +1899,7 @@ impl Studio {
                 match &mut dialog {
                     Dialog::File { operation, path, error } => {
                         ui.heading(operation.title());
-                        ui.label(RichText::new(if matches!(operation, FileOperation::LoadBackup) { tx("输入开发环境 JSON 备份完整路径。载入不会改变 Windows 方案选择。", "Enter the full environment backup JSON path. Loading does not change Windows selections.") } else if matches!(operation, FileOperation::Load) { t("输入现有 JSON 档案的完整路径。载入会替换当前选择。") } else { t("输入新文件的完整路径。为保护现有文件，已存在的路径不会被覆盖。") }).color(palette().muted));
+                        ui.label(RichText::new(if matches!(operation, FileOperation::LoadBackup) { tx("输入开发环境 JSON 备份完整路径。载入不会改变 Windows 方案选择。", "Enter the full environment backup JSON path. Loading does not change Windows selections.") } else if matches!(operation, FileOperation::LoadRustRequest | FileOperation::NetworkLoad) { tx("输入现有 JSON 请求或网络档案的完整路径。载入后仍需审核确认，不会自动执行或启用。", "Enter an existing JSON request or network profile path. Loading still requires review and confirmation; it does not execute or activate automatically.") } else if matches!(operation, FileOperation::Load) { t("输入现有 JSON 档案的完整路径。载入会替换当前选择。") } else { t("输入新文件的完整路径。为保护现有文件，已存在的路径不会被覆盖。") }).color(palette().muted));
                         ui.add_space(12.0);
                         ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY).hint_text(t("完整文件路径，例如 /Users/you/Desktop/lt-sc.json")));
                         if let Some(error) = error.as_ref() { ui.colored_label(palette().danger, error); }
@@ -1919,8 +2050,21 @@ impl Studio {
         ) {
             return self.rust_file_operation(operation, &path);
         }
+        if matches!(
+            operation,
+            FileOperation::NetworkSave
+                | FileOperation::NetworkLoad
+                | FileOperation::NetworkExportConfig
+        ) {
+            return self.network_file_operation(operation, &path);
+        }
         let catalog = self.catalog.as_ref().map_err(Clone::clone)?;
         match operation {
+            FileOperation::NetworkSave
+            | FileOperation::NetworkLoad
+            | FileOperation::NetworkExportConfig => {
+                Err("Network operation was not dispatched".into())
+            }
             FileOperation::SaveRustRequest
             | FileOperation::LoadRustRequest
             | FileOperation::ExportRustToolchain
@@ -2004,7 +2148,7 @@ impl eframe::App for Studio {
         self.rail(ui);
         self.tray(ui);
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette().canvas).inner_margin(22.0))
+            .frame(egui::Frame::new().fill(palette().canvas).inner_margin(26.0))
             .show(ui, |ui| {
                 self.header(ui);
                 egui::ScrollArea::vertical()
@@ -2015,7 +2159,9 @@ impl eframe::App for Studio {
                             Page::Recipes => self.recipes_page(ui),
                             Page::Backup => self.backup_page(ui),
                             Page::Environment => self.environment_page(ui),
+                            Page::Network => self.network_page(ui),
                             Page::Migration => self.migration_page(ui),
+                            Page::Compatibility => self.compatibility_page(ui),
                             Page::Workbench => self.workbench(ui),
                             Page::Power => self.power_page(ui),
                             Page::Software
@@ -2084,7 +2230,7 @@ impl Drop for Studio {
                 && thread.join().is_err()
             {
                 eprintln!(
-                    "LTSC Studio worker panicked during shutdown; inspect recovery journals."
+                    "DevEnv Studio worker panicked during shutdown; inspect recovery journals."
                 );
             }
         }
@@ -2382,6 +2528,55 @@ fn preview_explanation() -> &'static str {
     }
 }
 
+fn surface_frame() -> egui::Frame {
+    egui::Frame::new()
+        .fill(palette().surface)
+        .stroke(Stroke::new(1.0, palette().line))
+        .corner_radius(12)
+        .inner_margin(18.0)
+}
+
+fn navigation_button(ui: &mut egui::Ui, title: &str, active: bool, width: f32) -> egui::Response {
+    let response = ui.add_sized(
+        [width, 32.0],
+        egui::Button::new((
+            RichText::new(title).size(13.0).color(if active {
+                palette().ink
+            } else {
+                palette().muted
+            }),
+            egui::Atom::grow(),
+        ))
+        .selected(active)
+        .fill(if active {
+            palette().wash
+        } else {
+            Color32::TRANSPARENT
+        })
+        .stroke(Stroke::NONE)
+        .corner_radius(7),
+    );
+    if active {
+        let x = response.rect.left() + 1.0;
+        ui.painter().line_segment(
+            [
+                egui::pos2(x, response.rect.top() + 9.0),
+                egui::pos2(x, response.rect.bottom() - 9.0),
+            ],
+            Stroke::new(3.0, palette().accent),
+        );
+    }
+    if response.has_focus() {
+        ui.painter().rect_stroke(
+            response.rect,
+            7,
+            Stroke::new(1.5, palette().accent),
+            egui::StrokeKind::Inside,
+        );
+    }
+    response
+}
+
 fn primary(ui: &mut egui::Ui, title: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
@@ -2395,8 +2590,8 @@ fn primary(ui: &mut egui::Ui, title: &str, enabled: bool) -> egui::Response {
 fn badge(ui: &mut egui::Ui, text: &str, fill: Color32, ink: Color32) {
     egui::Frame::new()
         .fill(fill)
-        .corner_radius(5)
-        .inner_margin(egui::Margin::symmetric(8, 5))
+        .corner_radius(255)
+        .inner_margin(egui::Margin::symmetric(10, 5))
         .show(ui, |ui| {
             ui.label(RichText::new(text).size(11.0).color(ink));
         });
@@ -2419,20 +2614,15 @@ fn empty(ui: &mut egui::Ui, title: &str, description: &str) {
 
 fn logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let gap = 3.0;
-    let pane = (size - gap) / 2.0;
-    for (x, y, color) in [
-        (0.0, 0.0, palette().accent),
-        (pane + gap, 0.0, Color32::from_rgb(101, 139, 245)),
-        (0.0, pane + gap, Color32::from_rgb(101, 139, 245)),
-        (pane + gap, pane + gap, palette().accent),
-    ] {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_size(rect.min + Vec2::new(x, y), Vec2::splat(pane)),
-            2.0,
-            color,
-        );
-    }
+    let stroke = Stroke::new((size / 14.0).max(1.5), palette().accent);
+    ui.painter().rect_filled(rect, 7, palette().wash);
+    let at = |x: f32, y: f32| rect.min + Vec2::new(size * x, size * y);
+    ui.painter()
+        .line_segment([at(0.26, 0.31), at(0.45, 0.5)], stroke);
+    ui.painter()
+        .line_segment([at(0.45, 0.5), at(0.26, 0.69)], stroke);
+    ui.painter()
+        .line_segment([at(0.54, 0.69), at(0.76, 0.69)], stroke);
 }
 
 #[cfg(test)]
@@ -2441,8 +2631,10 @@ mod tests {
 
     fn preview() -> Studio {
         Studio {
+            compatibility: compatibility::UiState::default(),
             hybrid: hybrid::HybridState::default(),
             backup: backup::BackupUiState::default(),
+            network: network::NetworkUiState::default(),
             power: power::PowerUiState::default(),
             storage_status: None,
             preferences: Preferences::default(),
@@ -2489,6 +2681,26 @@ mod tests {
         assert!(app.deployment_selected.is_empty());
         assert!(app.power_selected.is_empty());
         assert!(!app.mutation_available());
+    }
+
+    #[test]
+    fn merged_workflow_cannot_start_from_a_preview_host() {
+        let mut app = preview();
+        app.compatibility.options.dev_tools = true;
+        app.compatibility.confirmed = true;
+        assert!(
+            studio_legacy::review(
+                &app.compatibility.profile_json,
+                app.compatibility.target,
+                app.compatibility.mode,
+                &app.compatibility.options
+            )
+            .is_ok()
+        );
+        app.start_compatibility();
+        assert!(app.worker.is_none());
+        assert_eq!(app.selection_count(), 0);
+        assert!(app.compatibility.report.is_none());
     }
 
     #[test]
@@ -2555,6 +2767,118 @@ mod tests {
             label: "test",
         });
         assert!(!app.mutation_available());
+    }
+
+    #[test]
+    fn network_profile_roundtrip_preserves_active_state_and_exports_without_clobbering()
+    -> anyhow::Result<()> {
+        use studio_deployment::network::{Format, NetworkProfile, ProxyMode};
+        let dir = std::env::temp_dir().join(format!(
+            "studio-network-gui-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let mut app = preview();
+        let original = app.network.active.clone().unwrap();
+        let profile = NetworkProfile {
+            mode: ProxyMode::Manual,
+            proxy_url: "http://127.0.0.1:7890".into(),
+            ..NetworkProfile::default()
+        };
+        app.network.draft = profile.clone();
+        let path = dir.join("network.json");
+        app.file_operation(FileOperation::NetworkSave, path.clone())
+            .map_err(anyhow::Error::msg)?;
+        assert!(
+            app.file_operation(FileOperation::NetworkSave, path.clone())
+                .is_err()
+        );
+        app.network.draft = NetworkProfile::default();
+        app.network.confirmed = true;
+        app.file_operation(FileOperation::NetworkLoad, path)
+            .map_err(anyhow::Error::msg)?;
+        assert_eq!(app.network.draft, profile);
+        assert_eq!(app.network.active.as_ref().ok(), Some(&original));
+        assert!(!app.network.confirmed);
+        for (format, name) in [
+            (Format::Git, "gitconfig"),
+            (Format::Cargo, "config.toml"),
+            (Format::Npm, "npmrc"),
+            (Format::Pip, "pip.conf"),
+            (Format::Uv, "uv.toml"),
+        ] {
+            app.network.format = format;
+            let path = dir.join(name);
+            app.file_operation(FileOperation::NetworkExportConfig, path.clone())
+                .map_err(anyhow::Error::msg)?;
+            let bytes = std::fs::read(&path)?;
+            assert!(
+                app.file_operation(FileOperation::NetworkExportConfig, path.clone())
+                    .is_err()
+            );
+            assert_eq!(std::fs::read(path)?, bytes);
+        }
+        let bad = dir.join("invalid.json");
+        std::fs::write(&bad, br#"{"schema_version":1,"proxy":"private"}"#)?;
+        assert!(app.file_operation(FileOperation::NetworkLoad, bad).is_err());
+        assert_eq!(app.network.draft, profile);
+        assert!(
+            app.worker.is_none() && app.selected.is_empty() && app.deployment_selected.is_empty()
+        );
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn network_workers_pin_the_reviewed_profile_and_invalid_active_state_prevents_start()
+    -> anyhow::Result<()> {
+        use studio_deployment::network::{NetworkProfile, ProxyMode};
+        let mut app = preview();
+        app.network.active = Err("Synthetic unreadable profile".into());
+        app.start_network_worker("synthetic network", |_| {
+            panic!("Invalid active state must not run")
+        });
+        assert!(app.worker.is_none());
+        let profile = NetworkProfile {
+            mode: ProxyMode::Manual,
+            proxy_url: "http://localhost:7890".into(),
+            ..NetworkProfile::default()
+        };
+        app.network.active = Ok(profile.clone());
+        let dir = std::env::temp_dir().join(format!(
+            "studio-network-scope-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)?
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir)?;
+        let path = dir.join("network.json");
+        let output = path.clone();
+        let (release, wait) = mpsc::channel();
+        app.start_network_worker("synthetic network", move |_| {
+            wait.recv()?;
+            studio_deployment::network::record_current(&output)?;
+            Ok(WorkerResult::RustInventory(vec![]))
+        });
+        app.network.active = Ok(NetworkProfile::default());
+        release.send(())?;
+        app.worker
+            .as_mut()
+            .unwrap()
+            .thread
+            .take()
+            .unwrap()
+            .join()
+            .unwrap();
+        app.poll_worker(&egui::Context::default());
+        assert_eq!(studio_deployment::network::load(&path)?, profile);
+        assert!(app.worker.is_none());
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
     }
 
     #[test]
@@ -2709,11 +3033,78 @@ mod tests {
     }
 
     #[test]
+    fn application_tools_remain_visible_at_minimum_size_and_large_scale() {
+        for language in [Language::ZhCn, Language::EnUs] {
+            for scale in [100, 125] {
+                let mut app = preview();
+                app.page = Page::Environment;
+                app.preferences.language = language;
+                app.preferences.scale_percent = scale;
+                i18n::set_language(language);
+                let context = egui::Context::default();
+                context.enable_accesskit();
+                theme::apply(&context, &app.preferences);
+                let mut nodes = BTreeMap::new();
+                for _ in 0..2 {
+                    let mut output = context.run_ui(
+                        egui::RawInput {
+                            screen_rect: Some(egui::Rect::from_min_size(
+                                egui::Pos2::ZERO,
+                                egui::vec2(980.0, 680.0),
+                            )),
+                            ..Default::default()
+                        },
+                        |ui| {
+                            app.rail(ui);
+                            app.tray(ui);
+                            egui::CentralPanel::default().show(ui, |ui| {
+                                ui.label("content");
+                            });
+                        },
+                    );
+                    output.textures_delta.clear();
+                    nodes.extend(
+                        output
+                            .platform_output
+                            .accesskit_update
+                            .expect("accessibility update")
+                            .nodes,
+                    );
+                }
+                for title in [
+                    tx("设置", "Settings"),
+                    tx("帮助", "Help"),
+                    tx("关于", "About"),
+                    tx("项目来源", "Sources"),
+                ] {
+                    let bounds = nodes
+                        .values()
+                        .find(|node| node.label() == Some(title))
+                        .and_then(|node| node.bounds())
+                        .expect("visible application tool");
+                    assert!(
+                        bounds.x0 >= 0.0
+                            && bounds.y0 >= 0.0
+                            && bounds.x1 <= 980.0
+                            && bounds.y1 <= 680.0,
+                        "{title}: {bounds:?}"
+                    );
+                }
+                assert!(app.worker.is_none());
+                assert_eq!(app.selection_count(), 0);
+            }
+        }
+        i18n::set_language(Language::ZhCn);
+    }
+
+    #[test]
     fn every_page_renders_bilingually_at_minimum_size_without_enabling_preview_mutation() {
         let pages = [
+            Page::Compatibility,
             Page::Recipes,
             Page::Backup,
             Page::Environment,
+            Page::Network,
             Page::Migration,
             Page::Developer,
             Page::Workbench,
@@ -2797,7 +3188,9 @@ mod tests {
                                     Page::Recipes => app.recipes_page(ui),
                                     Page::Backup => app.backup_page(ui),
                                     Page::Environment => app.environment_page(ui),
+                                    Page::Network => app.network_page(ui),
                                     Page::Migration => app.migration_page(ui),
+                                    Page::Compatibility => app.compatibility_page(ui),
                                     Page::Workbench => app.workbench(ui),
                                     Page::Power => app.power_page(ui),
                                     Page::Software
