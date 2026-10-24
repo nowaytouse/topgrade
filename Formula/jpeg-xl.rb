@@ -13,6 +13,7 @@ class JpegXl < Formula
 
   depends_on "brotli"
   depends_on "giflib"
+  depends_on "gdk-pixbuf"
   depends_on "highway"
   depends_on "imath"
   depends_on "jpeg-turbo"
@@ -59,10 +60,36 @@ class JpegXl < Formula
     system "cmake", "--build", "build", "--parallel", ENV.make_jobs
     system "cmake", "--install", "build"
 
+    # Fix nested JPEG XL gdk-pixbuf loader RPATH on macOS.
+    if OS.mac?
+      loaders = Dir[(lib/"gdk-pixbuf-2.0/*/loaders/libpixbufloader-jxl.so").to_s]
+      odie "Expected exactly one JPEG XL loader" unless loaders.size == 1
+
+      loader = loaders.first
+      rpaths = shell_output("otool -l #{loader}").scan(/path (.*?) \(offset \d+\)/).flatten
+
+      if rpaths.include?("@loader_path/../lib")
+        system "install_name_tool", "-rpath",
+               "@loader_path/../lib", "@loader_path/../../..", loader
+        system "codesign", "--force", "--sign", "-", loader
+      elsif !rpaths.include?("@loader_path/../../..")
+        odie "Unexpected JPEG XL loader RPATH: #{rpaths.inspect}"
+      end
+
+      system "codesign", "--verify", "--strict", loader
+    end
+
     inreplace (lib/"pkgconfig").glob("*.pc"), prefix, opt_prefix
   end
 
   test do
+
+    if OS.mac?
+      loaders = Dir[(lib/"gdk-pixbuf-2.0/*/loaders/libpixbufloader-jxl.so").to_s]
+      assert_equal 1, loaders.size
+      output = shell_output("gdk-pixbuf-query-loaders #{loaders.first}")
+      assert_match(/"jxl" 5 "gdk-pixbuf"/, output)
+    end
     system bin/"cjxl", test_fixtures("test.jpg"), "test.jxl"
     assert_path_exists testpath/"test.jxl"
 
