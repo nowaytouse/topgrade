@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use std::{
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -119,9 +119,31 @@ fn network_provider(invocation: &Invocation) -> Option<&'static str> {
         "brew" => Some("brew"),
         "rustup" => Some("rustup"),
         "cargo" => Some("cargo"),
+        "git" => Some("git"),
         "uv" => Some("uv"),
+        "mise" => Some("mise"),
         _ => None,
     }
+}
+
+fn sensitive_environment_name(name: &std::ffi::OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    matches!(
+        upper.as_str(),
+        "TOKEN" | "PASSWORD" | "PASSWD" | "SSH_AUTH_SOCK" | "GPG_AGENT_INFO"
+    ) || upper.contains("_ACCESS_KEY")
+        || [
+            "_TOKEN",
+            "_SECRET",
+            "_PASSWORD",
+            "_PASSWD",
+            "_API_KEY",
+            "_ACCESS_KEY",
+            "_CREDENTIALS",
+            "_AUTH",
+        ]
+        .iter()
+        .any(|suffix| upper.ends_with(suffix))
 }
 fn network_arguments(
     invocation: &Invocation,
@@ -167,7 +189,9 @@ fn network_arguments(
             }
         }
         "uv" if args.first().is_some_and(|a| a == "tool")
-            && args.get(1).is_some_and(|a| a == "install") =>
+            && args
+                .get(1)
+                .is_some_and(|a| matches!(a.as_str(), "install" | "upgrade")) =>
         {
             options.push(format!("--default-index={}", profile.python_index));
         }
@@ -320,6 +344,187 @@ pub(crate) fn run_toolchain(
         }
         command.env("RUSTUP_AUTO_INSTALL", "0");
     })
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub(crate) fn run_mise(
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+    workspace: &Path,
+) -> Result<Output> {
+    ensure!(
+        workspace.is_absolute() && workspace.is_dir(),
+        "Mise requires an absolute isolated workspace"
+    );
+    run_configured(invocation, cancel, timeout, |command| {
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("MISE_")
+                || matches!(
+                    upper.as_str(),
+                    "XDG_CONFIG_HOME" | "XDG_DATA_HOME" | "XDG_CACHE_HOME" | "XDG_STATE_HOME"
+                )
+            {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(workspace)
+            .env("MISE_CONFIG_DIR", workspace.join("global-config"))
+            .env(
+                "MISE_SYSTEM_CONFIG_FILE",
+                workspace.join("system-config.toml"),
+            )
+            .env("MISE_CEILING_PATHS", workspace)
+            .env("MISE_NO_ENV", "1")
+            .env("MISE_NO_HOOKS", "1")
+            .env("MISE_JOBS", "1")
+            .env("NO_COLOR", "1");
+    })
+}
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn run_python_tools(
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<Output> {
+    run_configured(invocation, cancel, timeout, configure_python_tools)
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_cargo_tools(
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+    cargo_home: &Path,
+) -> Result<Output> {
+    ensure!(
+        invocation
+            .program
+            .file_name()
+            .is_some_and(|name| name == "cargo"),
+        "Cargo tool environment is restricted to the supported Cargo executable"
+    );
+    run_configured(invocation, cancel, timeout, |command| {
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("CARGO_")
+                || upper.starts_with("GIT_")
+                || sensitive_environment_name(&name)
+            {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(cargo_home)
+            .env("CARGO_HOME", cargo_home)
+            .env("CARGO_TERM_COLOR", "never")
+            .env("RUSTUP_AUTO_INSTALL", "0")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "/usr/bin/false")
+            .env("SSH_ASKPASS", "/usr/bin/false")
+            .env("GIT_ALLOW_PROTOCOL", "https");
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn run_git_tools(
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+    isolated_home: &Path,
+) -> Result<Output> {
+    ensure!(
+        invocation
+            .program
+            .file_name()
+            .is_some_and(|name| name == "git"),
+        "Git environment is restricted to the supported Git executable"
+    );
+    run_configured(invocation, cancel, timeout, |command| {
+        for (name, _) in std::env::vars_os() {
+            let upper = name.to_string_lossy().to_ascii_uppercase();
+            if upper.starts_with("GIT_")
+                || matches!(upper.as_str(), "SSH_ASKPASS")
+                || sensitive_environment_name(&name)
+            {
+                command.env_remove(name);
+            }
+        }
+        command
+            .current_dir(isolated_home)
+            .env("HOME", isolated_home)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_TERMINAL_PROMPT", "0")
+            .env("GIT_ASKPASS", "/usr/bin/false")
+            .env("SSH_ASKPASS", "/usr/bin/false")
+            .env("GIT_ALLOW_PROTOCOL", "https");
+    })
+}
+
+pub(crate) fn run_git_config(
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<Output> {
+    ensure!(
+        invocation.program.file_name().is_some_and(|name| {
+            name.to_string_lossy().eq_ignore_ascii_case("git")
+                || name.to_string_lossy().eq_ignore_ascii_case("git.exe")
+        }),
+        "Git configuration is restricted to the supported Git executable"
+    );
+    run_configured(invocation, cancel, timeout, |command| {
+        for (name, _) in std::env::vars_os() {
+            if should_remove_git_environment(&name) {
+                command.env_remove(name);
+            }
+        }
+        command
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_TERMINAL_PROMPT", "0");
+    })
+}
+
+fn should_remove_git_environment(name: &std::ffi::OsStr) -> bool {
+    let upper = name.to_string_lossy().to_ascii_uppercase();
+    upper.starts_with("GIT_") && upper != "GIT_CONFIG_GLOBAL"
+}
+#[cfg(any(windows, target_os = "macos", test))]
+fn configure_python_tools(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("UV_")
+            || upper.starts_with("PYTHON")
+            || matches!(
+                upper.as_str(),
+                "CONDA_PREFIX" | "VIRTUAL_ENV" | "XDG_DATA_HOME" | "XDG_BIN_HOME"
+            )
+        {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env_remove("UV_OFFLINE")
+        .env("UV_NO_CONFIG", "1")
+        .env("UV_PYTHON_DOWNLOADS", "never");
+}
+#[cfg(any(windows, target_os = "macos", test))]
+fn configure_python_inventory(command: &mut Command) {
+    configure_python_tools(command);
+    command.env("UV_OFFLINE", "1");
+}
+#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn run_python_inventory(
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    timeout: Duration,
+) -> Result<Output> {
+    run_configured(invocation, cancel, timeout, configure_python_inventory)
 }
 #[cfg(any(windows, test))]
 fn configure_inventory(command: &mut Command) {
@@ -509,6 +714,96 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cargo_and_git_tools_use_isolated_working_directories() {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let root = std::env::temp_dir().join(format!(
+            "devenv-studio-isolated-cwd-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir(&root).unwrap();
+        let cargo_home = root.join("cargo-home");
+        let git_home = root.join("git-home");
+        fs::create_dir(&cargo_home).unwrap();
+        fs::create_dir(&git_home).unwrap();
+        let cargo = root.join("cargo");
+        let git = root.join("git");
+        for executable in [&cargo, &git] {
+            fs::write(executable, "#!/bin/sh\npwd\n").unwrap();
+            let mut permissions = fs::metadata(executable).unwrap().permissions();
+            permissions.set_mode(0o700);
+            fs::set_permissions(executable, permissions).unwrap();
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let invocation = |program: PathBuf| Invocation {
+            program,
+            args: Vec::new(),
+            vscode_node: false,
+            npm_node: false,
+        };
+        let cargo_output = run_cargo_tools(
+            &invocation(cargo),
+            &cancel,
+            Duration::from_secs(5),
+            &cargo_home,
+        )
+        .unwrap();
+        assert_eq!(
+            cargo_output.stdout.trim(),
+            fs::canonicalize(&cargo_home).unwrap().to_string_lossy()
+        );
+        let git_output =
+            run_git_tools(&invocation(git), &cancel, Duration::from_secs(5), &git_home).unwrap();
+        assert_eq!(
+            git_output.stdout.trim(),
+            fs::canonicalize(&git_home).unwrap().to_string_lossy()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_head_uses_fixed_https_arguments_and_scrubs_credentials() {
+        use crate::network::{NetworkProfile, ProxyMode};
+        let invocation = Invocation {
+            program: PathBuf::from("/usr/bin/git"),
+            args: vec![
+                "ls-remote".into(),
+                "--symref".into(),
+                "https://github.com/BurntSushi/ripgrep.git".into(),
+                "HEAD".into(),
+            ],
+            vscode_node: false,
+            npm_node: false,
+        };
+        let profile = NetworkProfile {
+            mode: ProxyMode::Manual,
+            proxy_url: "http://127.0.0.1:7890".into(),
+            cargo_index: "sparse+https://packages.example/crates/".into(),
+            ..NetworkProfile::default()
+        };
+        assert_eq!(network_provider(&invocation), Some("git"));
+        assert_eq!(
+            network_arguments(&invocation, &profile).unwrap(),
+            invocation.args
+        );
+        for name in [
+            "GITHUB_TOKEN",
+            "AWS_ACCESS_KEY_ID",
+            "OPENAI_API_KEY",
+            "DB_PASSWORD",
+            "SSH_AUTH_SOCK",
+        ] {
+            assert!(sensitive_environment_name(std::ffi::OsStr::new(name)));
+        }
+        assert!(!sensitive_environment_name(std::ffi::OsStr::new("PATH")));
+    }
+
     #[test]
     fn reviewed_network_rewrites_sources_and_proxy_before_package_delimiter() {
         use crate::network::{NetworkProfile, ProxyMode};
@@ -557,6 +852,12 @@ mod tests {
         );
         assert!(
             network_arguments(&uv, &profile)
+                .unwrap()
+                .contains(&"--default-index=https://packages.example/simple/".into())
+        );
+        let uv_upgrade = make("uv", &["tool", "upgrade", "--no-config", "ruff"]);
+        assert!(
+            network_arguments(&uv_upgrade, &profile)
                 .unwrap()
                 .contains(&"--default-index=https://packages.example/simple/".into())
         );
@@ -830,6 +1131,69 @@ mod tests {
         assert_eq!(std::env::var_os("RUSTUP_AUTO_INSTALL"), prior);
     }
     #[test]
+    fn uv_deployment_clears_offline_and_inherited_package_configuration() {
+        let inherited_uv: Vec<_> = std::env::vars_os()
+            .filter(|(name, _)| {
+                name.to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("UV_")
+            })
+            .map(|(name, _)| name)
+            .collect();
+        let mut command = Command::new("unused");
+        configure_python_tools(&mut command);
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        for name in inherited_uv {
+            if !["UV_NO_CONFIG", "UV_PYTHON_DOWNLOADS"].contains(&name.to_string_lossy().as_ref()) {
+                assert_eq!(env.get(name.as_os_str()), Some(&None), "{name:?}");
+            }
+        }
+        assert_eq!(env.get(std::ffi::OsStr::new("UV_OFFLINE")), Some(&None));
+        assert!(
+            env.get(std::ffi::OsStr::new("UV_DEFAULT_INDEX"))
+                .is_none_or(Option::is_none)
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("UV_NO_CONFIG")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("UV_PYTHON_DOWNLOADS")),
+            Some(&Some(std::ffi::OsStr::new("never")))
+        );
+    }
+
+    #[test]
+    fn uv_inventory_is_offline_and_uses_the_same_sanitized_store_paths_as_deployment() {
+        let mut command = Command::new("unused");
+        configure_python_inventory(&mut command);
+        let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("UV_OFFLINE")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("UV_NO_CONFIG")),
+            Some(&Some(std::ffi::OsStr::new("1")))
+        );
+        assert_eq!(
+            env.get(std::ffi::OsStr::new("UV_PYTHON_DOWNLOADS")),
+            Some(&Some(std::ffi::OsStr::new("never")))
+        );
+        for name in [
+            "UV_TOOL_DIR",
+            "UV_TOOL_BIN_DIR",
+            "XDG_DATA_HOME",
+            "XDG_BIN_HOME",
+        ] {
+            assert!(
+                env.get(std::ffi::OsStr::new(name))
+                    .is_none_or(Option::is_none)
+            );
+        }
+    }
+
+    #[test]
     fn inventory_disables_runtime_bootstrap_and_network_without_mutating_parent() {
         let mut command = Command::new("unused");
         configure_inventory(&mut command);
@@ -872,5 +1236,23 @@ mod tests {
             ),
             "State : Enabled"
         );
+    }
+
+    #[test]
+    fn git_config_runner_keeps_only_the_active_global_file_override() {
+        assert!(!should_remove_git_environment(std::ffi::OsStr::new(
+            "GIT_CONFIG_GLOBAL"
+        )));
+        for removed in [
+            "GIT_CONFIG_COUNT",
+            "GIT_CONFIG_KEY_0",
+            "GIT_CONFIG_VALUE_0",
+            "GIT_CONFIG_PARAMETERS",
+            "GIT_DIR",
+            "GIT_TRACE",
+        ] {
+            assert!(should_remove_git_environment(std::ffi::OsStr::new(removed)));
+        }
+        assert!(!should_remove_git_environment(std::ffi::OsStr::new("PATH")));
     }
 }

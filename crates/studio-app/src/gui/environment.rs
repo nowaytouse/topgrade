@@ -78,6 +78,34 @@ impl Studio {
         }
     }
 
+    fn select_mac_starter_tools(&mut self) {
+        match native::brew_candidates(None) {
+            Ok(starter) => {
+                self.backup
+                    .brew_selected
+                    .extend(starter.iter().map(|entry| entry.id()));
+                self.backup.brew_confirm = false;
+                self.notice = Some(Notice {
+                    text: lf!(
+                        "已预选 {} 项 Mac 基础工具；尚未执行。",
+                        "Selected {} Mac starter tools; nothing has run yet.",
+                        starter.len()
+                    ),
+                    error: false,
+                });
+            }
+            Err(error) => {
+                self.notice = Some(Notice {
+                    text: lf!(
+                        "读取 Mac 基础工具清单失败：{error:#}",
+                        "Could not load Mac starter tools: {error:#}",
+                    ),
+                    error: true,
+                });
+            }
+        }
+    }
+
     pub(super) fn environment_page(&mut self, ui: &mut egui::Ui) {
         ui.heading(tx("开发环境配置", "Developer environment configuration"));
         ui.label(
@@ -90,32 +118,47 @@ impl Studio {
         ui.add_space(14.0);
         surface_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
-            ui.heading(tx("从环境清单开始", "Start with an environment inventory"));
+            ui.heading(tx("快速开始", "Quick start"));
             ui.label(tx(
-                "先备份或载入清单，再选择需要配置的工具与渠道。",
-                "Back up or load an inventory, then choose your tools and channels.",
+                "先备份当前环境；macOS 可预选基础工具，Windows 可按用途挑选常见方案。两种方式都只准备待审清单，不会立即执行。",
+                "Back up this environment; on macOS preselect starter tools, or choose a Windows recipe by purpose. Both only prepare a reviewable selection; nothing runs yet.",
             ));
             ui.add_space(8.0);
             ui.horizontal_wrapped(|ui| {
                 if primary(ui, tx("备份 / 载入环境", "Back up / load environment"), true).clicked() {
-                    self.page = Page::Backup;
+                    self.navigate_to(Page::Backup);
                 }
-                if ui.button(tx("Windows 配置工作区", "Windows configuration workspace")).clicked() {
-                    self.page = Page::Recipes;
+                if cfg!(target_os = "macos")
+                    && ui
+                        .button(tx("选择 Mac 基础工具", "Select Mac starter tools"))
+                        .clicked()
+                {
+                    self.select_mac_starter_tools();
+                }
+                if ui.button(tx("选择 Windows 常见方案", "Choose a Windows recipe")).clicked() {
+                    self.navigate_to(Page::Recipes);
                 }
             });
             ui.add_space(8.0);
             self.network_summary(ui);
             egui::CollapsingHeader::new(tx("Windows 清单与导出", "Windows inventory and export"))
                 .show(ui, |ui| {
-                    ui.label(tx("Windows 使用 WinGet、Cargo、uv、Pip、NPM 与 VS Code 的可信目录；在 Windows 方案中逐项选择并审核。WinGet 导出只含所选软件身份，其他提供程序仍保存在应用档案中。", "Windows uses reviewed WinGet, Cargo, uv, Pip, NPM and VS Code tasks. Select and review them in the Windows workspace. WinGet exports contain selected application identities; other providers remain in the app profile."));
+                    ui.label(tx("Windows 使用 WinGet、Cargo、uv、Pip、NPM、VS Code 与 Scoop。Scoop 清单只保留官方 bucket 的普通用户级包；WinGet 导出只含所选软件身份，其他提供程序仍保存在应用档案中。", "Windows uses reviewed WinGet, Cargo, uv, Pip, NPM, VS Code and Scoop. Scoop inventories retain user packages from official buckets only. Select and review WinGet tasks in the Windows workspace; other providers remain in the app profile."));
                     ui.horizontal_wrapped(|ui| {
                         if ui.button(tx("导出所选 WinGet 清单…", "Export selected WinGet inventory…")).clicked() {
                             self.open_file(FileOperation::ExportWinget);
                         }
                     });
+                    egui::CollapsingHeader::new(tx("Scoop 软件包", "Scoop packages"))
+                        .id_salt("scoop-package-panel")
+                        .default_open(false)
+                        .show(ui, |ui| self.scoop_tools_page(ui));
                 });
         });
+        ui.add_space(16.0);
+        self.topgrade_page(ui);
+        ui.add_space(16.0);
+        self.git_config_page(ui);
         ui.add_space(16.0);
         surface_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -123,6 +166,56 @@ impl Studio {
             ui.label(RichText::new("macOS · Windows · rustup").color(palette().muted));
             ui.add_space(8.0);
             self.rust_toolchains_page(ui);
+        });
+        ui.add_space(16.0);
+        surface_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(tx("Python 命令行工具", "Python command tools"));
+            ui.label(RichText::new("macOS · Windows · uv").color(palette().muted));
+            ui.add_space(8.0);
+            self.python_tools_page(ui);
+        });
+        ui.add_space(12.0);
+        surface_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(tx("Cargo 命令行工具", "Cargo command-line tools"));
+            ui.add_space(6.0);
+            self.cargo_tools_page(ui);
+        });
+        ui.add_space(12.0);
+        surface_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.heading(tx(
+                "从 Mac 清单恢复开发工具",
+                "Restore developer tools from a Mac inventory",
+            ));
+            ui.label(
+                RichText::new(tx(
+                    "仅对已保存且审核过的 macOS 清单开放。",
+                    "Available only for a saved and reviewed macOS inventory.",
+                ))
+                .size(12.0)
+                .color(palette().muted),
+            );
+            egui::CollapsingHeader::new(tx("NPM 全局包", "npm global packages"))
+                .id_salt("npm-global-panel")
+                .default_open(false)
+                .show(ui, |ui| self.npm_tools_page(ui));
+            egui::CollapsingHeader::new(tx("编辑器设置与扩展", "Editor settings and extensions"))
+                .id_salt("vscode-extension-panel")
+                .default_open(false)
+                .show(ui, |ui| self.vscode_tools_page(ui));
+        });
+        ui.add_space(8.0);
+        surface_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            egui::CollapsingHeader::new(tx(
+                "其他开发运行时 · mise",
+                "Additional developer runtimes · mise",
+            ))
+            .id_salt("mise-runtime-panel")
+            .default_open(false)
+            .show(ui, |ui| self.mise_tools_page(ui));
         });
         ui.add_space(16.0);
         surface_frame().show(ui, |ui| {
@@ -162,12 +255,8 @@ impl Studio {
             if ui
                 .button(tx("选择基础开发工具", "Select starter tools"))
                 .clicked()
-                && let Ok(starter) = native::brew_candidates(None)
             {
-                self.backup
-                    .brew_selected
-                    .extend(starter.iter().map(|e| e.id()));
-                self.backup.brew_confirm = false;
+                self.select_mac_starter_tools();
             }
             if ui
                 .button(tx("清空 Mac 选择", "Clear Mac selections"))
@@ -277,7 +366,7 @@ impl Studio {
             .show(ui, |ui| {
                 ui.label(tx("补齐模式保留已有包；滚动模式允许更新所选包；HEAD 模式只接受定义了开发源码的 formula，并独立回查 HEAD 已安装。稳定版链接冲突会停止，不强制切换。以上均不保证 PATH 激活或固定 Git 提交。", "Missing-only preserves installed entries; rolling permits selected package upgrades; HEAD accepts formulae with a development source and independently checks the installed HEAD channel. Stable-link conflicts stop without forced switching. PATH activation and fixed Git commits are not guaranteed."));
                 ui.label(tx("版本仅作备份记录。通过原生 Bundle 安装并独立检查已安装状态。需要已安装且可用的 Homebrew；--no-upgrade 不保证依赖完全不升级。", "Versions remain backup evidence. Native Bundle installs tools and independently checks their presence. A working Homebrew installation is required; --no-upgrade cannot guarantee unchanged dependencies."));
-                ui.label(tx("不执行清理、卸载或导入文件中的任意 Ruby / Shell / 钩子；取消后子安装器可能仍在运行。Cargo/uv/NPM/扩展的原生 Mac 配置尚未接入。", "No cleanup, uninstall, or arbitrary Ruby, shell or hooks from imported files are run. Descendant installers may continue after cancellation. Native Mac configuration of Cargo/uv/NPM/extensions is not yet integrated."));
+                ui.label(tx("不执行清理、卸载或导入文件中的任意 Ruby / Shell / 钩子；取消后子安装器可能仍在运行。Cargo、uv、NPM 全局包与 VS Code 扩展均有独立 Mac 重部署面板；NPM 安装脚本关闭，传递依赖不锁定。", "No cleanup, uninstall, or arbitrary Ruby, shell or hooks from imported files are run. Descendant installers may continue after cancellation. Cargo, uv, npm global packages and VS Code extensions each have a dedicated Mac redeployment panel; npm lifecycle scripts are disabled and transitive versions are not locked."));
             });
         ui.add_space(8.0);
         ui.label(tx("执行前需要保存并审核 Mac 清单。载入的清单可以来自另一台 Mac，不能代表本机当前状态。现有备份不被覆盖。", "Save and review a Mac inventory before applying. Loaded backups may come from another Mac and do not prove this machine's current state. Existing backups are preserved."));
@@ -366,6 +455,7 @@ mod tests {
             deployment_states: BTreeMap::new(),
             last_event: None,
             page: Page::Environment,
+            navigation_groups: DEFAULT_NAVIGATION_GROUPS,
             category: String::new(),
             query: String::new(),
             dialog: None,
@@ -450,6 +540,25 @@ mod tests {
             BTreeSet::from(["existing-windows-task".into()])
         );
         Ok(())
+    }
+
+    #[test]
+    fn mac_starter_selection_is_opt_in_and_resets_confirmation() {
+        let mut app = preview();
+        app.backup.brew_confirm = true;
+        let expected = native::brew_candidates(None)
+            .unwrap()
+            .iter()
+            .map(|entry| entry.id())
+            .collect::<BTreeSet<_>>();
+
+        app.select_mac_starter_tools();
+
+        assert_eq!(app.backup.brew_selected, expected);
+        assert!(!app.backup.brew_confirm);
+        let notice = app.notice.as_ref().unwrap();
+        assert!(!notice.error);
+        assert!(notice.text.contains("nothing has run yet") || notice.text.contains("尚未执行"));
     }
 
     #[test]

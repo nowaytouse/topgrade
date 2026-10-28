@@ -1,5 +1,82 @@
 # 验证记录
 
+## Unreleased — Topgrade 配置与脚本迁移包，2026-10-28
+
+- 环境配置页与 CLI 接入 Topgrade 独立迁移包：标准主/分段配置、明确选择的主目录内文本附件、原可执行标记与精确字节往返；不会执行更新、自定义命令或自动启用。导入初始零选择，选择与确认后仅解包到全新目录。
+- 工作区测试 351 项通过、2 项按设计忽略；严格 Clippy、锁定构建、格式与 diff 检查通过。回归覆盖 CLI 参数、GUI 确认重置、精确字节往返、不覆盖、路径穿越、链接祖先、Unix 0600/0700 权限、非文本/大小上限、未知 JSON 字段与诊断不泄露内容。
+- 在本机独立私人目录完成 25 文件真实采集及解包：5 配置、19 脚本与 1 项目依赖配置。独立逐文件比较源文件、JSON 文本与解包字节完全一致，所有解包文件为 0600，目录为 0700，没有执行权限。私人备份与原文未进入仓库或应用资源；Topgrade Git main 版本来源和外部依赖写入本地迁移说明。
+- macOS 原生预览成功载入真实迁移包，显示 25 个文件、已选择 0 个、确认关闭与还原禁用；文件列表设定最小可视高度，支持滚动审核。界面门禁 3/4 通过，硬编码检查不支持 Rust，浏览器门禁跳过。
+- 未新增外部依赖。开始时已有的 Cargo.lock 与 studio-legacy/Cargo.toml 更新保留但不纳入本功能提交；本次宿主检查不能证明其 Windows 绑定兼容性。未做真实更新、Windows 目标/实机、CI 查询、签名或公证。
+
+## Unreleased — 快速开始、帮助入口与多编辑器设置，2026-10-26
+
+- 环境页提供 macOS 基础工具一键预选与 Windows 用途方案入口；加入方案会打开变更计划，必须复核并单独确认才会执行。侧栏分组可展开和收起，程序跳转会自动展开目标分组；❓ 帮助页说明这一操作。
+- 编辑器档案支持 VS Code 稳定版、Insiders 与 Cursor 默认用户设置；切换目标会清除旧快照、勾选和确认，保留可迁移档案。三种编辑器目录映射回归通过；未读取本机编辑器设置或执行应用。
+- 侧栏改为可展开分组：macOS 默认展开跨平台环境，Windows 配置与执行记录收起；内部页面跳转会自动展开目标分组。工作区测试 343 项通过、2 项按设计忽略，格式检查、严格 Clippy、锁定构建与 diff 检查通过。macOS 预览目视确认默认状态、展开 Windows 组、从快速入口跳转至 Windows 方案，以及从方案页跳转至变更方案均正常；未选择或执行配置。预览：`dist/DevEnv Studio 0.10.0-preview-20261026T134332318752Z.app`（未签名、未公证）。界面门禁 3/4：emoji、原生选择控件和组件规范通过；硬编码检查不支持 Rust，浏览器门禁已跳过。
+- `cargo audit` 扫描 433 项锁定依赖，无漏洞公告，有 3 个 Linux D-Bus/variant 依赖未维护警告。`cargo outdated --workspace --depth 3 --aggressive` 未报告其他可兼容升级；`eframe 0.37.0` 与 `jsonc-parser 0.34.0` 为当前最新。Windows-rs 依赖仍为 0.62.2 系列，最新 0.100.0 是协调迁移的大版本，本轮未改 Cargo 清单或锁文件。`roxmltree` 属性数量复杂度问题仍待上游发布修复，详见依赖审查。
+- 版本保持 0.10.0 / Unreleased。当前仅安装 `aarch64-apple-darwin`；Windows 目标编译、设备验收、CI、签名与公证尚未完成。
+
+## Unreleased — VS Code JSONC 用户设置档案，2026-10-26
+
+- 完整工作区 339 项测试通过，2 项子进程辅助测试按设计忽略；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings`、`cargo build --workspace --locked` 与 `git diff --check` 通过。
+- 稳定版 VS Code 用户 `settings.json` 新增 21 项白名单档案：支持只读采集、导入/导出、逐项选择、对照当前值及 JSONC 保留式合并；保留注释、未选项与其他设置，应用前核对快照，写入后回读并记录。默认零选择；应用前需关闭 VS Code，且不提供自动回滚。
+- macOS 预览已启动并目视检查：设置卡片与 VS Code 扩展工具同组，零选择、应用按钮禁用，未读写本机设置。预览：`dist/DevEnv Studio 0.10.0-preview-20261026T123406145456Z.app`。
+- `jsonc-parser 0.34.0` 为本次核验时最新版本，关闭默认功能，仅启用 `cst` 与 `serde`。`cargo outdated --workspace --depth 3 --aggressive` 未发现 Windows 绑定家族之外的兼容升级；其 Windows-rs 0.100.0 家族与现用 0.62.2 API 不兼容，保留配套的 `windows 0.62.2` / `windows-collections 0.3.2`。`cargo audit` 扫描 433 个锁定依赖，无 RustSec 漏洞公告，另有 3 项 Linux D-Bus/辅助功能链路未维护提示。
+- 最新 `roxmltree 0.21.2` 含深层 XML 的栈溢出修复；该版本源代码仍有大量属性的二次复杂度扫描，尚未包含上游合并的属性上限修复。GitHub 上游报告的影响/修复版本未知，RustSec 审计未覆盖该报告；未改用未发布的 Git 依赖，后续需跟进 crates.io 发布与 `fontique` 输入边界，详见 `DEPENDENCY_REVIEW.md`。
+- 版本保持 0.10.0 / Unreleased。当前仅安装 `aarch64-apple-darwin` Rust target；未做 Windows 目标编译、Windows 设备验收、CI 检查、签名/公证或真实 VS Code 配置写入。
+
+## Unreleased — Git 全局配置档案与兼容锁文件更新，2026-10-24
+
+- Git 配置档案支持九项白名单、严格导入/导出、本机值快照比对、逐项选择应用及执行后回读记录；focused backend 7 项与 GUI 1 项回归此前通过。完成最终双语结果提示及测试辅助断言调整后，未重跑测试套件。
+- `cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --locked -- -D warnings` 与 `cargo build --workspace --locked` 通过；`git diff --check` 通过。
+- `cargo outdated --workspace --depth 0` 报告直接依赖均为最新；深度 3 仅显示需跨 API 大版本迁移的 Windows 绑定家族。安全审计扫描 432 项依赖，无漏洞公告，另有 3 条 Linux D-Bus/辅助功能依赖未维护提示；详情及两项锁文件升级记录见 `DEPENDENCY_REVIEW.md`。
+- 版本保持 0.10.0 / Unreleased；未增加依赖或修改 Cargo.toml，Cargo.lock 仅更新 smallvec 与 uuid。主机仅安装 `aarch64-apple-darwin` Rust target；未做 Windows 目标编译、Windows 设备验收或 CI 检查。
+
+## Unreleased — Windows Scoop 清单与精确版本重部署，2026-10-24
+
+- 工作区格式检查、构建、严格 Clippy 通过；324 项测试通过，2 项子进程辅助测试按设计忽略。
+- 新 Windows 清单 schema 2 记录第六个提供程序 Scoop，并保留旧 schema 1 五提供程序读取兼容。采集筛选、部分清单和精确版本安装/回读由解析器与 fake runner 回归覆盖。
+- macOS debug 预览包已生成并启动，默认进入“环境配置”；未执行 Scoop。
+- `cargo audit` 扫描锁文件 432 个依赖，未报告漏洞；3 个 Linux 辅助功能依赖显示未维护提示。当前依赖选择和 Windows API 大版本迁移理由记于 `DEPENDENCY_REVIEW.md`。
+- 版本保持 0.10.0 / Unreleased；本轮未修改 Cargo.toml 或 Cargo.lock。主机只装有 `aarch64-apple-darwin` Rust target，没有 Windows 目标。
+- 未做 Windows 目标编译、真实 Windows/Scoop 执行、Windows 实机验收或 CI 检查；预览包未签名、公证。
+
+## Unreleased — macOS Cargo CLI 工具重部署，2026-10-24
+
+- 305 项工作区测试通过，2 项子进程辅助测试按设计忽略；格式检查、工作区全目标严格 Clippy 与工作区构建通过。
+- 本地 macOS 预览已打开并进入环境配置页；Cargo 面板显示 8 项固定来源、0/8 选择，Git HEAD 授权确认未勾选，未开始安装。
+- 支持 crates.io 精确版本和滚动版本，以及固定 GitHub HTTPS 上游的 HEAD；HEAD 在写入前解析并保存完整提交 SHA。使用私有临时 Cargo home 与隔离子进程工作目录，固定安装根为 `~/.cargo`，前后读取工具清单并保存请求/结果证据。
+- Git HEAD 的 SHA 只证明传给 Cargo 的固定请求；Cargo 安装清单无法验证二进制提交指纹。没有自动回滚，crate 构建脚本以当前用户权限执行。
+- 版本保持 0.10.0 / Unreleased；未新增外部依赖或修改 Cargo.lock。Windows GNU Rust 目标未安装，未做 Windows 目标检查。
+- 未执行真实 Cargo 安装、Windows 实机验收、CI 检查或签名、公证；新预览仅作本地界面验收。
+
+## Unreleased — mise 核心运行时备份与锁定重部署，2026-10-24
+
+- 299 项工作区测试通过，2 项子进程辅助测试按设计忽略；格式检查、严格 Clippy 与工作区二进制构建通过。
+- mise 面板实际读取本机已安装清单；选择为空、部署按钮禁用，未执行运行时安装或更新。
+- 清点只展示已审核的九种 mise core 运行时；Rust 等其他 core 工具不会出现在不可执行的备份/部署选择中，Rust 继续走 rustup 面板。
+- 支持的 mise core 运行时请求会先校验并解析版本渠道，再生成 macOS / Windows 锁文件并按锁安装；成功后回读安装结果并保存固定版清单。清单只包含显式选择的运行时，不导入插件、任务、模板或钩子。
+- mise 环境使用隔离的配置路径，不修改 Shell PATH、全局或项目配置；失败后可能保留已安装的部分运行时，没有自动回滚。部署需要已有 mise。
+- 版本保持 0.10.0 / Unreleased；未添加依赖或修改 Cargo.lock。
+- macOS 本机全工作区严格 Clippy 与 nightly Windows GNU 目标全工作区严格 Clippy 均通过；未执行真实部署、Windows 实机验收、CI 检查或签名、公证，预览包仅作本地验收。
+
+## Unreleased — uv Python 工具备份与重部署，2026-10-24
+
+- 292 项工作区测试通过，2 项子进程辅助测试按设计忽略；格式检查、严格 Clippy 与工作区二进制构建通过。
+- uv 工具清单只读读取现有 3 项工具；macOS 预览中未选择任何工具，重部署按钮保持禁用，未安装或更新软件。
+- 固定版本请求与滚动最新版分别校验；版本冲突的固定部署用 uv 重建所选工具环境，滚动部署用未固定安装请求替换旧约束。继续使用 uv 官方工具目录与已存在运行时；pipx 环境保持独立，不新增依赖或更改 Cargo.lock。
+- 并行测试临时目录重名缺陷已修复并在完整工作区测试中复验。当前仍为 0.10.0 / Unreleased。
+- 未执行真实部署、Windows 目标/设备验收、CI 检查或签名、公证；预览包仅作本地验收。
+
+## Unreleased — 独立退役与可保存部署请求，2026-10-23
+
+- 原生 macOS 窗口核对 223 个候选初始零选择、十类来源、两列领域、虚拟列表和默认中性引导；单选 cargo-edit 后实际审核为 Cargo 1、其他开发提供程序 0。搜索 Store 项目保留隐藏 Cargo 选择且 Store 未选；实际保存/载入恢复选择但确认关闭，重复保存明确拒绝覆盖，未知 confirmed 字段的测试请求被拒且当前草稿保留。请求文件独立解析为唯一 cargo:cargo-edit，覆盖拒绝前后 SHA-256 一致；最终恢复九领域/223 候选零选择。既有偏好、网络方案及旧依赖文件/EXE 摘要未变。
+- 工作区 285 项测试通过，2 个子进程辅助入口按设计忽略。格式检查、macOS 全工作区全目标严格 Clippy、双命令构建与 Windows GNU 全目标严格 Clippy 通过；更新帮助后，20 页双语、最小窗口与两档缩放渲染回归再次通过。
+- 请求回归覆盖十组身份隔离、精确筛选和零隐含 Store、旧 Profile 缺少 Store 字段的安全兼容、未知字段/选择/重复/退役目标拒绝、1 MiB 含换行边界、完整读写且不覆盖、文件与祖先链接/非普通文件拒绝。GUI 状态回归覆盖编辑撤销确认、搜索保留隐藏选择、请求载入先验证后替换、载入成功也不恢复确认，以及任务运行中禁止保存/载入。
+- 已安装清单的失败/不完整状态不参与“已安装”判定；每个编辑器的失败、缺失提供程序、Cargo 配置冲突和 Git 安全目录清理失败计入错误。回归保留现有文件，未运行真实软件安装或系统配置。
+- 旧仓库 API 再次核对 archived=true。当前源码和工作流不含旧仓库 Raw / Contents API 运行地址，相关远程下载、回退与隐式缓存代码已删除；历史来源、旧存储/CLI 标识和旧本地文件保留。锁文件只为 studio-legacy 增加现有内部 studio-core 引用，外部依赖版本和校验值不变。版本保持 0.10.0 / Unreleased。
+- 未查询或监控 CI，未执行 Windows 实机验收、真实部署、旧账本恢复、签名或公证；旧未认证回滚与未审查 Agent 资源仍不开放。
+
 ## Unreleased — 旧部署引擎合并检查点，2026-10-23
 
 - `LTSC_Tools_Backup a8523ab` 的七个后端模块适配进同一 Rust 工作区；新扩展部署页面复用主 worker、取消与跨进程变更锁。273 项工作区测试通过，2 个被忽略入口是由输出压力和取消回归作为子进程调用的辅助测试；并非跳过失败测试。

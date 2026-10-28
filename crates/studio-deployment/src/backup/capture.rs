@@ -70,52 +70,17 @@ pub(super) fn brew_runtime_ready(brew: &Path) -> bool {
     check().unwrap_or(false)
 }
 #[cfg(any(target_os = "macos", test))]
-fn requests(home: &Path) -> Vec<Request> {
-    let brew = first([
-        "/opt/homebrew/bin/brew".into(),
-        "/usr/local/bin/brew".into(),
-    ])
-    .filter(|path| brew_runtime_ready(path));
-    let cargo = first([home.join(".cargo/bin/cargo")]);
-    let uv = first([
+pub(super) fn uv_program(home: &Path) -> Option<PathBuf> {
+    first([
         home.join(".local/bin/uv"),
         home.join(".cargo/bin/uv"),
         "/opt/homebrew/bin/uv".into(),
         "/usr/local/bin/uv".into(),
-    ]);
-    let npm = ["/opt/homebrew", "/usr/local"]
-        .into_iter()
-        .find_map(|prefix| {
-            let prefix = PathBuf::from(prefix);
-            let node = prefix.join("bin/node");
-            let cli = prefix.join("lib/node_modules/npm/bin/npm-cli.js");
-            if !node.is_file() || !cli.is_file() {
-                return None;
-            }
-            let mut result = invocation(node, &[]);
-            result.npm_node = true;
-            result.args = vec![
-                cli.to_string_lossy().into_owned(),
-                "ls".into(),
-                "--global".into(),
-                "--json".into(),
-                "--depth=0".into(),
-                "--long".into(),
-                "--ignore-scripts".into(),
-                "--offline".into(),
-                "--no-progress".into(),
-                "--color=false".into(),
-                "--no-update-notifier".into(),
-                "--no-audit".into(),
-                "--no-fund".into(),
-                "--userconfig=/dev/null".into(),
-                // npm rejects two sources with the same path; /dev is not user writable.
-                "--globalconfig=/dev/null.ltsc-global".into(),
-                format!("--prefix={}", prefix.display()),
-            ];
-            Some(result)
-        });
-    let vscode = [
+    ])
+}
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn vscode_cli_paths(home: &Path) -> Option<(PathBuf, PathBuf)> {
+    [
         PathBuf::from("/Applications/Visual Studio Code.app"),
         home.join("Applications/Visual Studio Code.app"),
     ]
@@ -123,9 +88,56 @@ fn requests(home: &Path) -> Vec<Request> {
     .find_map(|app| {
         let electron = app.join("Contents/MacOS/Electron");
         let cli = app.join("Contents/Resources/app/out/cli.js");
-        if !electron.is_file() || !cli.is_file() {
-            return None;
-        }
+        (electron.is_file() && cli.is_file()).then_some((electron, cli))
+    })
+}
+
+#[cfg(any(target_os = "macos", test))]
+pub(crate) fn npm_cli_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
+    ["/opt/homebrew", "/usr/local"]
+        .into_iter()
+        .find_map(|prefix| {
+            let prefix = PathBuf::from(prefix);
+            let node = prefix.join("bin/node");
+            let cli = prefix.join("lib/node_modules/npm/bin/npm-cli.js");
+            (node.is_file() && cli.is_file()).then_some((node, cli, prefix))
+        })
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn requests(home: &Path) -> Vec<Request> {
+    let brew = first([
+        "/opt/homebrew/bin/brew".into(),
+        "/usr/local/bin/brew".into(),
+    ])
+    .filter(|path| brew_runtime_ready(path));
+    let cargo = first([home.join(".cargo/bin/cargo")]);
+    let uv = uv_program(home);
+    let npm = npm_cli_paths().map(|(node, cli, prefix)| {
+        let mut result = invocation(node, &[]);
+        result.npm_node = true;
+        result.args = vec![
+            cli.to_string_lossy().into_owned(),
+            "ls".into(),
+            "--global".into(),
+            "--json".into(),
+            "--depth=0".into(),
+            "--long".into(),
+            "--ignore-scripts".into(),
+            "--offline".into(),
+            "--no-progress".into(),
+            "--color=false".into(),
+            "--no-update-notifier".into(),
+            "--no-audit".into(),
+            "--no-fund".into(),
+            "--userconfig=/dev/null".into(),
+            // npm rejects two sources with the same path; /dev is not user writable.
+            "--globalconfig=/dev/null.ltsc-global".into(),
+            format!("--prefix={}", prefix.display()),
+        ];
+        result
+    });
+    let vscode = vscode_cli_paths(home).map(|(electron, cli)| {
         let mut result = invocation(electron, &[]);
         result.vscode_node = true;
         result.args = vec![
@@ -133,7 +145,7 @@ fn requests(home: &Path) -> Vec<Request> {
             "--list-extensions".into(),
             "--show-versions".into(),
         ];
-        Some(result)
+        result
     });
     vec![
         Request {

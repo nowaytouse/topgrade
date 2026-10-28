@@ -18,14 +18,22 @@ mod i18n;
 use i18n::{lf, t, tx};
 mod app_pages;
 mod backup;
+mod cargo_tools;
 mod compatibility;
 mod environment;
+mod git_config;
 mod hybrid;
+mod mise_tools;
 mod network;
+mod npm_tools;
 mod power;
+mod python_tools;
 mod rust_toolchains;
+mod scoop_tools;
 mod storage;
 mod theme;
+mod topgrade;
+mod vscode_tools;
 
 use theme::palette;
 
@@ -75,6 +83,27 @@ enum Page {
     About,
 }
 
+const DEFAULT_NAVIGATION_GROUPS: [bool; 3] = [true, cfg!(target_os = "windows"), false];
+impl Page {
+    fn navigation_group(self) -> Option<usize> {
+        match self {
+            Self::Environment | Self::Backup | Self::Network => Some(0),
+            Self::Recipes
+            | Self::Developer
+            | Self::Migration
+            | Self::Compatibility
+            | Self::Workbench
+            | Self::Power
+            | Self::Storage
+            | Self::Software
+            | Self::Features
+            | Self::Maintenance => Some(1),
+            Self::Plan | Self::Recovery | Self::Status => Some(2),
+            Self::Sources | Self::Settings | Self::Help | Self::About => None,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 enum FileOperation {
     Export,
@@ -87,12 +116,36 @@ enum FileOperation {
     SaveBundleReport,
     SaveRustRequest,
     LoadRustRequest,
+    SaveCompatibilityRequest,
+    LoadCompatibilityRequest,
     ExportRustToolchain,
     ExportMise,
     SaveRustReport,
+    SavePythonRequest,
+    LoadPythonRequest,
+    SavePythonReport,
+    SaveCargoRequest,
+    LoadCargoRequest,
+    SaveCargoReport,
+    SaveVscodeRequest,
+    LoadVscodeRequest,
+    SaveVscodeReport,
+    SaveVscodeSettingsProfile,
+    LoadVscodeSettingsProfile,
+    SaveMiseRuntimeRequest,
+    LoadMiseRuntimeRequest,
+    ExportMiseRuntimeManifest,
+    ExportMiseRuntimeLock,
+    SaveMiseRuntimeReport,
     NetworkSave,
     NetworkLoad,
     NetworkExportConfig,
+    SaveGitProfile,
+    LoadGitProfile,
+    SaveGitReport,
+    SaveTopgrade,
+    LoadTopgrade,
+    ExtractTopgrade,
 }
 
 impl FileOperation {
@@ -108,11 +161,49 @@ impl FileOperation {
             Self::SaveBundleReport => tx("保存 Mac 配置结果", "Save Mac configuration result"),
             Self::SaveRustRequest => tx("保存 Rust 重部署请求", "Save Rust redeployment request"),
             Self::LoadRustRequest => tx("载入 Rust 重部署请求", "Load Rust redeployment request"),
+            Self::SaveCompatibilityRequest => {
+                tx("保存扩展部署请求", "Save extended deployment request")
+            }
+            Self::LoadCompatibilityRequest => {
+                tx("载入扩展部署请求", "Load extended deployment request")
+            }
             Self::ExportRustToolchain => {
                 tx("导出 rust-toolchain.toml", "Export rust-toolchain.toml")
             }
             Self::ExportMise => tx("导出 mise.toml", "Export mise.toml"),
             Self::SaveRustReport => tx("保存 Rust 重部署结果", "Save Rust redeployment result"),
+            Self::SavePythonRequest => tx("保存 Python 工具请求", "Save Python tools request"),
+            Self::LoadPythonRequest => tx("载入 Python 工具请求", "Load Python tools request"),
+            Self::SavePythonReport => tx("保存 Python 重部署结果", "Save Python deployment result"),
+            Self::SaveCargoRequest => tx("保存 Cargo 工具请求", "Save Cargo tools request"),
+            Self::LoadCargoRequest => tx("载入 Cargo 工具请求", "Load Cargo tools request"),
+            Self::SaveCargoReport => tx("保存 Cargo 重部署结果", "Save Cargo deployment result"),
+            Self::SaveVscodeRequest => {
+                tx("保存 VS Code 扩展请求", "Save VS Code extensions request")
+            }
+            Self::LoadVscodeRequest => {
+                tx("载入 VS Code 扩展请求", "Load VS Code extensions request")
+            }
+            Self::SaveVscodeReport => tx("保存 VS Code 扩展结果", "Save VS Code extensions result"),
+            Self::SaveVscodeSettingsProfile => {
+                tx("保存 VS Code 设置档案", "Save VS Code settings profile")
+            }
+            Self::LoadVscodeSettingsProfile => {
+                tx("载入 VS Code 设置档案", "Load VS Code settings profile")
+            }
+            Self::SaveMiseRuntimeRequest => tx("保存 mise 运行时请求", "Save mise runtime request"),
+            Self::LoadMiseRuntimeRequest => tx("载入 mise 运行时请求", "Load mise runtime request"),
+            Self::ExportMiseRuntimeManifest => {
+                tx("导出运行时 mise.toml", "Export runtime mise.toml")
+            }
+            Self::ExportMiseRuntimeLock => tx("导出运行时 mise.lock", "Export runtime mise.lock"),
+            Self::SaveMiseRuntimeReport => tx("保存 mise 运行时结果", "Save mise runtime report"),
+            Self::SaveGitProfile => tx("保存 Git 配置档案", "Save Git profile"),
+            Self::LoadGitProfile => tx("载入 Git 配置档案", "Load Git profile"),
+            Self::SaveGitReport => tx("保存 Git 配置结果", "Save Git configuration result"),
+            Self::SaveTopgrade => tx("保存 Topgrade 迁移包", "Save Topgrade package"),
+            Self::LoadTopgrade => tx("载入 Topgrade 迁移包", "Load Topgrade package"),
+            Self::ExtractTopgrade => tx("还原到全新目录", "Extract to a new directory"),
             Self::NetworkSave => tx("保存网络方案", "Save network profile"),
             Self::NetworkLoad => tx("载入网络方案", "Load network profile"),
             Self::NetworkExportConfig => {
@@ -154,6 +245,20 @@ enum WorkerResult {
     Bundle(studio_deployment::environment::BundleReport),
     Rust(studio_deployment::toolchains::RustReport),
     RustInventory(Vec<String>),
+    PythonTools(studio_deployment::python_tools::Report),
+    PythonToolsInventory(Vec<studio_deployment::backup::Package>),
+    CargoTools(studio_deployment::cargo_tools::Report),
+    VSCodeTools(studio_deployment::vscode_tools::Report),
+    VSCodeSettingsCapture(studio_deployment::vscode_settings::SettingsSnapshot),
+    VSCodeSettingsApply(studio_deployment::vscode_settings::SettingsApplyOutcome),
+    NpmTools(studio_deployment::npm_tools::Report),
+    ScoopTools(studio_deployment::scoop_tools::Report),
+    MiseRuntime(studio_deployment::mise_tools::Report),
+    MiseRuntimeInventory(Vec<studio_deployment::mise_tools::InstalledRuntime>),
+    TopgradeCapture(studio_deployment::topgrade::Profile),
+    GitConfigCapture(studio_deployment::git_config::Profile),
+    GitConfigRefresh(studio_deployment::git_config::Profile),
+    GitConfigApply(studio_deployment::git_config::ApplyReport),
     Inspection {
         settings: Vec<studio_platform::SettingState>,
         power: Vec<studio_platform::SettingState>,
@@ -192,6 +297,7 @@ struct Studio {
     deployment_states: BTreeMap<String, (String, String)>,
     last_event: Option<String>,
     page: Page,
+    navigation_groups: [bool; 3],
     category: String,
     query: String,
     dialog: Option<Dialog>,
@@ -235,6 +341,7 @@ impl Studio {
             deployment_states: BTreeMap::new(),
             last_event: None,
             page: Page::Environment,
+            navigation_groups: DEFAULT_NAVIGATION_GROUPS,
             category: String::new(),
             query: String::new(),
             dialog: None,
@@ -316,7 +423,14 @@ impl Studio {
             if cancelled
                 && matches!(
                     &result,
-                    Ok(WorkerResult::Backup(_) | WorkerResult::RustInventory(_))
+                    Ok(WorkerResult::Backup(_)
+                        | WorkerResult::RustInventory(_)
+                        | WorkerResult::PythonToolsInventory(_)
+                        | WorkerResult::MiseRuntimeInventory(_)
+                        | WorkerResult::TopgradeCapture(_)
+                        | WorkerResult::GitConfigCapture(_)
+                        | WorkerResult::GitConfigRefresh(_)
+                        | WorkerResult::VSCodeSettingsCapture(_))
                 )
             {
                 result = Err(tx(
@@ -324,7 +438,13 @@ impl Studio {
                     "Environment collection cancelled; the previous inventory and saved path were preserved.",
                 ).into());
             }
-            self.notice = Some(match result {
+            let quiet_inventory_success = matches!(
+                &result,
+                Ok(WorkerResult::RustInventory(_)
+                    | WorkerResult::PythonToolsInventory(_)
+                    | WorkerResult::MiseRuntimeInventory(_))
+            );
+            let notice = match result {
                 Ok(WorkerResult::Registry(report) | WorkerResult::Power(report)) => Notice {
                     text: lf!(
                         "{}{}\n已变更 {} 项；原值已符合 {} 项。恢复日志：{}",
@@ -365,6 +485,114 @@ impl Studio {
                         text: lf!(
                             "已读取 {count} 项 Rust 工具链；未安装或更新。",
                             "Read {count} Rust toolchains; no installation or update performed.",
+                            count = count
+                        ),
+                        error: false,
+                    }
+                }
+                Ok(WorkerResult::PythonTools(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified,
+                    };
+                    self.backup.python_tools.report = Some(report);
+                    notice
+                }
+                Ok(WorkerResult::PythonToolsInventory(installed)) => {
+                    let count = installed.len();
+                    self.backup.python_tools.inventory = Some(installed);
+                    self.backup.python_tools.confirmed = false;
+                    Notice {
+                        text: lf!(
+                            "已读取 {count} 项 uv 工具；未安装或更新。",
+                            "Read {count} uv tools; no installation or update performed.",
+                            count = count
+                        ),
+                        error: false,
+                    }
+                }
+                Ok(WorkerResult::CargoTools(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified,
+                    };
+                    self.backup.cargo_tools.report = Some(report);
+                    notice
+                }
+                Ok(WorkerResult::VSCodeSettingsCapture(snapshot)) => {
+                    let count = snapshot.settings.len();
+                    let state = &mut self.backup.vscode_tools.settings;
+                    if state.profile.is_none() {
+                        let profile =
+                            studio_deployment::vscode_settings::profile_from_snapshot(&snapshot);
+                        state.selected.clear();
+                        state.profile = Some(profile);
+                    }
+                    state.snapshot = Some(snapshot);
+                    state.confirmed = false;
+                    state.report = None;
+                    Notice {
+                        text: lf!(
+                            "已读取 {count} 项 VS Code 白名单设置；未修改配置。",
+                            "Read {count} allowlisted VS Code settings; configuration was not changed.",
+                            count = count
+                        ),
+                        error: false,
+                    }
+                }
+                Ok(WorkerResult::VSCodeSettingsApply(outcome)) => {
+                    let report = outcome.report;
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified || !report.history_complete || report.cancelled,
+                    };
+                    if let Some(after) = outcome.after {
+                        self.backup.vscode_tools.settings.snapshot = Some(after);
+                    }
+                    self.backup.vscode_tools.settings.report = Some(report);
+                    self.backup.vscode_tools.settings.confirmed = false;
+                    notice
+                }
+                Ok(WorkerResult::VSCodeTools(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified,
+                    };
+                    self.backup.vscode_tools.report = Some(report);
+                    notice
+                }
+                Ok(WorkerResult::NpmTools(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified,
+                    };
+                    self.backup.npm_tools.report = Some(report);
+                    notice
+                }
+                Ok(WorkerResult::ScoopTools(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified,
+                    };
+                    self.backup.scoop_tools.report = Some(report);
+                    notice
+                }
+                Ok(WorkerResult::MiseRuntime(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified,
+                    };
+                    self.backup.mise_tools.report = Some(report);
+                    notice
+                }
+                Ok(WorkerResult::MiseRuntimeInventory(installed)) => {
+                    let count = installed.len();
+                    self.backup.mise_tools.inventory = Some(installed);
+                    self.backup.mise_tools.confirmed = false;
+                    Notice {
+                        text: lf!(
+                            "已读取 {count} 项 mise 核心运行时；未安装或更新。",
+                            "Read {count} mise core runtimes; no installation or update performed.",
                             count = count
                         ),
                         error: false,
@@ -421,6 +649,57 @@ impl Studio {
                     ),
                     error: report.cancelled || report.failed > 0,
                 },
+                Ok(WorkerResult::TopgradeCapture(profile)) => {
+                    let count = profile.files.len();
+                    self.backup.topgrade.accept(profile);
+                    Notice {
+                        text: lf!(
+                            "已采集 {count} 个 Topgrade 文件；请审核后保存。",
+                            "Captured {count} Topgrade files; review before saving.",
+                            count = count
+                        ),
+                        error: false,
+                    }
+                }
+                Ok(WorkerResult::GitConfigCapture(profile)) => {
+                    let count = profile.settings.len();
+                    self.backup.git_config.profile = Some(profile.clone());
+                    self.backup.git_config.current = Some(profile);
+                    self.backup.git_config.selected.clear();
+                    self.backup.git_config.confirmed = false;
+                    self.backup.git_config.report = None;
+                    Notice {
+                        text: lf!(
+                            "已读取 {count} 项受支持的 Git 设置；未修改配置。",
+                            "Read {count} supported Git settings; configuration was not changed.",
+                            count = count
+                        ),
+                        error: false,
+                    }
+                }
+                Ok(WorkerResult::GitConfigRefresh(profile)) => {
+                    let count = profile.settings.len();
+                    self.backup.git_config.current = Some(profile);
+                    self.backup.git_config.confirmed = false;
+                    self.backup.git_config.report = None;
+                    Notice {
+                        text: lf!(
+                            "已刷新 {count} 项 Git 当前值；未修改配置。",
+                            "Refreshed {count} current Git values; configuration was not changed.",
+                            count = count
+                        ),
+                        error: false,
+                    }
+                }
+                Ok(WorkerResult::GitConfigApply(report)) => {
+                    let notice = Notice {
+                        text: report.detail.clone(),
+                        error: !report.verified || report.cancelled,
+                    };
+                    self.backup.git_config.report = Some(report);
+                    self.backup.git_config.confirmed = false;
+                    notice
+                }
                 Ok(WorkerResult::Inspection {
                     settings,
                     power,
@@ -459,7 +738,8 @@ impl Studio {
                     text: error,
                     error: true,
                 },
-            });
+            };
+            self.notice = (!quiet_inventory_success).then_some(notice);
             self.last_operation = self.notice.clone();
             self.refresh_recovery();
         }
@@ -519,7 +799,7 @@ impl Studio {
                 .button(tx("开发网络方案…", "Developer network profile…"))
                 .clicked()
             {
-                self.page = Page::Network;
+                self.navigate_to(Page::Network);
             }
             match &self.network.active {
                 Ok(profile) => {
@@ -695,6 +975,9 @@ impl Studio {
 
     fn navigate_to(&mut self, page: Page) {
         self.page = page;
+        if let Some(index) = page.navigation_group() {
+            self.navigation_groups[index] = true;
+        }
         self.query.clear();
         self.hybrid.visible_tasks = 60;
     }
@@ -775,7 +1058,7 @@ impl Studio {
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
                         ui.spacing_mut().item_spacing.y = 4.0;
-                        for (group, pages) in [
+                        for (index, (group, pages)) in [
                             (
                                 tx("跨平台环境", "Environments"),
                                 vec![
@@ -810,22 +1093,44 @@ impl Studio {
                                     (Page::Status, tx("状态", "Status")),
                                 ],
                             ),
-                        ] {
-                            ui.label(RichText::new(group).size(11.0).color(palette().muted));
-                            ui.add_space(4.0);
-                            for (page, title) in pages {
-                                if navigation_button(
-                                    ui,
-                                    title,
-                                    self.page == page,
-                                    ui.available_width(),
+                        ]
+                        .into_iter()
+                        .enumerate()
+                        {
+                            let expanded = self.navigation_groups[index];
+                            let arrow = if expanded { "▾" } else { "▸" };
+                            if ui
+                                .add_sized(
+                                    [ui.available_width(), 28.0],
+                                    egui::Button::new(
+                                        RichText::new(format!("{arrow} {group}"))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(palette().ink),
+                                    )
+                                    .frame(false),
                                 )
+                                .on_hover_text(tx("展开或收起此组页面", "Show or hide these pages"))
                                 .clicked()
-                                {
-                                    self.navigate_to(page);
+                            {
+                                self.navigation_groups[index] = !expanded;
+                            }
+                            if self.navigation_groups[index] {
+                                ui.add_space(2.0);
+                                for (page, title) in pages {
+                                    if navigation_button(
+                                        ui,
+                                        title,
+                                        self.page == page,
+                                        ui.available_width(),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.navigate_to(page);
+                                    }
                                 }
                             }
-                            ui.add_space(12.0);
+                            ui.add_space(8.0);
                         }
                     });
             });
@@ -885,7 +1190,7 @@ impl Studio {
                     )
                     .clicked()
                     {
-                        self.page = Page::Plan;
+                        self.navigate_to(Page::Plan);
                     }
                     if ui
                         .add_enabled(
@@ -951,6 +1256,14 @@ impl Studio {
                     palette().wash,
                     palette().accent,
                 );
+                if self.page != Page::Help
+                    && ui
+                        .small_button(tx("? 帮助", "? Help"))
+                        .on_hover_text(tx("打开分步使用指南", "Open the step-by-step guide"))
+                        .clicked()
+                {
+                    self.navigate_to(Page::Help);
+                }
             });
         });
         ui.add_space(14.0);
@@ -1899,7 +2212,7 @@ impl Studio {
                 match &mut dialog {
                     Dialog::File { operation, path, error } => {
                         ui.heading(operation.title());
-                        ui.label(RichText::new(if matches!(operation, FileOperation::LoadBackup) { tx("输入开发环境 JSON 备份完整路径。载入不会改变 Windows 方案选择。", "Enter the full environment backup JSON path. Loading does not change Windows selections.") } else if matches!(operation, FileOperation::LoadRustRequest | FileOperation::NetworkLoad) { tx("输入现有 JSON 请求或网络档案的完整路径。载入后仍需审核确认，不会自动执行或启用。", "Enter an existing JSON request or network profile path. Loading still requires review and confirmation; it does not execute or activate automatically.") } else if matches!(operation, FileOperation::Load) { t("输入现有 JSON 档案的完整路径。载入会替换当前选择。") } else { t("输入新文件的完整路径。为保护现有文件，已存在的路径不会被覆盖。") }).color(palette().muted));
+                        ui.label(RichText::new(if matches!(operation, FileOperation::LoadTopgrade) { tx("输入现有 Topgrade 迁移包 JSON 的完整路径。载入后文件全部未选，不会执行或启用。", "Enter the full path of an existing Topgrade package JSON. Files start unselected; loading does not execute or activate anything.") } else if matches!(operation, FileOperation::ExtractTopgrade) { tx("输入一个尚不存在的新目录。仅还原所选文件，完成后仍需审核路径和工具依赖。", "Enter a new directory that does not exist. Only selected files are extracted; review paths and tool dependencies before activation.") } else if matches!(operation, FileOperation::LoadBackup) { tx("输入开发环境 JSON 备份完整路径。载入不会改变 Windows 方案选择。", "Enter the full environment backup JSON path. Loading does not change Windows selections.") } else if matches!(operation, FileOperation::LoadRustRequest | FileOperation::LoadCompatibilityRequest | FileOperation::LoadVscodeRequest | FileOperation::LoadVscodeSettingsProfile | FileOperation::NetworkLoad | FileOperation::LoadGitProfile | FileOperation::LoadTopgrade) { tx("输入现有 JSON 请求或网络档案的完整路径。载入后仍需审核确认，不会自动执行或启用。", "Enter an existing JSON request or network profile path. Loading still requires review and confirmation; it does not execute or activate automatically.") } else if matches!(operation, FileOperation::Load) { t("输入现有 JSON 档案的完整路径。载入会替换当前选择。") } else { t("输入新文件的完整路径。为保护现有文件，已存在的路径不会被覆盖。") }).color(palette().muted));
                         ui.add_space(12.0);
                         ui.add(egui::TextEdit::singleline(path).desired_width(f32::INFINITY).hint_text(t("完整文件路径，例如 /Users/you/Desktop/lt-sc.json")));
                         if let Some(error) = error.as_ref() { ui.colored_label(palette().danger, error); }
@@ -2052,24 +2365,126 @@ impl Studio {
         }
         if matches!(
             operation,
+            FileOperation::SaveCargoRequest
+                | FileOperation::LoadCargoRequest
+                | FileOperation::SaveCargoReport
+        ) {
+            return self.cargo_tools_file_operation(operation, &path);
+        }
+        if matches!(
+            operation,
+            FileOperation::SaveVscodeRequest
+                | FileOperation::LoadVscodeRequest
+                | FileOperation::SaveVscodeReport
+                | FileOperation::SaveVscodeSettingsProfile
+                | FileOperation::LoadVscodeSettingsProfile
+        ) {
+            return self.vscode_tools_file_operation(operation, &path);
+        }
+        if matches!(
+            operation,
+            FileOperation::SavePythonRequest
+                | FileOperation::LoadPythonRequest
+                | FileOperation::SavePythonReport
+        ) {
+            return self.python_tools_file_operation(operation, &path);
+        }
+        if matches!(
+            operation,
+            FileOperation::SaveMiseRuntimeRequest
+                | FileOperation::LoadMiseRuntimeRequest
+                | FileOperation::ExportMiseRuntimeManifest
+                | FileOperation::ExportMiseRuntimeLock
+                | FileOperation::SaveMiseRuntimeReport
+        ) {
+            return self.mise_file_operation(operation, &path);
+        }
+        if matches!(
+            operation,
             FileOperation::NetworkSave
                 | FileOperation::NetworkLoad
                 | FileOperation::NetworkExportConfig
         ) {
             return self.network_file_operation(operation, &path);
         }
+        if matches!(
+            operation,
+            FileOperation::SaveGitProfile
+                | FileOperation::LoadGitProfile
+                | FileOperation::SaveGitReport
+        ) {
+            return self.git_config_file_operation(operation, &path);
+        }
+        if matches!(
+            operation,
+            FileOperation::SaveCompatibilityRequest | FileOperation::LoadCompatibilityRequest
+        ) {
+            if self.worker.is_some() {
+                return Err(tx("请等待当前任务结束后再保存或载入扩展部署请求。", "Wait for the current task before saving or loading an extended deployment request.").into());
+            }
+            self.compatibility_file_operation(operation, &path)
+                .map_err(|error| format!("{error:#}"))?;
+            return Ok(lf!(
+                "扩展部署请求已处理：{}",
+                "Extended deployment request processed: {}",
+                path.display()
+            ));
+        }
+        if matches!(
+            operation,
+            FileOperation::SaveTopgrade
+                | FileOperation::LoadTopgrade
+                | FileOperation::ExtractTopgrade
+        ) {
+            return self.topgrade_file_operation(operation, &path);
+        }
         let catalog = self.catalog.as_ref().map_err(Clone::clone)?;
         match operation {
+            FileOperation::SaveTopgrade
+            | FileOperation::LoadTopgrade
+            | FileOperation::ExtractTopgrade => Err("Topgrade operation was not dispatched".into()),
+            FileOperation::SaveCompatibilityRequest | FileOperation::LoadCompatibilityRequest => {
+                Err("Extended deployment request was not dispatched".into())
+            }
             FileOperation::NetworkSave
             | FileOperation::NetworkLoad
             | FileOperation::NetworkExportConfig => {
                 Err("Network operation was not dispatched".into())
+            }
+            FileOperation::SaveGitProfile
+            | FileOperation::LoadGitProfile
+            | FileOperation::SaveGitReport => {
+                Err("Git configuration operation was not dispatched".into())
             }
             FileOperation::SaveRustRequest
             | FileOperation::LoadRustRequest
             | FileOperation::ExportRustToolchain
             | FileOperation::ExportMise
             | FileOperation::SaveRustReport => Err("Rust operation was not dispatched".into()),
+            FileOperation::SavePythonRequest
+            | FileOperation::LoadPythonRequest
+            | FileOperation::SavePythonReport => {
+                Err("Python tools operation was not dispatched".into())
+            }
+            FileOperation::SaveCargoRequest
+            | FileOperation::LoadCargoRequest
+            | FileOperation::SaveCargoReport => {
+                Err("Cargo tools operation was not dispatched".into())
+            }
+            FileOperation::SaveVscodeRequest
+            | FileOperation::LoadVscodeRequest
+            | FileOperation::SaveVscodeReport
+            | FileOperation::SaveVscodeSettingsProfile
+            | FileOperation::LoadVscodeSettingsProfile => {
+                Err("VS Code extensions operation was not dispatched".into())
+            }
+            FileOperation::SaveMiseRuntimeRequest
+            | FileOperation::LoadMiseRuntimeRequest
+            | FileOperation::ExportMiseRuntimeManifest
+            | FileOperation::ExportMiseRuntimeLock
+            | FileOperation::SaveMiseRuntimeReport => {
+                Err("mise runtime operation was not dispatched".into())
+            }
             FileOperation::SaveBackup
             | FileOperation::LoadBackup
             | FileOperation::ExportBrewfile
@@ -2662,6 +3077,7 @@ mod tests {
             deployment_states: BTreeMap::new(),
             last_event: None,
             page: Page::Recipes,
+            navigation_groups: [true, true, true],
             category: String::new(),
             query: String::new(),
             dialog: None,
@@ -2687,10 +3103,21 @@ mod tests {
     fn merged_workflow_cannot_start_from_a_preview_host() {
         let mut app = preview();
         app.compatibility.options.dev_tools = true;
+        let entry = studio_legacy::request::candidates(&app.compatibility.profile_json)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry.group == studio_legacy::request::Group::Cargo)
+            .unwrap();
+        app.compatibility.selected.insert(entry.key);
         app.compatibility.confirmed = true;
+        let effective = studio_legacy::request::selected_profile(
+            &app.compatibility.profile_json,
+            &app.compatibility.selected,
+        )
+        .unwrap();
         assert!(
             studio_legacy::review(
-                &app.compatibility.profile_json,
+                &effective,
                 app.compatibility.target,
                 app.compatibility.mode,
                 &app.compatibility.options
@@ -2701,6 +3128,40 @@ mod tests {
         assert!(app.worker.is_none());
         assert_eq!(app.selection_count(), 0);
         assert!(app.compatibility.report.is_none());
+    }
+
+    #[test]
+    fn extended_request_io_is_blocked_while_a_task_is_running() {
+        let mut app = preview();
+        let (_sender, receiver) = mpsc::channel();
+        app.worker = Some(Worker {
+            cancel: Arc::new(AtomicBool::new(false)),
+            receiver,
+            thread: None,
+            events: None,
+            label: "test",
+        });
+        let before = app.compatibility.profile_json.clone();
+        for operation in [
+            FileOperation::SaveCompatibilityRequest,
+            FileOperation::LoadCompatibilityRequest,
+        ] {
+            let error = app
+                .file_operation(
+                    operation,
+                    std::env::temp_dir().join("devenv-busy-request.json"),
+                )
+                .unwrap_err();
+            assert_eq!(
+                error,
+                tx(
+                    "请等待当前任务结束后再保存或载入扩展部署请求。",
+                    "Wait for the current task before saving or loading an extended deployment request."
+                )
+            );
+            assert_eq!(app.compatibility.profile_json, before);
+            assert!(app.worker.is_some());
+        }
     }
 
     #[test]
@@ -3098,6 +3559,30 @@ mod tests {
     }
 
     #[test]
+    fn navigation_starts_compact_and_opens_destination_sections() {
+        assert_eq!(
+            DEFAULT_NAVIGATION_GROUPS,
+            [true, cfg!(target_os = "windows"), false]
+        );
+        let mut app = preview();
+        app.navigation_groups = DEFAULT_NAVIGATION_GROUPS;
+
+        app.navigation_groups[1] = false;
+        app.navigate_to(Page::Recipes);
+        assert!(app.page == Page::Recipes);
+        assert!(app.navigation_groups[1]);
+
+        app.navigation_groups[1] = false;
+        app.navigate_to(Page::Plan);
+        assert!(app.navigation_groups[2]);
+        assert!(!app.navigation_groups[1]);
+
+        app.navigation_groups[0] = false;
+        app.navigate_to(Page::Network);
+        assert!(app.navigation_groups[0]);
+    }
+
+    #[test]
     fn every_page_renders_bilingually_at_minimum_size_without_enabling_preview_mutation() {
         let pages = [
             Page::Compatibility,
@@ -3167,7 +3652,10 @@ mod tests {
                     app.power_selected.clone(),
                 );
                 for page in pages {
-                    app.page = page;
+                    app.navigate_to(page);
+                    if let Some(group) = page.navigation_group() {
+                        assert!(app.navigation_groups[group]);
+                    }
                     let context = egui::Context::default();
                     i18n::set_language(language);
                     theme::apply(&context, &app.preferences);

@@ -9,18 +9,27 @@ use std::{
 use studio_core::Target;
 
 pub mod backup;
+pub mod cargo_tools;
 mod developer_ids;
 #[cfg(any(windows, test))]
 mod engine;
 pub mod environment;
+pub mod git_config;
 mod history;
+pub mod mise_tools;
 pub mod network;
+pub mod npm_tools;
 #[cfg(any(windows, test))]
 mod pip;
 #[cfg(any(windows, target_os = "macos", test))]
 mod process;
+pub mod python_tools;
+pub mod scoop_tools;
 mod storage;
 pub mod toolchains;
+pub mod topgrade;
+pub mod vscode_settings;
+pub mod vscode_tools;
 #[cfg(windows)]
 mod windows;
 

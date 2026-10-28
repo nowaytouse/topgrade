@@ -82,7 +82,7 @@ impl Studio {
                     let selected = self.preferences.accent == value;
                     let swatch =
                         theme::Palette::for_theme(ui.ctx().theme() == egui::Theme::Dark, value);
-                    let label = format!("{}{}", tx(zh, en), if selected { " ✓" } else { "" });
+                    let label = tx(zh, en);
                     if ui
                         .add(
                             egui::Button::new((
@@ -522,6 +522,10 @@ impl Studio {
 
     pub(super) fn help_page(&self, ui: &mut egui::Ui) {
         ui.heading(tx("帮助", "Help"));
+        ui.label(tx(
+            "左侧导航分组可点击展开或收起；macOS 默认优先显示跨平台环境，Windows 配置和执行记录可随时展开。右上角 ? 帮助会返回本页。预选或加入方案都不会立即执行，最后请到变更方案复核并分别确认。",
+            "Click a left navigation heading to show or hide its pages. On macOS, cross-platform pages start open; Windows configuration and execution history can be opened when needed. The upper-right ? Help returns here. Presets only prepare choices; review the change plan and confirm each action before anything runs.",
+        ));
         settings_section(
             ui,
             tx(
@@ -533,6 +537,39 @@ impl Studio {
                 ui.label(tx("Mac 环境配置从基础工具或备份中逐项选择 Homebrew formula/cask，审核并导出 Brewfile，或在已准备 Homebrew 的 Mac 上确认配置。依赖可能改变，取消不保证安装器已停止，没有自动回滚。", "Mac configuration selects Homebrew formulae/casks from starter tools or a backup. Review and export a Brewfile, or confirm local configuration after preparing Homebrew. Dependencies can change, installers may continue after cancellation, and no automatic rollback is available."));
                 ui.label(tx("重部署支持 Homebrew 补齐、滚动与 HEAD，HEAD 需要独立渠道回查；Rust 可选择 stable、beta、nightly、固定版本或按日 nightly，保存/载入请求及导出原生 rust-toolchain.toml 和 mise.toml。Rust 需标准位置现有 rustup 与已有官方默认工具链，执行后核对实际编译器版本和提交；mise 目前只导出清单。", "Redeployment supports missing-only, rolling and HEAD Homebrew policies with independent HEAD readback. Rust supports stable, beta, nightly, exact releases and dated nightly, with saved requests and native rust-toolchain.toml/mise.toml export. Rust needs standard rustup with an existing official default; results verify compiler release and commit. mise currently exports manifests only."));
                 ui.label(tx("Windows 备份在迁移页按可信身份映射；筛选和分页保留勾选。Windows 配置使用原有方案和提供程序，WinGet 导出仅含所选 WinGet 软件；其他工具继续使用应用档案。", "Windows backups map trusted identities on the review page; filtering and paging preserve checks. Windows configuration uses the existing workspace and providers. WinGet export contains only selected WinGet applications; other tools remain in app profiles."));
+            },
+        );
+        settings_section(
+            ui,
+            tx("Topgrade 环境迁移", "Topgrade environment migration"),
+            |ui| {
+                ui.label(tx("在环境配置页采集标准 Topgrade 主配置与分段配置；自定义脚本和依赖文件通过附件绝对路径逐项添加。保存为本地迁移包后，可在另一台设备载入、查看原文、选择文件并确认还原到全新目录。", "On the Environment page, capture standard Topgrade main and drop-in configs. Explicitly attach custom scripts and dependency files by absolute path. Save a local package, then load it on another device, review original text, select files and confirm extraction into a new directory."));
+                ui.label(tx("还原不会运行任何命令或覆盖当前配置；Unix 上不恢复脚本执行位。需要另行安装 Topgrade 和外部工具，并审核主目录路径、include 及自定义命令。Topgrade 的 --config 参数会跳过自动分段配置发现，不应只指向导出的主文件就视作完整恢复。", "Extraction never runs commands or overwrites current settings; Unix executable bits are not restored. Install Topgrade and external tools separately, and review home paths, includes and custom commands. Topgrade --config skips automatic drop-in discovery; pointing it at the extracted main file alone does not restore the complete setup."));
+            },
+        );
+        settings_section(
+            ui,
+            tx("编辑器设置档案", "Editor settings profile"),
+            |ui| {
+                ui.label(tx(
+                    "选择 VS Code 稳定版、Insiders 或 Cursor，再读取当前电脑的默认用户设置；也可先载入一份档案。逐项勾选要迁移的设置，检查本机差异并确认应用。切换编辑器会清空旧的本机对比和勾选，但保留档案以便迁移。",
+                    "Choose VS Code Stable, Insiders or Cursor and read its default user settings, or load a profile. Select settings one by one, review local differences and confirm. Switching editors clears the old comparison and checks while keeping the portable profile.",
+                ));
+                ui.label(tx(
+                    "只处理 21 项通用白名单，保留注释和未选值；不复制扩展、工作区、账号、密钥或命名配置档。应用前关闭所选编辑器；写入不提供自动回滚。",
+                    "Only 21 common allowlisted settings are handled; comments and unchecked values remain. Extensions, workspaces, accounts, secrets and named profiles are excluded. Close the selected editor before applying; automatic rollback is unavailable.",
+                ));
+            },
+        );
+        settings_section(
+            ui,
+            tx(
+                "扩展部署与可保存请求",
+                "Extended deployment and saved requests",
+            ),
+            |ui| {
+                ui.label(tx("在 Windows 配置的扩展部署页，先启用需要的领域，再按来源搜索和勾选软件、扩展或模型。所有项目初始未选；关闭领域会保留选择，但只执行启用领域中的项目。Store 应用也需明确选择。", "In Windows Extended deployment, enable the capabilities you need, then filter and select packages, extensions or models. Items start unchecked. Disabling a capability preserves selections but only enabled capabilities run. Store products also need explicit selection."));
+                ui.label(tx("保存请求记录候选配置与选择，不包含执行确认。载入后重新审核；错误不会覆盖当前草稿，已有文件不会被保存操作覆盖。编辑高级 Profile 会清空项目选择和确认。旧仓库已退役，当前流程无需读取其远端清单。", "Saved requests contain candidate configuration and selections, never execution approval. Review again after loading. Failed loads preserve the open draft, and saves never overwrite an existing file. Editing the advanced Profile clears item selections and approval. The retired repository's remote inventory is no longer used."));
             },
         );
         settings_section(
