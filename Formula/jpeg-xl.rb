@@ -1,5 +1,5 @@
 class JpegXl < Formula
-  desc "JPEG XL reference implementation - upstream HEAD"
+  desc "Reference implementation of JPEG XL - upstream HEAD"
   homepage "https://jpeg.org/jpegxl/index.html"
   license "BSD-3-Clause"
 
@@ -12,8 +12,8 @@ class JpegXl < Formula
   depends_on "sphinx-doc" => :build
 
   depends_on "brotli"
-  depends_on "giflib"
   depends_on "gdk-pixbuf"
+  depends_on "giflib"
   depends_on "highway"
   depends_on "imath"
   depends_on "jpeg-turbo"
@@ -63,16 +63,15 @@ class JpegXl < Formula
     # Fix nested JPEG XL gdk-pixbuf loader RPATH on macOS.
     if OS.mac?
       loaders = Dir[(lib/"gdk-pixbuf-2.0/*/loaders/libpixbufloader-jxl.so").to_s]
-      odie "Expected exactly one JPEG XL loader" unless loaders.size == 1
+      odie "Expected exactly one JPEG XL loader" if loaders.size != 1
 
-      loader = loaders.first
-      rpaths = shell_output("otool -l #{loader}").scan(/path (.*?) \(offset \d+\)/).flatten
+      loader = Pathname(loaders.first)
+      rpaths = loader.rpaths(resolve_variable_references: false)
 
       if rpaths.include?("@loader_path/../lib")
-        system "install_name_tool", "-rpath",
-               "@loader_path/../lib", "@loader_path/../../..", loader
+        loader.change_rpath("@loader_path/../lib", "@loader_path/../../..")
         system "codesign", "--force", "--sign", "-", loader
-      elsif !rpaths.include?("@loader_path/../../..")
+      elsif rpaths.exclude?("@loader_path/../../..")
         odie "Unexpected JPEG XL loader RPATH: #{rpaths.inspect}"
       end
 
@@ -83,7 +82,6 @@ class JpegXl < Formula
   end
 
   test do
-
     if OS.mac?
       loaders = Dir[(lib/"gdk-pixbuf-2.0/*/loaders/libpixbufloader-jxl.so").to_s]
       assert_equal 1, loaders.size

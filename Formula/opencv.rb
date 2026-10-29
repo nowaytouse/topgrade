@@ -39,7 +39,6 @@ class Opencv < Formula
       type :backport
       resolves "https://github.com/opencv/opencv/pull/29662"
     end
-
   end
 
   livecheck do
@@ -120,7 +119,6 @@ class Opencv < Formula
     depends_on "gtk+3"
     depends_on "zlib-ng-compat"
   end
-
 
   def install
     resource("contrib").stage buildpath/"opencv_contrib"
