@@ -26,7 +26,13 @@ DevEnv Studio 现在是唯一维护入口。`LTSC_Tools_Backup` 的配置、映�
 
 ## 双平台开发环境
 
-环境备份页在 macOS 采集 Homebrew formula/cask、Cargo、uv、NPM 全局包、VS Code 扩展；Windows 采集 Cargo、uv、NPM、一个已注册标准 CPython 可见的 Pip 分发和 VS Code 扩展。mise core 已安装运行时在环境配置页单独只读采集；可选择显示版本并保存为严格请求，作为后续重部署备份。采集使用本地有界命令，不安装、更新或引导工具。每类来源显示完整、未找到或失败；失败和取消保留上次结果，未找到不等于软件已卸载。Windows 软件全集、所有 Python 环境和项目依赖不在备份范围内。
+首次使用从环境配置页的三步入口开始：保存环境备份 → 一键准备工具 → 核对后配置。Mac 基础方案只预选工具、使用补齐模式，并定位到工具审核区域；安装仍需已保存且重新核验的 Mac 清单和明确确认。Windows 继续按用途选择现有方案，再进入变更方案审核。右上角“? 使用帮助”提供当前页面的三步说明和返回入口，帮助往返保留搜索与选择；完整手册可展开查看。
+
+Mac 还可按 Rust、Python、Web 用途准备基础依赖，按钮说明列出所含工具，保留已有选择；运行时渠道、NPM 包和扩展仍需在各自面板审核。Topgrade、Git、Rust、uv、Cargo 的空面板默认收起，需要时展开；标题提示已有清单、草稿或上次结果，用户可随时收起而不丢选择。成功读取工具清单即使没有弹出提示，也会在状态页保留最近结果。
+
+备份页按“获取工具清单 → 检查范围并保存 → 选择后续流程”引导，持续显示完整、部分、未找到、失败的来源数；清单不完整时仍可保存已有记录。成功换一份清单会清除旧搜索与相关待审选择，载入失败或任务忙碌时保留原工作。后续入口按本机和清单平台提示 Mac 配置或 Windows 映射，载入与进入审核都不自动安装。
+
+环境备份页在 macOS 采集 Homebrew formula/cask、Cargo、uv、NPM 全局包、VS Code 扩展；Windows 采集 Cargo、uv、NPM、一个已注册标准 CPython 可见的 Pip 分发、VS Code 扩展及 Scoop 清单。mise core 已安装运行时在环境配置页单独只读采集；可选择显示版本并保存为严格请求，作为后续重部署备份。采集使用本地有界命令，不安装、更新或引导工具。每类来源显示完整、未找到或失败；失败和取消保留上次结果，未找到不等于软件已卸载。Windows 软件全集、所有 Python 环境和项目依赖不在备份范围内。
 
 环境配置页提供 macOS 基础工具一键预选和 Windows 用途方案入口；它们只准备待审选择，不会跳过变更计划的核对与确认。采集后可搜索、保存新 JSON 备份、重新载入，再进入环境配置：Mac 选择基础工具或备份中的 Homebrew 项目，审核生成的 Brewfile，导出或明确在本机配置；mise 可在 macOS/Windows 安装选中的核心运行时。Windows 从备份审核可信任务，也可选择现有混合组合和软件目录；迁移初始不勾选。mise 安装不会修改 Shell 激活或项目/全局配置，完成后导出的固定版 mise.toml 与锁文件需一并审核和放入目标项目。只有完整采集的来源参与映射；包版本保留为观测信息，不被偷换成 Windows 版本锁定。备份只包含工具清单和版本，不复制二进制、项目、密钥、配置文件或虚拟环境，也不是一键精确还原。文件保留在本地，不上传 GitHub。Mac 执行前需保存并审核 Homebrew 清单，使用私有生成的 Brewfile，先 Bundle install --no-upgrade，再独立 check；依赖仍可能改变，没有自动回滚。Cargo 可在 Mac 按审核目录选择滚动版、精确版本或固定上游 Git HEAD 重部署；VS Code 扩展可从完整 Mac 清单逐项选取，精确版本或 Marketplace 当前版本重部署并回读默认稳定版配置文件。扩展具有与 VS Code 相同的权限且无法自动回滚；扩展部署本身不恢复编辑器设置或账号。另有独立的编辑器设置档案：支持 VS Code 稳定版、Insiders 与 Cursor 的默认用户配置，覆盖 macOS/Windows/Linux 的 21 项通用白名单 JSONC 合并，由用户逐项审核；不迁移工作区/命名 Profile、扩展账号、密钥或代理。NPM 可从已保存的 Mac 清单逐项恢复精确版本或自选 dist-tag；安装脚本关闭并回读核验。可单独导出选中 Windows 软件的原生 WinGet JSON，跨工具档案继续保留其他提供程序。完整范围见[环境备份说明](docs/MAC_BACKUP.md)与[成熟项目接入契约](docs/ENVIRONMENT_SOURCES.md)。
 
@@ -35,6 +41,8 @@ DevEnv Studio 现在是唯一维护入口。`LTSC_Tools_Backup` 的配置、映�
 环境配置页可独立备份 Topgrade 主配置、`topgrade.d/*.toml` 及明确添加的本地主目录内脚本/依赖文本文件。迁移包保留原文字节、相对目录和原可执行标记；载入后先查看原文，再逐文件选择并确认还原到一个全新目录。现有配置不会被覆盖，导入和还原不执行任何命令，Unix 上不恢复脚本执行位。包内可能包含本机路径与自定义命令，应保存在私人位置。此功能与软件清单备份独立，不会自动打包二进制、项目工作区、外部 include 或全部工具依赖。
 
 命令行支持 `devenv-studio topgrade-backup --output /absolute/topgrade.json --include /absolute/script`（`--include` 可重复），以及 `devenv-studio topgrade-extract --input /absolute/topgrade.json --output /absolute/new-directory --all`；也可用重复的 `--file` 精选文件。新目录和新档案均拒绝覆盖。目标设备的 Topgrade、工具安装、主目录路径和自定义命令须另行审核，详见[重部署范围](docs/REDEPLOYMENT.md#topgrade-配置与脚本迁移包)。
+
+迁移包也保留 fork 的自定义配置原文；重部署须核对来源仓库、固定提交和安装记录，版本号相同不代表实现兼容。本设备现用 Topgrade fork 的来源与资源附件边界见[重部署说明](docs/REDEPLOYMENT.md#fork-环境与安装来源)。本仓库已配置兼容依赖滚动策略，保留 Windows 绑定的配套版本约束。
 
 ## 开发环境重部署与渠道
 
@@ -49,6 +57,8 @@ Python 工具区新增 macOS/Windows 共用的 uv 命令行工具重部署：读
 ## 开发网络环境
 
 新增网络环境页，可为下一次 GUI 部署保存“继承代理环境／直连／明确 HTTP 代理”和 npm、Python、Cargo 软件源。代理不含认证信息，软件源仅接受受限 HTTPS；启用前对照已启用内容与草稿，保存原值、记录历史并独立回读。支持 JSON 保存/载入、旧档案恢复，以及 Git、Cargo、npm、Pip、uv 原生配置导出；导出不覆盖用户现有工具配置。
+
+网络页先选择连接方式，再核对并启用；软件源位于高级折叠区，草稿摘要和真实适用范围保持可见。启用前会在写锁内检查已启用方案是否仍与审核时一致；其他实例或外部工具改变有效设置后，本次启用会停止，需重新读取、审核和确认，避免旧草稿覆盖较新的设置。
 
 网络方案实际接入本应用的 Homebrew、rustup、mise、uv、macOS Cargo，以及 Windows Cargo/npm/Pip/uv 部署。每次任务固定一份配置，传入真实参数与子进程环境，并写入部署证据；保持 npm 禁脚本、Pip wheel-only 等既有保护。它不修改系统代理、DNS、VPN、SSH、WinGet、DISM 或 VS Code 网络，也不提供网络隔离。官方 Cargo 请求仍可能受已有本地 source 配置影响；自定义 mirror 使用明确 source replacement。详见[网络配置范围与原生契约](docs/NETWORK.md)。
 
@@ -74,7 +84,9 @@ Python 工具区新增 macOS/Windows 共用的 uv 命令行工具重部署：读
 
 Windows 配置可从方案工作区开始，提供日常桌面、Rust开发、Python工具、Python数据与交互、Web开发和WSL组件准备六种混合方案。每个组合同时列出设置、软件、工具或扩展；检查后明确加入当前选择，仍可逐项修改，再保存为同一份v3档案或导出完整方案。加入组合不会执行系统变更。
 
-迁移页面可读取旧工具的SetupProfile 2.2.0或schema 1 Mac清单JSON，也可拖入文件。报告逐项区分已映射、需手动处理和未支持；初始不勾选，由用户决定哪些映射加入当前方案。只接受当前可信目录内的精确任务，保留其他选择并校验互斥设置。未迁移的私密字段不回显其值，原文件保持不变。Mac功能映射不保证相同版本、构建选项或二进制。
+迁移页面可读取本应用的Mac/Windows备份、旧SetupProfile/Mac清单，以及WinGet 2.0导出JSON，也可拖入文件。报告逐项区分已映射、需手动处理和未支持；初始不勾选，由用户决定哪些映射加入当前方案。只接受当前可信目录内的精确任务，保留其他选择并校验互斥设置。未迁移的私密字段不回显其值，原文件保持不变。Mac功能映射不保证相同版本、构建选项或二进制。
+
+已有Windows软件清单可通过 `winget export --output winget.json --include-versions` 手动导出，请使用新的输出文件名并保留旧清单；迁移页提供说明和命令复制，环境配置页也有迁移入口。导入只分析文件中声明的标准社区来源及包身份：唯一可信目录映射才可勾选，Store、自定义源、未知或重复身份，以及带渠道、范围、安装参数或未知属性的条目保留待审说明。来源标识不是下载内容或目标机软件源配置的认证；程序不自动添加或替换来源。版本只作信息，不恢复原版本或安装参数，也不保证清单包含全部已安装软件。勾选后复用原计划和Windows执行门禁，不调用 `winget import`。Mac可分析和导出，实际执行需要受支持的Windows设备。
 
 Windows 开发环境提供Cargo、uv、Pip、NPM和Microsoft VS Code五个实际执行适配器。计划先执行明确选中的WinGet软件，再执行开发任务，最后处理功能与维护；开发提供程序按任务重新查找，避免软件安装后仍沿用缺失状态。提供程序来自固定安装位置，不执行导入档案里的命令。Rust链接器/SDK、兼容Python和网络源需已准备好，uv不会自动下载Python。旧SetupProfile及Mac清单中的NPM包仅在当前目录有完全相同ID时映射；Pip按规范化发行包名匹配，37项中包含旧固定清单全部26项；Scoop、Cursor配置和其余系统调优仍保留未迁移说明。
 
@@ -159,6 +171,7 @@ cargo run -p devenv-studio -- power
 cargo run -p devenv-studio -- providers
 cargo run -p devenv-studio -- backup --output /absolute/path/mac-backup.json
 cargo run -p devenv-studio -- migrate --target win11-ltsc-2024 --input examples/mac-development-backup.json
+cargo run -p devenv-studio -- migrate --target win11-ltsc-2024 --input examples/winget-export.json
 cargo run -p devenv-studio -- plan --target win11-ltsc-2024 --recipe python-data
 cargo run -p devenv-studio -- storage-status
 cargo run -p devenv-studio -- plan --profile examples/storage-workspace.json
@@ -202,5 +215,7 @@ cargo build --release --locked -p devenv-studio
 工作区包含 `studio-core`（配置与计划）、`studio-platform`（注册表与恢复）、`studio-deployment`（软件、功能、维护及进程历史）和 `devenv-studio`（原生界面与命令行）。设计与首版边界见 [DESIGN.md](docs/DESIGN.md)，验证记录见 [VALIDATION.md](docs/VALIDATION.md)，版本选择与发布检查点见 [RELEASING.md](docs/RELEASING.md)。
 
 Check 工作流在三种桌面系统上运行检查；Package desktop 工作流需手动触发，生成对应运行器平台的可执行文件及许可证，不自动发布 Release。当前仓库不附带未经验证的旧 EXE。
+
+若 Actions 提示付款或支出限制、且任务没有任何步骤或日志，需由账户所有者在 [Billing & licensing](https://github.com/settings/billing) 检查付款状态和 Actions 预算；仓库代码及重跑任务不能解除该门禁。页面没有可处理问题时，可按 [GitHub 账户计费锁说明](https://docs.github.com/en/billing/how-tos/troubleshooting/locked-account) 联系 Support。`macos-latest` 的 ARM 容量排队通知是独立的服务提示；保留原生 ARM 检查与打包覆盖，不将其视作源码检查通过或失败。
 
 与旧工具的实际功能差距见 [LEGACY_PARITY.md](docs/LEGACY_PARITY.md)，后续迁移顺序见 [ROADMAP.md](docs/ROADMAP.md)，变更记录见 [CHANGELOG.md](CHANGELOG.md)。采用 MIT 许可证；上游版权与许可证完整保留。

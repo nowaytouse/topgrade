@@ -242,6 +242,11 @@ enum WorkerResult {
     Deployment(studio_deployment::DeploymentReport),
     StorageStatus(Result<studio_deployment::StorageStatus, String>),
     Backup(studio_deployment::backup::Snapshot),
+    Migration {
+        path: String,
+        target: Target,
+        report: Result<crate::migration::MigrationReport, String>,
+    },
     Bundle(studio_deployment::environment::BundleReport),
     Rust(studio_deployment::toolchains::RustReport),
     RustInventory(Vec<String>),
@@ -297,6 +302,8 @@ struct Studio {
     deployment_states: BTreeMap<String, (String, String)>,
     last_event: Option<String>,
     page: Page,
+    help_origin: Option<Page>,
+    help_focus_requested: bool,
     navigation_groups: [bool; 3],
     category: String,
     query: String,
@@ -328,7 +335,7 @@ impl Studio {
             preferences,
             preferences_error,
             last_operation: None,
-            history: studio_deployment::history().map_err(|error| format!("{error:#}")),
+            history: Ok(Vec::new()),
             catalog: studio_core::load_catalog().map_err(|e| format!("{e:#}")),
             deployment_catalog: studio_deployment::catalog().map_err(|e| format!("{e:#}")),
             winget: studio_deployment::winget_capability(),
@@ -341,6 +348,8 @@ impl Studio {
             deployment_states: BTreeMap::new(),
             last_event: None,
             page: Page::Environment,
+            help_origin: None,
+            help_focus_requested: false,
             navigation_groups: DEFAULT_NAVIGATION_GROUPS,
             category: String::new(),
             query: String::new(),
@@ -444,6 +453,7 @@ impl Studio {
                     | WorkerResult::PythonToolsInventory(_)
                     | WorkerResult::MiseRuntimeInventory(_))
             );
+            let migration_result = matches!(&result, Ok(WorkerResult::Migration { .. }));
             let notice = match result {
                 Ok(WorkerResult::Registry(report) | WorkerResult::Power(report)) => Notice {
                     text: lf!(
@@ -470,6 +480,11 @@ impl Studio {
                     notice
                 }
                 Ok(WorkerResult::Backup(snapshot)) => self.accept_backup(snapshot),
+                Ok(WorkerResult::Migration {
+                    path,
+                    target,
+                    report,
+                }) => self.accept_migration_analysis(path, target, report, cancelled),
                 Ok(WorkerResult::Rust(report)) => {
                     let notice = Notice {
                         text: report.detail.clone(),
@@ -739,9 +754,12 @@ impl Studio {
                     error: true,
                 },
             };
-            self.notice = (!quiet_inventory_success).then_some(notice);
-            self.last_operation = self.notice.clone();
-            self.refresh_recovery();
+            self.last_operation = Some(notice.clone());
+            self.notice = (!(quiet_inventory_success || (migration_result && !notice.error)))
+                .then_some(notice);
+            if !migration_result {
+                self.refresh_recovery();
+            }
         }
         if self.worker.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -974,11 +992,24 @@ impl Studio {
     }
 
     fn navigate_to(&mut self, page: Page) {
+        let preserve_query =
+            page == Page::Help || (self.page == Page::Help && self.help_origin == Some(page));
+        if page == Page::Help {
+            self.help_focus_requested = true;
+            if self.page != Page::Help {
+                self.help_origin = Some(self.page);
+            }
+        } else {
+            self.help_origin = None;
+            self.help_focus_requested = false;
+        }
         self.page = page;
         if let Some(index) = page.navigation_group() {
             self.navigation_groups[index] = true;
         }
-        self.query.clear();
+        if !preserve_query {
+            self.query.clear();
+        }
         self.hybrid.visible_tasks = 60;
     }
 
@@ -1243,8 +1274,10 @@ impl Studio {
                         } else {
                             preview_host_name()
                         },
-                        if matches!(self.page, Page::Backup | Page::Environment | Page::Network)
-                            && cfg!(any(target_os = "macos", windows))
+                        if matches!(
+                            self.page,
+                            Page::Backup | Page::Environment | Page::Network | Page::Status
+                        ) && cfg!(any(target_os = "macos", windows))
                         {
                             tx("本机开发环境", "Local developer environment")
                         } else if self.host.can_apply {
@@ -1258,8 +1291,11 @@ impl Studio {
                 );
                 if self.page != Page::Help
                     && ui
-                        .small_button(tx("? 帮助", "? Help"))
-                        .on_hover_text(tx("打开分步使用指南", "Open the step-by-step guide"))
+                        .button(tx("? 使用帮助", "? How to use"))
+                        .on_hover_text(tx(
+                            "查看当前页面的操作步骤，随后可返回继续",
+                            "Read the steps for this page, then return to continue",
+                        ))
                         .clicked()
                 {
                     self.navigate_to(Page::Help);
@@ -1375,26 +1411,28 @@ impl Studio {
                         }
                     }
                 });
-            if ui
-                .add_enabled(self.worker.is_none(), egui::Button::new(t("载入档案")))
-                .clicked()
-            {
-                self.open_file(FileOperation::Load);
-            }
-            if ui
-                .add_enabled(self.worker.is_none(), egui::Button::new(t("保存档案")))
-                .clicked()
-            {
-                self.open_file(FileOperation::Save);
-            }
-            if ui
-                .add_enabled(
-                    self.worker.is_none() && self.selection_count() > 0,
-                    egui::Button::new(t("检查所选项目状态")),
-                )
-                .clicked()
-            {
-                self.start_inspect();
+            if self.page != Page::Migration {
+                if ui
+                    .add_enabled(self.worker.is_none(), egui::Button::new(t("载入档案")))
+                    .clicked()
+                {
+                    self.open_file(FileOperation::Load);
+                }
+                if ui
+                    .add_enabled(self.worker.is_none(), egui::Button::new(t("保存档案")))
+                    .clicked()
+                {
+                    self.open_file(FileOperation::Save);
+                }
+                if ui
+                    .add_enabled(
+                        self.worker.is_none() && self.selection_count() > 0,
+                        egui::Button::new(t("检查所选项目状态")),
+                    )
+                    .clicked()
+                {
+                    self.start_inspect();
+                }
             }
         });
         ui.label(
@@ -1726,11 +1764,6 @@ impl Studio {
                 return;
             }
         };
-        let display_catalog = studio_deployment::Catalog {
-            revision: catalog.revision.clone(),
-            tasks: catalog.tasks.iter().map(localized_task).collect(),
-        };
-        let catalog = &display_catalog;
         let query = self.query.trim().to_lowercase();
         let tasks: Vec<_> = catalog
             .tasks
@@ -1740,17 +1773,16 @@ impl Studio {
                     && (self.page != Page::Developer
                         || self.hybrid.developer_filter.is_empty()
                         || task.kind == self.hybrid.developer_filter)
-                    && (query.is_empty()
-                        || format!(
-                            "{} {} {} {:?} {:?}",
-                            task.title,
-                            task.description,
-                            task.id,
-                            task.package_id,
-                            task.feature_name
-                        )
-                        .to_lowercase()
-                        .contains(&query))
+            })
+            .map(localized_task)
+            .filter(|task| {
+                query.is_empty()
+                    || format!(
+                        "{} {} {} {:?} {:?}",
+                        task.title, task.description, task.id, task.package_id, task.feature_name
+                    )
+                    .to_lowercase()
+                    .contains(&query)
             })
             .collect();
         ui.label(lf!(
@@ -3043,8 +3075,12 @@ fn logo(ui: &mut egui::Ui, size: f32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use anyhow::Context as _;
+    use std::sync::atomic::AtomicU64;
 
-    fn preview() -> Studio {
+    static DIRECTORY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn preview() -> Studio {
         Studio {
             compatibility: compatibility::UiState::default(),
             hybrid: hybrid::HybridState::default(),
@@ -3077,6 +3113,8 @@ mod tests {
             deployment_states: BTreeMap::new(),
             last_event: None,
             page: Page::Recipes,
+            help_origin: None,
+            help_focus_requested: false,
             navigation_groups: [true, true, true],
             category: String::new(),
             query: String::new(),
@@ -3235,13 +3273,14 @@ mod tests {
     -> anyhow::Result<()> {
         use studio_deployment::network::{Format, NetworkProfile, ProxyMode};
         let dir = std::env::temp_dir().join(format!(
-            "studio-network-gui-{}-{}",
+            "studio-network-gui-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+                .as_nanos(),
+            DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&dir).context("Create isolated network GUI test directory")?;
         let mut app = preview();
         let original = app.network.active.clone().unwrap();
         let profile = NetworkProfile {
@@ -3310,13 +3349,14 @@ mod tests {
         };
         app.network.active = Ok(profile.clone());
         let dir = std::env::temp_dir().join(format!(
-            "studio-network-scope-{}-{}",
+            "studio-network-scope-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+                .as_nanos(),
+            DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&dir)?;
+        std::fs::create_dir(&dir).context("Create isolated network GUI test directory")?;
         let path = dir.join("network.json");
         let output = path.clone();
         let (release, wait) = mpsc::channel();
@@ -3454,6 +3494,154 @@ mod tests {
     }
 
     #[test]
+    fn deployment_filters_keep_localized_search_and_provider_boundaries() {
+        fn labels(app: &mut Studio) -> Vec<(bool, String)> {
+            let context = egui::Context::default();
+            context.enable_accesskit();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(980.0, 1600.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.deployment_page(ui));
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| {
+                    node.label().or_else(|| node.value()).map(|text| {
+                        (
+                            node.role() == egui::accesskit::Role::CheckBox,
+                            text.to_owned(),
+                        )
+                    })
+                })
+                .collect()
+        }
+
+        let catalog = studio_deployment::catalog().unwrap();
+        for language in [Language::ZhCn, Language::EnUs] {
+            i18n::set_language(language);
+            let mut app = preview();
+            app.preferences.language = language;
+            app.deployment_catalog = Ok(catalog.clone());
+            app.deployment_selected.insert(catalog.tasks[0].id.clone());
+            let selection = app.deployment_selected.clone();
+            for (page, category, provider) in [
+                (Page::Maintenance, "maintenance", ""),
+                (Page::Storage, "storage", ""),
+                (Page::Features, "features", ""),
+                (Page::Developer, "developer", "cargo"),
+            ] {
+                let task = catalog
+                    .tasks
+                    .iter()
+                    .find(|task| {
+                        task.category == category && (provider.is_empty() || task.kind == provider)
+                    })
+                    .unwrap();
+                let title = localized_task(task).title;
+                app.page = page;
+                app.hybrid.developer_filter = provider.into();
+                app.query = title.to_uppercase();
+                assert!(
+                    labels(&mut app)
+                        .iter()
+                        .any(|(checkbox, label)| *checkbox && label == &title)
+                );
+                if page == Page::Developer {
+                    app.hybrid.developer_filter = "uv".into();
+                    let empty = labels(&mut app);
+                    assert!(
+                        !empty
+                            .iter()
+                            .any(|(checkbox, label)| *checkbox && label == &title)
+                    );
+                    assert!(empty.iter().any(|(_, label)| label == t("没有匹配的项目")));
+                }
+                app.page = Page::Software;
+                let empty = labels(&mut app);
+                assert!(
+                    !empty
+                        .iter()
+                        .any(|(checkbox, label)| *checkbox && label == &title)
+                );
+                assert!(empty.iter().any(|(_, label)| label == t("没有匹配的项目")));
+            }
+            assert_eq!(app.deployment_selected, selection);
+            assert_eq!(app.deployment_catalog.as_ref().unwrap(), &catalog);
+            assert!(app.worker.is_none() && app.dialog.is_none());
+        }
+        i18n::set_language(Language::ZhCn);
+    }
+
+    #[test]
+    #[ignore = "manual bounded localization preparation profile; no UI latency assertion"]
+    fn deployment_localization_preparation_profile() {
+        fn median_ns(mut prepare: impl FnMut() -> (Vec<studio_deployment::Task>, usize)) -> u128 {
+            for _ in 0..3 {
+                std::hint::black_box(prepare());
+            }
+            let mut samples = Vec::new();
+            for _ in 0..5 {
+                let start = std::time::Instant::now();
+                for _ in 0..10 {
+                    std::hint::black_box(prepare());
+                }
+                samples.push(start.elapsed().as_nanos() / 10);
+            }
+            samples.sort_unstable();
+            samples[2]
+        }
+
+        let catalog = studio_deployment::catalog().unwrap();
+        for language in [Language::ZhCn, Language::EnUs] {
+            i18n::set_language(language);
+            for (category, provider) in [
+                ("software", ""),
+                ("features", ""),
+                ("maintenance", ""),
+                ("storage", ""),
+                ("developer", "cargo"),
+            ] {
+                let matches = |task: &&studio_deployment::Task| {
+                    task.category == category && (provider.is_empty() || task.kind == provider)
+                };
+                let needed = catalog.tasks.iter().filter(matches).count();
+                let before = median_ns(|| {
+                    let tasks: Vec<_> = catalog.tasks.iter().map(localized_task).collect();
+                    let count = tasks.iter().filter(matches).count();
+                    (tasks, count)
+                });
+                let after = median_ns(|| {
+                    let tasks: Vec<_> = catalog
+                        .tasks
+                        .iter()
+                        .filter(matches)
+                        .map(localized_task)
+                        .collect();
+                    let count = tasks.len();
+                    (tasks, count)
+                });
+                println!(
+                    "{language:?} {category}/{provider}: localized {} -> {needed}; median preparation {before} -> {after} ns/call (5 rounds x 10 calls)",
+                    catalog.tasks.len()
+                );
+            }
+        }
+        i18n::set_language(Language::ZhCn);
+    }
+
+    #[test]
     fn quit_closes_idle_viewport_but_cancels_and_keeps_active_worker_open() {
         let context = egui::Context::default();
         let mut idle = preview();
@@ -3580,6 +3768,53 @@ mod tests {
         app.navigation_groups[0] = false;
         app.navigate_to(Page::Network);
         assert!(app.navigation_groups[0]);
+    }
+
+    #[test]
+    fn contextual_help_returns_to_the_original_page_without_losing_selection_or_filter() {
+        let mut app = preview();
+        app.page = Page::Software;
+        app.query = "git".into();
+        app.deployment_selected.insert("software-git-git".into());
+        let selected = app.deployment_selected.clone();
+        app.navigate_to(Page::Help);
+        assert!(app.help_origin == Some(Page::Software));
+        assert_eq!(app.query, "git");
+        app.navigate_to(Page::Help);
+        assert!(app.help_origin == Some(Page::Software));
+        app.navigate_to(app.help_origin.unwrap());
+        assert!(app.page == Page::Software && app.help_origin.is_none());
+        assert_eq!(app.query, "git");
+        assert_eq!(app.deployment_selected, selected);
+        assert!(app.worker.is_none());
+
+        app.navigate_to(Page::Help);
+        app.navigate_to(Page::Network);
+        assert!(app.help_origin.is_none());
+        assert!(app.query.is_empty());
+        assert_eq!(app.deployment_selected, selected);
+    }
+
+    #[test]
+    fn help_opens_at_its_current_steps_once_without_starting_work() {
+        for page in [Page::Environment, Page::Software, Page::Network] {
+            let mut app = preview();
+            app.page = page;
+            app.navigate_to(Page::Help);
+            assert!(app.help_focus_requested);
+            let context = egui::Context::default();
+            for _ in 0..2 {
+                let mut output = context.run_ui(Default::default(), |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| app.help_page(ui));
+                });
+                output.textures_delta.clear();
+                assert!(!app.help_focus_requested);
+                assert!(app.help_origin == Some(page));
+                assert!(app.worker.is_none());
+            }
+            app.navigate_to(Page::Help);
+            assert!(app.help_focus_requested);
+        }
     }
 
     #[test]
@@ -3786,13 +4021,14 @@ mod tests {
             }
         }
         let path = std::env::temp_dir().join(format!(
-            "ltsc-migration-profile-{}-{}",
+            "ltsc-migration-profile-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+                .as_nanos(),
+            DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path)?;
+        std::fs::create_dir(&path).context("Create isolated GUI profile test directory")?;
         let directory = TestDirectory(path);
         let profile_path = directory.0.join("reviewed-profile.json");
         workspace_io::save(
@@ -3883,13 +4119,14 @@ mod tests {
             }
         }
         let path = std::env::temp_dir().join(format!(
-            "ltsc-power-gui-{}-{}",
+            "ltsc-power-gui-{}-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)?
-                .as_nanos()
+                .as_nanos(),
+            DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
         ));
-        std::fs::create_dir(&path)?;
+        std::fs::create_dir(&path).context("Create isolated GUI profile test directory")?;
         let directory = TestDirectory(path);
         let mut app = preview();
         app.catalog = Ok(studio_core::load_catalog()?);
@@ -3982,13 +4219,14 @@ mod tests {
             }
         }
         let directory = TestDir(std::env::temp_dir().join(format!(
-                "studio-backup-gui-{}-{}",
+                "studio-backup-gui-{}-{}-{}",
                 std::process::id(),
                 std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)?
-                    .as_nanos()
+                    .as_nanos(),
+            DIRECTORY_SEQUENCE.fetch_add(1, Ordering::Relaxed)
             )));
-        std::fs::create_dir(&directory.0)?;
+        std::fs::create_dir(&directory.0).context("Create isolated backup GUI test directory")?;
         let mut app = preview();
         let snapshot: studio_deployment::backup::Snapshot = serde_json::from_slice(
             include_bytes!("../../../examples/mac-development-backup.json"),
@@ -4073,6 +4311,75 @@ mod tests {
                 && app.power_selected.is_empty()
         );
         Ok(())
+    }
+
+    #[test]
+    fn quiet_inventory_success_keeps_last_status_without_a_popup() {
+        for (result, provider) in [
+            (WorkerResult::RustInventory(Vec::new()), "Rust"),
+            (WorkerResult::PythonToolsInventory(Vec::new()), "uv"),
+            (WorkerResult::MiseRuntimeInventory(Vec::new()), "mise"),
+        ] {
+            let mut app = preview();
+            app.last_operation = Some(Notice {
+                text: "Previous synthetic failure".into(),
+                error: true,
+            });
+            let (sender, receiver) = mpsc::channel();
+            assert!(sender.send(Ok(result)).is_ok());
+            app.worker = Some(Worker {
+                cancel: Arc::new(AtomicBool::new(false)),
+                receiver,
+                thread: None,
+                events: None,
+                label: "synthetic inventory",
+            });
+            app.poll_worker(&egui::Context::default());
+            assert!(app.worker.is_none());
+            assert!(app.notice.is_none(), "Inventory success should stay quiet");
+            let status = app
+                .last_operation
+                .as_ref()
+                .expect("Keep the inventory status");
+            assert!(!status.error);
+            assert!(status.text.contains(provider));
+        }
+    }
+
+    #[test]
+    fn inventory_cancellation_and_errors_keep_visible_status() {
+        for (result, cancelled) in [
+            (Ok(WorkerResult::RustInventory(Vec::new())), true),
+            (Ok(WorkerResult::PythonToolsInventory(Vec::new())), true),
+            (Ok(WorkerResult::MiseRuntimeInventory(Vec::new())), true),
+            (Err("Synthetic inventory failure".into()), false),
+        ] {
+            let mut app = preview();
+            let (sender, receiver) = mpsc::channel();
+            assert!(sender.send(result).is_ok());
+            app.worker = Some(Worker {
+                cancel: Arc::new(AtomicBool::new(cancelled)),
+                receiver,
+                thread: None,
+                events: None,
+                label: "synthetic inventory",
+            });
+            app.poll_worker(&egui::Context::default());
+            assert!(app.worker.is_none());
+            let notice = app
+                .notice
+                .as_ref()
+                .expect("Keep cancellation and errors visible");
+            let status = app
+                .last_operation
+                .as_ref()
+                .expect("Keep cancellation and errors in Status");
+            assert!(notice.error && status.error);
+            assert_eq!(notice.text, status.text);
+            if !cancelled {
+                assert_eq!(status.text, "Synthetic inventory failure");
+            }
+        }
     }
 
     #[test]

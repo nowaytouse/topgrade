@@ -1,5 +1,47 @@
 # DevEnv Studio — design record
 
+## Unreleased — responsive inventory analysis and verified file-open ABIs
+
+Migration analysis uses the existing global worker, cancellation and status lifecycle. The UI validates the absolute path and rejects a second task before changing review state. Both successful and failed reads carry the captured path and target; cancelled or stale results never replace the current review. Success remains initially unselected and does not change pages or installation choices. Read-only migration completion avoids an unrelated recovery-history refresh.
+
+Moving the read off the UI thread keeps navigation and help available while the operating system waits for a file-access decision. It does not interrupt a blocked kernel call: cancel requests discard results after the current read returns, and closing still waits for the existing worker. The application does not grant system file permissions itself.
+
+Deployment history and legacy draft readers explicitly choose Linux/Android `O_NOFOLLOW` for x86/x86_64 (`0x20000`) and arm/aarch64 (`0x8000`); unverified architectures fail with a controlled unsupported error. This fixes the former x86 constant on ARM while preserving the metadata, identity and bounded-read checks. Values were verified against fixed [Linux ARM64](https://github.com/torvalds/linux/blob/v6.17/arch/arm64/include/uapi/asm/fcntl.h), [Linux ARM](https://github.com/torvalds/linux/blob/v6.17/arch/arm/include/uapi/asm/fcntl.h), [generic Linux](https://github.com/torvalds/linux/blob/v6.17/include/uapi/asm-generic/fcntl.h), [Android ARM64](https://github.com/aosp-mirror/platform_bionic/blob/android-16.0.0_r1/libc/kernel/uapi/asm-arm64/asm/fcntl.h) and [Android ARM](https://github.com/aosp-mirror/platform_bionic/blob/android-16.0.0_r1/libc/kernel/uapi/asm-arm/asm/fcntl.h) headers. Parameterized host-independent checks are not Linux/Android native filesystem acceptance.
+
+## Unreleased — native WinGet inventory review
+
+WinGet export JSON enters the existing migration analyzer, CLI and GUI report. The reader retains duplicate-key, byte, shape, string and collection limits; its new file checks reject non-regular/link inputs and changed identity or metadata. Verified platform-specific open flags protect the final component on macOS, Linux x86_64/aarch64 and Windows. This does not promise race-free ancestor traversal or nonblocking I/O for every regular file or ABI.
+
+Only schema 2.0 and the fixed community-source declaration can propose unique applicable tasks from the current trusted package catalog. Store/custom sources, duplicates, unknown identities and extra installation requirements remain visible review rows. Versions are bounded metadata, never executable arguments or installation pins; private source/option values are withheld. The source declaration is not origin authentication, and no source is automatically added or replaced. Unknown attributes and empty lists are handled by this application's review contract, not described as full upstream schema/import compatibility.
+
+The migration workbench keeps the same initially empty selection, report indices, pagination, target/path validity, merge validation and Windows execution gate. Its target picker omits unrelated workspace-load/save/inspect actions so inventory import has one unambiguous entry. A short export guide copies a static command only. No new installer, provider, downloaded script or dependency is introduced; the existing native identity exporter is covered by export-to-analysis round trips.
+
+## Unreleased — purpose-based prerequisites and readable task status
+
+Mac Rust, Python and Web starter purposes select subsets of the existing seven reviewed Homebrew candidates. Every requested identity must resolve before selection changes; invalid, empty or duplicate subsets fail as a whole. Preparation merges with existing choices, uses missing-only policy and clears stale confirmation/result state. It leaves Rust channels, other provider selections and Windows workspaces untouched. The existing general starter action and Windows recipes remain available. These are prerequisite choices, not a complete language environment or a new installer.
+
+Topgrade, Git, Rust, uv and Cargo retain their existing panels behind stable expandable sections. Empty panels initially collapse; inventory, draft and prior-result hints use existing state. Default opening never overrides a user's later decision to collapse a section, and unrelated workers do not expand all panels. Context help and the prerequisite explanation point to the existing provider-specific review and execution boundaries.
+
+Quiet inventory completion now updates the session's last-operation record independently of its transient popup. Rust, uv and mise reads can remain quiet while Status reports the actual completion; cancellation and errors remain visible. Startup uses an empty history placeholder until the existing unconditional recovery refresh performs its single authoritative read before construction returns. This removes one redundant deployment-history scan without changing refresh or error propagation, and does not establish an end-to-end startup timing improvement.
+
+Status distinguishes the running operating system from the Windows adapter's host detection, target and plan execution capability. A Windows preview-only result does not describe the Mac provider workflows as unavailable; those panels retain their own prerequisites and execution checks.
+
+## Unreleased — inventory guidance and guarded network review
+
+The backup page reuses the existing capture, file picker, migration and environment workflows in three steps: acquire an inventory, review its coverage and save it, then choose the next platform workflow. Provider details stay expandable and large package lists remain virtualized. Persistent counts distinguish complete, partial, unavailable and failed sources; incomplete records can be saved without being presented as a complete environment. Accepting a new inventory clears only related filters, selections and confirmation, while invalid imports and busy operations preserve the current work.
+
+Networking presents a connection choice and draft summary first. Custom package sources and the full comparison use existing expandable sections; the actual application scope sits immediately before confirmation. Activation passes the displayed active profile as its review baseline. Under the existing writer lock, the backend rejects a changed profile before creating history or replacing it; unreadable baselines cannot activate. The comparison concerns effective profile values: a missing file equals the default profile and JSON formatting alone is not a configuration change. Exact prior bytes, publication checks and readback remain required.
+
+Catalog pages filter category and developer provider before cloning and localizing task display fields. Localized text search, task order, stable identities and executable payloads retain their existing behavior. A bounded manual profile measures only this preparation stage, not end-to-end frame time or native user-perceived latency. No cache, additional installer or dependency is introduced.
+
+## Unreleased — guided preparation and contextual help
+
+The environment landing page leads with backup, preparation and review. On macOS the existing Homebrew workbench follows immediately; starter preparation adds the reviewed defaults, chooses missing-only policy, clears filters and prior confirmation/result state, and requests a single scroll to review. Active workers disable draft edits at both the UI and helper boundaries. The saved-inventory readback, host checks and explicit execution approval remain in the existing backend path. No additional installer or setup engine is introduced; Homebrew Bundle remains the native execution contract ([official behavior](https://docs.brew.sh/Brew-Bundle-and-Brewfile)). Other provider workflows and Windows recipe selection remain available.
+
+Help uses the existing Page identity and navigation method to remember its origin. Each context starts with three concrete steps and a return action; the existing full handbook remains expandable. A help round trip retains the search filter and selections, while navigation to another workspace continues to clear the old filter. Copy distinguishes Mac provider panels, Windows change plans and extended deployment; it no longer describes implemented mise deployment as export-only. Existing palette, native controls and selection tokens are reused.
+
+These changes improve the guided entry flow; they do not establish complete all-page usability, performance benchmarks, Windows device acceptance or remote CI results. Those remain separate evidence requirements for the ongoing product goal.
+
 ## Unreleased — legacy engine consolidation
 
 Seven owner-authorized Rust backend modules from LTSC_Tools_Backup are adapted into studio-legacy. Extended deployment is a page of the same GUI and uses the root worker, cancellation flag and the same Windows mutation.lock as modern registry/power workflows. It introduces no second executable, window, UAC identity or independent maintenance project. Cross-platform parsing/review is separated from a supported-Windows-only execute boundary; a canonical reviewed configuration is checked again before mutation.

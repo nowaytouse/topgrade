@@ -221,62 +221,79 @@ impl Studio {
             }
         });
         ui.label(RichText::new(tx("来自当前主机、已验证目录与实际执行报告；不推测系统健康度。","Actual host information, validated catalogs and execution reports. No inferred health score.")).color(palette().muted));
-        settings_section(ui, tx("主机与能力", "Host and capabilities"), |ui| {
-            property(ui, tx("运行主机", "Host"), &self.host.name);
-            property(ui, tx("方案目标", "Plan target"), self.target.label());
-            property(
-                ui,
-                tx("已识别的 Windows", "Detected Windows"),
-                self.host.target.map(|target| target.label()).unwrap_or(tx(
-                    "未识别受支持的 Windows",
-                    "No supported Windows identified",
-                )),
-            );
-            property(
-                ui,
-                tx("执行模式", "Execution mode"),
-                if self.mutation_available() {
-                    tx(
-                        "可在当前目标执行；仍需最终确认",
-                        "Execution available for this target; final confirmation required",
-                    )
-                } else if self.worker.is_some() {
-                    tx(
-                        "任务运行中，禁止并发执行",
-                        "A task is running; concurrent execution is disabled",
-                    )
-                } else {
-                    tx(
-                        "方案预览 / 导出；本机执行不可用",
-                        "Plan preview / export; execution unavailable",
-                    )
-                },
-            );
-            property(
-                ui,
-                "WinGet",
-                if self.winget.available {
-                    tx(
-                        "已识别微软应用安装程序执行别名",
-                        "Microsoft App Installer alias identified",
-                    )
-                } else {
-                    tx(
-                        "当前不可用；查看软件部署页的检测详情",
-                        "Unavailable; see capability details on the Software page",
-                    )
-                },
-            );
-            egui::CollapsingHeader::new(tx(
-                "原始主机与能力诊断",
-                "Raw host and capability diagnostics",
-            ))
-            .id_salt("status-host-raw")
-            .show(ui, |ui| {
-                ui.label(&self.host.explanation);
-                ui.label(&self.winget.detail);
-            });
-        });
+        settings_section(
+            ui,
+            tx("本机与 Windows 方案", "This device and Windows plans"),
+            |ui| {
+                ui.label(tx(
+                "本节的执行能力仅针对 Windows 系统方案；开发工具的可用条件请在环境配置页分别核对。",
+                "Execution capability in this section applies to Windows system plans. Check each developer tool panel on Environment for its requirements.",
+            ));
+                property(ui, tx("运行平台", "Operating system"), std::env::consts::OS);
+                property(
+                    ui,
+                    tx("Windows 主机检测", "Windows host detection"),
+                    &self.host.name,
+                );
+                property(
+                    ui,
+                    tx("Windows 方案目标", "Windows plan target"),
+                    self.target.label(),
+                );
+                property(
+                    ui,
+                    tx("已识别的 Windows", "Detected Windows"),
+                    self.host.target.map(|target| target.label()).unwrap_or(tx(
+                        "未识别受支持的 Windows",
+                        "No supported Windows identified",
+                    )),
+                );
+                property(
+                    ui,
+                    tx("Windows 方案执行", "Windows plan execution"),
+                    if self.mutation_available() {
+                        tx(
+                            "可在当前目标执行；仍需最终确认",
+                            "Execution available for this target; final confirmation required",
+                        )
+                    } else if self.worker.is_some() {
+                        tx(
+                            "任务运行中，禁止并发执行",
+                            "A task is running; concurrent execution is disabled",
+                        )
+                    } else {
+                        tx(
+                            "仅预览或导出 Windows 方案",
+                            "Windows plan preview or export only",
+                        )
+                    },
+                );
+                property(
+                    ui,
+                    "WinGet",
+                    if self.winget.available {
+                        tx(
+                            "已识别微软应用安装程序执行别名",
+                            "Microsoft App Installer alias identified",
+                        )
+                    } else {
+                        tx(
+                            "当前不可用；查看软件部署页的检测详情",
+                            "Unavailable; see capability details on the Software page",
+                        )
+                    },
+                );
+                egui::CollapsingHeader::new(tx(
+                    "原始主机与能力诊断",
+                    "Raw host and capability diagnostics",
+                ))
+                .id_salt("status-host-raw")
+                .show(ui, |ui| {
+                    ui.label(&self.host.explanation);
+                    ui.label(&self.winget.detail);
+                });
+            },
+        );
         settings_section(ui, tx("目录与选择", "Catalogs and selection"), |ui| {
             match &self.catalog {
                 Ok(catalog) => {
@@ -520,11 +537,309 @@ impl Studio {
         }
     }
 
-    pub(super) fn help_page(&self, ui: &mut egui::Ui) {
+    pub(super) fn help_page(&mut self, ui: &mut egui::Ui) {
+        let origin = self.help_origin;
+        let (title, steps) = match origin {
+            Some(Page::Backup) => (
+                tx("备份工具清单", "Back up your tool inventory"),
+                [
+                    tx(
+                        "采集这台电脑的工具清单，或载入已有备份；先检查哪些来源完整、部分完成或未找到。",
+                        "Capture this machine's tool inventory or load a backup; check which sources are complete, partial or unavailable.",
+                    ),
+                    tx(
+                        "将清单保存到本地；它记录工具与版本，不包含项目、工具配置、凭据或完整系统。",
+                        "Save the inventory locally. It records tools and versions, excluding projects, tool settings, credentials and a full system image.",
+                    ),
+                    tx(
+                        "按页面的平台提示继续：配置 macOS 工具，或审核 Windows 映射；仍需逐项选择并单独确认执行。",
+                        "Follow the platform guidance to configure macOS tools or review Windows mappings; select items and confirm execution separately.",
+                    ),
+                ],
+            ),
+            Some(Page::Environment) => (
+                tx("配置开发环境", "Set up your developer environment"),
+                [
+                    tx(
+                        "先在环境备份页采集或载入清单，并保存到本地。",
+                        "Capture or load an inventory on Environment backup, then save it locally.",
+                    ),
+                    tx(
+                        if cfg!(target_os = "macos") {
+                            "按 Rust、Python、Web 用途准备基础工具，或使用通用基础；查看所选项目，再按需展开其他工具面板。"
+                        } else {
+                            "按用途选择 Windows 方案，查看包含的工具与设置；其他运行时和配置可按需展开。"
+                        },
+                        if cfg!(target_os = "macos") {
+                            "Prepare Rust, Python or Web prerequisites, or general starter tools. Review the selection, then expand other tool panels as needed."
+                        } else {
+                            "Choose a Windows recipe and review its tools and settings; expand other runtimes and configuration panels as needed."
+                        },
+                    ),
+                    tx(
+                        "Mac 在对应工具面板勾选确认后配置；Windows 系统方案到变更方案审核。",
+                        "On Mac, confirm in the relevant tool panel before configuring. Review Windows system plans on Change plan.",
+                    ),
+                ],
+            ),
+            Some(Page::Recipes) => (
+                tx(
+                    "按用途准备 Windows 方案",
+                    "Prepare a Windows plan by purpose",
+                ),
+                [
+                    tx(
+                        "先选择目标 Windows 版本，再选择 Rust、Python、Web 等用途。",
+                        "Choose the target Windows version, then a purpose such as Rust, Python or Web.",
+                    ),
+                    tx(
+                        "查看包含的设置和软件，点击加入当前方案；之后仍可逐项修改。",
+                        "Review the included settings and software, then add them to the workspace; every item remains editable.",
+                    ),
+                    tx(
+                        "加入后打开变更方案。仅在受支持的 Windows 本机分别确认执行；其他系统可预览。",
+                        "Adding opens Change plan. Execute only after separate confirmations on a supported Windows host; other systems can preview.",
+                    ),
+                ],
+            ),
+            Some(Page::Network) => (
+                tx("设置本应用使用的网络", "Set the network used by this app"),
+                [
+                    tx(
+                        "选择沿用当前网络、直连或手动代理；只有需要自定义软件源时才展开高级设置。",
+                        "Choose inherited settings, a direct connection or a manual proxy; open advanced sources only when you need custom package sources.",
+                    ),
+                    tx(
+                        "检查草稿摘要和适用范围，确认后启用；完整前后对比可展开查看，后续适用任务会固定使用该方案。",
+                        "Check the draft summary and scope, then confirm and activate. Expand the full comparison if needed; supported later tasks pin that profile.",
+                    ),
+                    tx(
+                        "原生配置只导出为新文件。此页不修改系统代理、DNS 或 VPN。",
+                        "Native settings export to new files only. This page does not change system proxy, DNS or VPN.",
+                    ),
+                ],
+            ),
+            Some(Page::Migration) => (
+                tx(
+                    "从旧清单选择要迁移的项目",
+                    "Select items from an older inventory",
+                ),
+                [
+                    tx(
+                        "选择应用备份、旧档案或 WinGet 导出 JSON，并核对目标 Windows 版本。",
+                        "Choose an app backup, legacy profile or WinGet export JSON, then check the Windows target.",
+                    ),
+                    tx(
+                        "点击分析并等待报告。若系统询问文件访问权限，请自行允许或拒绝；期间仍可查看帮助。分析不会自动勾选或安装。",
+                        "Analyze and wait for the report. If the system asks for file access, allow or deny it yourself; help remains available meanwhile. Analysis selects and installs nothing automatically.",
+                    ),
+                    tx(
+                        "勾选需要的映射后加入当前方案，再到变更方案检查并确认。",
+                        "Select the mappings you need and add them to the workspace, then review and confirm on Change plan.",
+                    ),
+                ],
+            ),
+            Some(Page::Compatibility) => (
+                tx("使用扩展部署", "Use extended deployment"),
+                [
+                    tx(
+                        "先启用需要的领域，再按来源搜索并勾选软件、扩展或模型。",
+                        "Enable the capabilities you need, then filter and select software, extensions or models.",
+                    ),
+                    tx(
+                        "审核本页的实际请求；可以先保存请求，载入后仍需重新确认。",
+                        "Review the actual request on this page; you can save it first, and loading it requires fresh confirmation.",
+                    ),
+                    tx(
+                        "确认范围和限制后再执行。自定义安装可能留下部分变更，没有通用回滚。",
+                        "Confirm the scope and limits before executing. Custom installations may leave partial changes and have no general rollback.",
+                    ),
+                ],
+            ),
+            Some(
+                Page::Workbench
+                | Page::Developer
+                | Page::Software
+                | Page::Features
+                | Page::Maintenance,
+            ) => (
+                tx(
+                    "选择 Windows 配置项目",
+                    "Select Windows configuration items",
+                ),
+                [
+                    tx(
+                        "核对顶部的目标 Windows 版本；预览目标不等于已检测到那台电脑。",
+                        "Check the Windows target at the top; a preview target does not identify a real machine.",
+                    ),
+                    tx(
+                        "只勾选需要的项目，再打开变更方案查看操作、权限和限制。",
+                        "Select only the items you need, then open Change plan to inspect actions, permissions and limits.",
+                    ),
+                    tx(
+                        "在受支持的 Windows 本机分别确认执行。安装与维护不能通过设置恢复撤销。",
+                        "Confirm each execution area on a supported Windows host. Settings recovery cannot undo installations or maintenance.",
+                    ),
+                ],
+            ),
+            Some(Page::Power) => (
+                tx("调整插电时的电源设置", "Adjust plugged-in power settings"),
+                [
+                    tx(
+                        "查看当前电源方案，只选择需要的插电 AC 参数。",
+                        "Review the current power scheme and select only the plugged-in AC values you need.",
+                    ),
+                    tx(
+                        "核对原值与拟用值，再确认应用；电池 DC 参数不会改变。",
+                        "Review original and requested values, then confirm; battery DC values remain unchanged.",
+                    ),
+                    tx(
+                        "需要恢复时使用独立电源恢复记录；方案改变或原值冲突会停止覆盖。",
+                        "Use the separate power recovery record when needed; scheme changes or value conflicts stop overwrites.",
+                    ),
+                ],
+            ),
+            Some(Page::Storage) => (
+                tx("检查或维护磁盘", "Inspect or maintain disks"),
+                [
+                    tx(
+                        "先查看卷与操作范围，分清分析和优化。",
+                        "Review volumes and operation scope first, and distinguish analysis from optimization.",
+                    ),
+                    tx(
+                        "只选择需要的磁盘任务，检查权限和维护限制后确认执行。",
+                        "Select the disk tasks you need and confirm only after reviewing permissions and maintenance limits.",
+                    ),
+                    tx(
+                        "完成后查看真实执行记录。优化不是文件备份，也没有通用回滚。",
+                        "Review the actual execution record afterwards. Optimization is not a file backup and has no general rollback.",
+                    ),
+                ],
+            ),
+            Some(Page::Plan) => (
+                tx("确认将要执行的变更", "Confirm the requested changes"),
+                [
+                    tx(
+                        "逐项核对实际操作、适用目标、权限和警告；移除不需要的项目。",
+                        "Check exact actions, target applicability, permissions and warnings; remove unwanted items.",
+                    ),
+                    tx(
+                        "可以先保存或导出方案。保存不表示已安装或已应用。",
+                        "Save or export the plan first if useful. Saving does not install or apply anything.",
+                    ),
+                    tx(
+                        "满足本机执行条件后，分别确认设置、电源或部署；完成后查看真实结果。",
+                        "Once host prerequisites are met, confirm settings, power or deployment separately, then inspect actual results.",
+                    ),
+                ],
+            ),
+            Some(Page::Recovery) => (
+                tx(
+                    "检查记录并恢复支持的原值",
+                    "Inspect records and restore supported originals",
+                ),
+                [
+                    tx(
+                        "选择对应的原值记录，核对来源、时间和操作范围。",
+                        "Choose the original-value record and check its source, time and scope.",
+                    ),
+                    tx(
+                        "先审核恢复计划；发生外部修改或记录校验失败时停止处理。",
+                        "Review the recovery plan first; external changes or invalid records stop the operation.",
+                    ),
+                    tx(
+                        "明确确认后只恢复该记录支持的设置；软件安装和系统维护另行处理。",
+                        "Explicit confirmation restores only settings supported by that record; handle installations and maintenance separately.",
+                    ),
+                ],
+            ),
+            Some(Page::Settings) => (
+                tx("调整界面", "Adjust the interface"),
+                [
+                    tx(
+                        "选择语言、明暗主题、强调色和界面缩放，立即查看效果。",
+                        "Choose language, light or dark theme, accent and scale to preview the result.",
+                    ),
+                    tx(
+                        "点击保存后，下次启动继续使用；设置文件错误会在页面中说明。",
+                        "Save to keep the choices for the next launch; settings-file errors are shown on the page.",
+                    ),
+                    tx(
+                        "返回刚才页面继续工作；外观设置不会运行环境配置。",
+                        "Return to your previous page to continue; appearance settings do not configure the environment.",
+                    ),
+                ],
+            ),
+            Some(Page::Status | Page::Sources | Page::About) => (
+                tx("核对状态、结果与来源", "Check status, results and sources"),
+                [
+                    tx(
+                        "查看本机识别结果和最近操作，分清成功、失败、取消与部分完成。",
+                        "Inspect host detection and recent operations, distinguishing success, failure, cancellation and partial completion.",
+                    ),
+                    tx(
+                        "遇到问题时保留真实错误与执行记录；项目来源用于核对功能和许可证边界。",
+                        "Preserve actual errors and execution records when troubleshooting; sources document functionality and license boundaries.",
+                    ),
+                    tx(
+                        "返回刚才页面处理相应问题；取消不会自动撤销已完成的变更。",
+                        "Return to the relevant page to address the issue; cancellation does not undo completed changes.",
+                    ),
+                ],
+            ),
+            Some(Page::Help) | None => (
+                tx("从这里开始", "Start here"),
+                [
+                    tx(
+                        "打开环境备份，采集这台电脑或载入已有清单，然后保存。",
+                        "Open Environment backup, capture this machine or load an inventory, then save it.",
+                    ),
+                    tx(
+                        "在环境配置选择基础工具；Windows 也可按用途选择常见方案。",
+                        "Select starter tools on Environment; for Windows you can also choose a recipe by purpose.",
+                    ),
+                    tx(
+                        "先审核具体变更，再明确确认执行。每页右上角的 ? 帮助会解释当前操作。",
+                        "Review exact changes before explicitly confirming execution. The ? Help button explains the current page.",
+                    ),
+                ],
+            ),
+        };
+        let guide = surface_frame().show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.add(egui::Label::new(RichText::new(title).heading()).wrap());
+            ui.add_space(8.0);
+            for (index, step) in steps.into_iter().enumerate() {
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new(format!("{}.", index + 1))
+                            .color(palette().accent)
+                            .strong(),
+                    );
+                    ui.add(egui::Label::new(step).wrap());
+                });
+                ui.add_space(6.0);
+            }
+            if let Some(page) = origin {
+                if primary(ui, tx("返回刚才页面", "Back to previous page"), true).clicked() {
+                    self.navigate_to(page);
+                }
+            } else if primary(ui, tx("打开环境配置", "Open Environment"), true).clicked() {
+                self.navigate_to(Page::Environment);
+            }
+        });
+        if std::mem::take(&mut self.help_focus_requested) {
+            guide.response.scroll_to_me(Some(egui::Align::Min));
+        }
+        ui.add_space(14.0);
+        egui::CollapsingHeader::new(tx("完整使用手册", "Complete user guide"))
+            .id_salt(("help-handbook", origin.is_some()))
+            .default_open(origin.is_none())
+            .show(ui, |ui| {
         ui.heading(tx("帮助", "Help"));
         ui.label(tx(
-            "左侧导航分组可点击展开或收起；macOS 默认优先显示跨平台环境，Windows 配置和执行记录可随时展开。右上角 ? 帮助会返回本页。预选或加入方案都不会立即执行，最后请到变更方案复核并分别确认。",
-            "Click a left navigation heading to show or hide its pages. On macOS, cross-platform pages start open; Windows configuration and execution history can be opened when needed. The upper-right ? Help returns here. Presets only prepare choices; review the change plan and confirm each action before anything runs.",
+            "左侧导航分组可点击展开或收起；macOS 默认优先显示跨平台环境，Windows 配置和执行记录可随时展开。右上角 ? 帮助会先说明当前页面的操作，并可返回原页面。预选和加入方案都不会立即执行：Mac 在对应工具面板确认，Windows 系统方案在变更方案复核并分别确认。",
+            "Click a left navigation heading to show or hide its pages. On macOS, cross-platform pages start open; Windows configuration and execution history can be opened when needed. The upper-right ? Help explains the current page and lets you return. Presets only prepare choices: confirm Mac tools in their panels and review Windows system plans on Change plan before separate execution confirmations.",
         ));
         settings_section(
             ui,
@@ -535,7 +850,7 @@ impl Studio {
             |ui| {
                 ui.label(tx("在环境备份页明确采集当前 Mac 或 Windows，再保存本地清单。完整、未找到与失败分别记录；清单不包含项目、凭据、配置文件或虚拟环境。", "Explicitly capture this Mac or Windows machine on the backup page, then save a local inventory. Complete, unavailable and failed are distinct. Projects, credentials, settings and virtual environments are not included."));
                 ui.label(tx("Mac 环境配置从基础工具或备份中逐项选择 Homebrew formula/cask，审核并导出 Brewfile，或在已准备 Homebrew 的 Mac 上确认配置。依赖可能改变，取消不保证安装器已停止，没有自动回滚。", "Mac configuration selects Homebrew formulae/casks from starter tools or a backup. Review and export a Brewfile, or confirm local configuration after preparing Homebrew. Dependencies can change, installers may continue after cancellation, and no automatic rollback is available."));
-                ui.label(tx("重部署支持 Homebrew 补齐、滚动与 HEAD，HEAD 需要独立渠道回查；Rust 可选择 stable、beta、nightly、固定版本或按日 nightly，保存/载入请求及导出原生 rust-toolchain.toml 和 mise.toml。Rust 需标准位置现有 rustup 与已有官方默认工具链，执行后核对实际编译器版本和提交；mise 目前只导出清单。", "Redeployment supports missing-only, rolling and HEAD Homebrew policies with independent HEAD readback. Rust supports stable, beta, nightly, exact releases and dated nightly, with saved requests and native rust-toolchain.toml/mise.toml export. Rust needs standard rustup with an existing official default; results verify compiler release and commit. mise currently exports manifests only."));
+                ui.label(tx("重部署支持 Homebrew 补齐、滚动与 HEAD，HEAD 需要独立渠道回查；Rust 可选择 stable、beta、nightly、固定版本或按日 nightly，保存/载入请求及导出原生 rust-toolchain.toml 和 mise.toml。Rust 需标准位置现有 rustup 与已有官方默认工具链，执行后核对实际编译器版本和提交；mise 另有已安装运行时采集、逐项选择、版本锁定与重部署；需先准备可用的 mise，安装仍须明确确认。", "Redeployment supports missing-only, rolling and HEAD Homebrew policies with independent HEAD readback. Rust supports stable, beta, nightly, exact releases and dated nightly, with saved requests and native rust-toolchain.toml/mise.toml export. Rust needs standard rustup with an existing official default; results verify compiler release and commit. mise also inventories installed runtimes and supports selected, locked redeployment; it requires an existing mise installation and explicit confirmation."));
                 ui.label(tx("Windows 备份在迁移页按可信身份映射；筛选和分页保留勾选。Windows 配置使用原有方案和提供程序，WinGet 导出仅含所选 WinGet 软件；其他工具继续使用应用档案。", "Windows backups map trusted identities on the review page; filtering and paging preserve checks. Windows configuration uses the existing workspace and providers. WinGet export contains only selected WinGet applications; other tools remain in app profiles."));
             },
         );
@@ -580,7 +895,7 @@ impl Studio {
                 ui.label(tx("可导出 Git/Cargo/npm/Pip/uv 原生配置新文件；不覆盖全局文件，不修改系统代理、DNS、VPN、WinGet、DISM、VS Code 或 SSH，也不自动测试连接。自定义源需自行审核服务方。", "Export new native Git/Cargo/npm/Pip/uv configuration files. Global files, system proxy, DNS, VPN, WinGet, DISM, VS Code and SSH are not changed, and connectivity is not automatically tested. Review custom source operators."));
             },
         );
-        settings_section(ui, tx("开始使用", "Get started"), |ui| {
+        settings_section(ui, tx("Windows 方案：开始使用", "Windows plans: get started"), |ui| {
             for (zh, en) in [
                 (
                     "1. 选择目标 Windows 版本；预览目标不代表已检测到那台设备。",
@@ -604,7 +919,7 @@ impl Studio {
         });
         settings_section(ui, tx("组合与迁移", "Recipes and migration"), |ui| {
             ui.label(tx("方案工作区可预览日常、Rust、Python工具、Python数据与交互、Web 和 WSL 组合，再明确加入当前选择。组合会一起列出系统设置、软件、开发工具与扩展，仍可逐项修改。", "Review everyday, Rust, Python tools, Python data, Web and WSL recipes in the workspace, then explicitly add them to your selection. Each recipe combines settings, software, developer tools and extensions; every item remains editable."));
-            ui.label(tx("迁移与映射先分析旧 SetupProfile 或 Mac 清单，再勾选要合并的项目。分析不会自动选择或执行；未支持内容会保留说明。更换路径或目标后须重新分析。", "Migration first analyzes a legacy SetupProfile or Mac inventory, then lets you select items to merge. Analysis never selects or executes automatically; unsupported content stays in the report. Reanalyze after changing the path or target."));
+            ui.label(tx("迁移与映射支持应用备份、旧 SetupProfile/Mac 清单及 WinGet 2.0 导出 JSON，分析后再勾选要合并的项目。WinGet 只建议官方社区源中能唯一对应可信目录的软件；其他来源、附加安装要求及未知软件保留说明，版本不作为安装锁定。分析不会自动选择或执行，更换路径或目标后须重新分析。", "Migration accepts app backups, legacy SetupProfile/Mac inventories and WinGet 2.0 export JSON. Select items after analysis. WinGet suggests only community-source packages with unique trusted catalog identities; other sources, extra installation requirements and unknown packages stay visible, and versions are not installation pins. Analysis never selects or executes automatically. Reanalyze after changing the path or target."));
             ui.label(tx("开发环境页可按 Cargo、uv、Pip、NPM 和 VS Code 筛选。Pip 核对标准 CPython、用户目录和包身份；uv 需要已有 Python，NPM 使用用户前缀并禁用生命周期脚本。", "Filter developer tasks by Cargo, uv, Pip, NPM and VS Code. Pip validates standard CPython, user directories and package identity; uv needs an existing Python interpreter, while NPM uses the user prefix with lifecycle scripts disabled."));
         });
         settings_section(
@@ -618,7 +933,7 @@ impl Studio {
         );
         settings_section(
             ui,
-            tx("为什么 macOS 无法应用", "Why macOS cannot apply a plan"),
+            tx("为什么无法应用 Windows 方案", "Why Windows plans cannot be applied here"),
             |ui| {
                 ui.label(tx("本程序不会把 macOS 或 Linux 当作 Windows 注册表。这里可以整理选择、检查适用性、载入与导出档案；实际应用和恢复只允许已识别的受支持 Windows 版本。","macOS and Linux are not treated as Windows registries. You can prepare selections, review applicability and load or export profiles here. Applying and restoring require an identified, supported Windows host."));
             },
@@ -639,6 +954,7 @@ impl Studio {
                 concat!(env!("CARGO_PKG_REPOSITORY"), "/issues"),
             );
         });
+            });
     }
 
     pub(super) fn about_page(&self, ui: &mut egui::Ui) {
