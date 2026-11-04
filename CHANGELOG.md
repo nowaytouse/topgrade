@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Windows 更新中心提供可搜索的 WinGet 已安装清单、官方社区源单包核对与终端升级命令，接入原有的部署审核和执行记录。
+- Topgrade 组件同步上游 17.15.0（`155a490`），保留本机 Rust 维护任务和 profile。
+
+- Topgrade profile 安装、核验及回退由 Studio 的 Rust 安装器执行，兼容既有收据和事务日志，并在临时主目录验证整套资产的应用与恢复。
+- 预览应用、项目滚动依赖、NPX 与设计包、Cursor 覆盖及 npm 安全守卫的受管更新入口改由 Rust 执行。保留发布者校验、项目备份与历史、技能归属以及 npm 中断恢复。
+
+- 更新中心分为更新任务、Homebrew 已安装和执行记录。读取本机 Formula、Cask、版本、链接和固定状态，显示读取命令；审核步骤展示运行方式，完成后进入执行记录。
+- macOS profile 的 Homebrew HEAD-sync、SQLite CLI、Python 3.15 SQLite 和 Gradle Nightly 改由 Rust 运行。保留成对公式恢复、SQLite 发布回退、Gradle 下载校验及旧版回退资产。
+
+- 更新中心读取 Topgrade 引擎的步骤目录，支持六个受控步骤、可搜索的终端预演和本地输出查看。Rust 接管 GitHub Skills、Helm、链接审计、版本报告及终端的 gcloud、MAS、Xcode Beta 选择逻辑，保留原有核验与回退。
+
+- Apple Silicon Mac 新增「环境更新」，在 DevEnv Studio 内审核、运行和记录 GitHub CLI Skills 与 Helm。Topgrade 作为独立组件保留源码历史、许可证及原有 profile，通过单独的引擎维护流程进行切换和回退。
+
 - 清单分析复用现有后台任务、状态和取消入口，系统文件权限等待不再占用界面线程；路径/目标已变或取消后的成功与失败均不载入，保留逐项审核和执行确认。
 - 修复恢复记录及兼容草稿读取中 Linux/Android ARM 的 O_NOFOLLOW 标志值，未知架构明确拒绝读取；原有文件身份、大小及变化检查保留。
 - 迁移工作台和CLI接入WinGet 2.0原生导出清单，复用可信身份映射、逐项选择、原计划与执行门禁；未知来源/软件、重复身份和附加安装要求保留说明，版本不作为安装锁定。
