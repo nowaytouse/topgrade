@@ -2,16 +2,15 @@ class Opencv < Formula
   desc "Open source computer vision library"
   homepage "https://opencv.org/"
   license "Apache-2.0"
-  revision 7
   compatibility_version 2
 
   stable do
-    url "https://github.com/opencv/opencv/archive/refs/tags/5.0.0.tar.gz"
-    sha256 "b0528f5a1d379d59d4701cb28c36e22214cc51cf64594e5b56f2d3e6c0233095"
+    url "https://github.com/opencv/opencv/archive/refs/tags/5.1.0.tar.gz"
+    sha256 "638c1dae7e37e45afea21aa217dc667ad7cf57acc66cdf652c074f1e0e5ad6d2"
 
     resource "contrib" do
-      url "https://github.com/opencv/opencv_contrib/archive/refs/tags/5.0.0.tar.gz"
-      sha256 "c58f6344170c39abf187c56f3843b59cab1fd3e89cf19ba2ce25dc061659b27f"
+      url "https://github.com/opencv/opencv_contrib/archive/refs/tags/5.1.0.tar.gz"
+      sha256 "6aee68285f0e7b7bf77d3656bc6568820c6f15704860fc0922def357d40ebeff"
 
       livecheck do
         formula :parent
