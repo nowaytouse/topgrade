@@ -2,6 +2,7 @@
 name: brew bump
 
 on:
+  workflow_dispatch:
   push:
     branches:
       - main
@@ -34,6 +35,17 @@ jobs:
         uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # brew bump resolves dependencies from Ruby formulae with the API disabled.
+          core: true
+
+      - name: Check local Homebrew core
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+        run: |
+          brew --version
+          git -C "$(brew --repo homebrew/core)" rev-parse HEAD
+          brew info --json=v2 --formula homebrew/core/python@3.14 > /dev/null
 
       - name: Set up git
         id: git_setup
@@ -41,6 +53,8 @@ jobs:
 
       - name: Bump formulae
         env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
           HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
