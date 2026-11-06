@@ -10,6 +10,10 @@ on:
       head_sha:
         description: Expected pull request head commit SHA (optional)
 
+concurrency:
+  group: headfixes-pr-pull-${{ github.repository }}
+  cancel-in-progress: false
+
 permissions: {}
 
 defaults:
@@ -19,6 +23,7 @@ defaults:
 jobs:
   pr-pull:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     permissions:
       actions: read
       attestations: write

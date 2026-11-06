@@ -11,6 +11,10 @@ on:
     # Every day at 4:5 UTC
     - cron: 5 4 * * *
 
+concurrency:
+  group: headfixes-autobump-${{ github.repository }}
+  cancel-in-progress: false
+
 permissions: {}
 
 defaults:
@@ -20,6 +24,7 @@ defaults:
 jobs:
   autobump:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     permissions:
       contents: write
       pull-requests: write
