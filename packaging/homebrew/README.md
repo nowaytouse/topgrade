@@ -1,5 +1,7 @@
 # Nyamiiko Headfixes
 
+English · [简体中文](README.zh-CN.md)
+
 ## How do I install these formulae?
 
 `brew install nyamiiko/headfixes/<formula>`
@@ -24,3 +26,11 @@ release and open a review PR. The Actions summary lists each formula separately.
 A failed check leaves the job red and the next formula can proceed once the tap
 checkout has been verified. A changed checkout stops the job for review.
 HEAD-only formulae follow their upstream branches through `brew upgrade --fetch-HEAD`.
+
+## CI and publishing
+
+The [test-bot workflow](.github/workflows/tests-desktop.yml) checks tap syntax on
+macOS 26. Pull requests also test formulae. Check the Actions run for the results
+and any bottle artifacts. The [upstream bump workflow](.github/workflows/autobump.yml)
+opens review PRs. The [bottle publishing workflow](.github/workflows/publish.yml)
+is started manually for a pull request.
