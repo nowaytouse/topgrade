@@ -8,6 +8,7 @@ on:
       - main
     paths:
       - .github/workflows/autobump.yml
+      - scripts/autobump.sh
   schedule:
     # Every day at 4:5 UTC
     - cron: 5 4 * * *
@@ -67,7 +68,6 @@ jobs:
           CORE_STATUS="$(git -C "$CORE_REPO" status --porcelain --untracked-files=all)"
           test -z "$CORE_STATUS"
           echo "Verified full Homebrew core: $CORE_REV"
-          brew info --json=v2 --formula homebrew/core/python@3.14 > /dev/null
 
       # Save only the verified public core checkout, before modifying this tap.
       # setup-homebrew fetches origin on every run before the preflight above.
@@ -85,11 +85,13 @@ jobs:
         uses: Homebrew/actions/git-user-config@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
 
       - name: Bump formulae
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_FROM_API: '1'
+          HOMEBREW_NO_COLOR: '1'
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
           HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
           TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
-        run: brew bump --no-fork --open-pr --formulae --full-name --bump-synced --tap="$TAP_NAME"
+        run: bash scripts/autobump.sh
