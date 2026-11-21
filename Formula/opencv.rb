@@ -29,6 +29,8 @@ class Opencv < Formula
     resource "contrib" do
       url "https://github.com/opencv/opencv_contrib.git", branch: "5.x"
     end
+
+    depends_on "nyamiiko/tools/libavif"
   end
 
   depends_on "cmake" => :build

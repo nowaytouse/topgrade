@@ -33,8 +33,18 @@ while IFS= read -r file; do
   name=${file##*/}
   name="$TAP_NAME/${name%.rb}"
   echo "::group::$name"
-  if timeout --kill-after=5s 120s brew bump --no-fork --open-pr --formulae --full-name --bump-synced "$name" 2>&1 | tee "$log" &&
-     ! grep -Eq '^(Latest livecheck version:| +[[:alnum:]_-]+:) +(error:|unable to get versions)' "$log"; then
+  if ! spec=$(timeout --kill-after=5s 30s brew ruby -e \
+      'require "formulary"; puts Formulary.from_path(ARGV.fetch(0)).stable ? "stable" : "head-only"' "$PWD/$file"); then
+    outcome=failed
+    result=1
+  elif [[ "$spec" == head-only ]]; then
+    outcome='HEAD-only; stable release check not applicable'
+  elif [[ "$spec" != stable ]]; then
+    echo "::error::Unexpected formula specification."
+    outcome=failed
+    result=1
+  elif timeout --kill-after=5s 120s brew bump --no-fork --open-pr --formulae --full-name --bump-synced "$name" 2>&1 | tee "$log" &&
+       ! grep -Eq '^(Latest livecheck version:| +[[:alnum:]_-]+:) +(error:|unable to get versions)' "$log"; then
     outcome=completed
   else
     outcome=failed

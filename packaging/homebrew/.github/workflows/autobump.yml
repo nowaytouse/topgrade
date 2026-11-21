@@ -84,6 +84,12 @@ jobs:
         id: git_setup
         uses: Homebrew/actions/git-user-config@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
 
+      - name: Test autobump dispatch
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        run: |
+          bash -n scripts/autobump.sh
+          python3 scripts/test-autobump.py
+
       - name: Bump formulae
         working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
         env:

@@ -8,12 +8,15 @@ class JpegXl < Formula
   depends_on "asciidoc" => :build
   depends_on "cmake" => :build
   depends_on "docbook-xsl" => :build
+  depends_on "openjdk" => :build
   depends_on "pkgconf" => [:build, :test]
   depends_on "sphinx-doc" => :build
 
   depends_on "brotli"
-  depends_on "giflib"
   depends_on "gdk-pixbuf"
+  depends_on "gettext"
+  depends_on "giflib"
+  depends_on "glib"
   depends_on "highway"
   depends_on "imath"
   depends_on "jpeg-turbo"
@@ -27,6 +30,12 @@ class JpegXl < Formula
   uses_from_macos "libxslt" => :build
 
   def install
+    jxl_jdk = Formula["openjdk"].opt_libexec
+    jxl_jdk /= "openjdk.jdk/Contents/Home" if OS.mac?
+    ENV["JAVA_HOME"] = jxl_jdk.to_s
+    jni_platform = OS.mac? ? "darwin" : "linux"
+    ENV.append_to_cflags "-I#{jxl_jdk}/include -I#{jxl_jdk}/include/#{jni_platform}"
+
     ENV.append_path "XML_CATALOG_FILES", etc/"xml/catalog"
 
     args = %W[
@@ -39,6 +48,7 @@ class JpegXl < Formula
       -DJPEGXL_ENABLE_EXAMPLES=ON
       -DJPEGXL_ENABLE_HWY_NEON=ON
       -DJPEGXL_ENABLE_JNI=ON
+      -DJPEGXL_ENABLE_PLUGINS=ON
       -DJPEGXL_ENABLE_MANPAGES=ON
       -DJPEGXL_ENABLE_OPENEXR=ON
       -DJPEGXL_ENABLE_SJPEG=ON
@@ -66,7 +76,7 @@ class JpegXl < Formula
       odie "Expected exactly one JPEG XL loader" unless loaders.size == 1
 
       loader = loaders.first
-      rpaths = shell_output("otool -l #{loader}").scan(/path (.*?) \(offset \d+\)/).flatten
+      rpaths = Utils.safe_popen_read("otool", "-l", loader.to_s).scan(/path (.*?) \(offset \d+\)/).flatten
 
       if rpaths.include?("@loader_path/../lib")
         system "install_name_tool", "-rpath",
@@ -83,11 +93,10 @@ class JpegXl < Formula
   end
 
   test do
-
     if OS.mac?
       loaders = Dir[(lib/"gdk-pixbuf-2.0/*/loaders/libpixbufloader-jxl.so").to_s]
       assert_equal 1, loaders.size
-      output = shell_output("gdk-pixbuf-query-loaders #{loaders.first}")
+      output = Utils.safe_popen_read("gdk-pixbuf-query-loaders", loaders.first.to_s)
       assert_match(/"jxl" 5 "gdk-pixbuf"/, output)
     end
     system bin/"cjxl", test_fixtures("test.jpg"), "test.jxl"
@@ -105,7 +114,7 @@ class JpegXl < Formula
       }
     C
 
-    flags = shell_output("pkgconf --cflags --libs libjxl").chomp.split
+    flags = Utils.safe_popen_read("pkgconf", "--cflags", "--libs", "libjxl").chomp.split
     system ENV.cc, "jxl_test.c", *flags, "-o", "jxl_test"
     system "./jxl_test"
   end

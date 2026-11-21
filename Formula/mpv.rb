@@ -29,6 +29,8 @@ class Mpv < Formula
   depends_on "zimg"
 
   on_macos do
+    depends_on "jack"
+    depends_on "libcaca"
     depends_on "molten-vk"
   end
 
