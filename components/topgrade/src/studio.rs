@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::env;
 use std::fs::{self, DirBuilder, File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
+use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt};
@@ -18,9 +18,10 @@ use nix::libc::{self, F_GETFD, F_SETFD, FD_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, User, geteuid, getuid};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 
 use crate::command::CommandExt as _;
-use crate::error::{MissingSudo, SkipStep};
+
 use crate::execution_context::RunType;
 
 mod diagnostics;
@@ -29,6 +30,7 @@ mod gradle;
 mod headsync;
 mod helm;
 mod inventory;
+mod llvm;
 mod npm_guard;
 mod preview;
 mod proxy;
@@ -41,10 +43,9 @@ mod terminal_profile;
 mod tests;
 mod xcode;
 
-const SCHEMA: u32 = 1;
 const STATE: &str = "Library/Application Support/LTSC Studio";
 const MARKER: &str = "maintenance-active.json";
-const RELEASES: &str = ".local/share/topgrade-rustup-head/releases";
+const ENGINE_BIN: &str = ".local/bin/topgrade";
 const ACTIVATION_PENDING: &str = ".local/share/topgrade-rustup-head/studio-activation.pending.json";
 const TOOLS_PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
 const REQUIRED_ASSETS: &[&str] = &[
@@ -61,63 +62,13 @@ const GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
 const WORKER_START: u8 = 1;
 
-#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
-#[serde(rename_all = "snake_case")]
-enum Step {
-    BrewLinkageAudit,
-    CliVersions,
-    GithubCliExtensions,
-    GithubCliSkills,
-    Helm,
-    Tldr,
+use studio_core::maintenance::{Request, SCHEMA, Step, valid_hex as is_hex, valid_run_id};
+
+trait ExecuteStep {
+    fn run(self) -> Result<()>;
 }
 
-impl Step {
-    const ALL: [Self; 6] = [
-        Self::BrewLinkageAudit,
-        Self::CliVersions,
-        Self::GithubCliExtensions,
-        Self::GithubCliSkills,
-        Self::Helm,
-        Self::Tldr,
-    ];
-
-    fn id(self) -> &'static str {
-        match self {
-            Self::BrewLinkageAudit => "brew_linkage_audit",
-            Self::CliVersions => "cli_versions",
-            Self::GithubCliExtensions => "github_cli_extensions",
-            Self::GithubCliSkills => "github_cli_skills",
-            Self::Helm => "helm",
-            Self::Tldr => "tldr",
-        }
-    }
-
-    fn find(id: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|step| step.id() == id)
-    }
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::BrewLinkageAudit => "Homebrew Linkage Audit",
-            Self::CliVersions => "CLI Tool Versions",
-            Self::GithubCliExtensions => "GitHub CLI Extensions",
-            Self::GithubCliSkills => "GitHub CLI Skills",
-            Self::Helm => "Helm Repositories",
-            Self::Tldr => "tldr Cache",
-        }
-    }
-
-    fn tools(self) -> &'static [&'static str] {
-        match self {
-            Self::BrewLinkageAudit => &["brew"],
-            Self::CliVersions => &[],
-            Self::GithubCliExtensions | Self::GithubCliSkills => &["gh"],
-            Self::Helm => &["helm", "curl"],
-            Self::Tldr => &["tldr"],
-        }
-    }
-
+impl ExecuteStep for Step {
     fn run(self) -> Result<()> {
         match self {
             Self::BrewLinkageAudit => diagnostics::run_linkage(),
@@ -127,14 +78,18 @@ impl Step {
                 .status_checked(),
             Self::GithubCliSkills => github_skills::run(),
             Self::Helm => helm::run(),
+            Self::LlvmHead | Self::LlvmStable => bail!("LLVM changes require a dedicated Studio review"),
             Self::Tldr => tool_command(&resolve_tool("tldr")?)?.arg("--update").status_checked(),
         }
     }
 }
 
 pub(crate) fn run_native_profile(id: &str, run_type: RunType) -> Result<()> {
-    let result = match (Step::find(id), run_type) {
+    match (Step::find(id), run_type) {
         (None, _) => terminal_profile::run(id, run_type),
+        (Some(step), _) if step.manual_llvm() => {
+            bail!("LLVM changes require a dedicated Studio review")
+        }
         (Some(step), RunType::Dry) => {
             println!("Dry running: {}", step.label());
             Ok(())
@@ -144,22 +99,7 @@ pub(crate) fn run_native_profile(id: &str, run_type: RunType) -> Result<()> {
             println!("Executing: {}", step.label());
             step.run()
         }
-    };
-    // Topgrade's unattended runner records the failure status but hides its reason by default.
-    result.inspect_err(|error| {
-        if error.downcast_ref::<SkipStep>().is_none() && error.downcast_ref::<MissingSudo>().is_none() {
-            eprintln!("{id}: {error:#}");
-        }
-    })
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Request {
-    schema_version: u32,
-    run_id: String,
-    steps: Vec<Step>,
-    review_digest: String,
+    }
 }
 
 #[derive(Deserialize)]
@@ -170,6 +110,7 @@ struct Receipt {
     component_tree: String,
     binary_sha256: String,
     profile_sha256: String,
+    profile_version: u32,
     assets: BTreeMap<String, String>,
 }
 
@@ -229,6 +170,14 @@ pub fn dispatch() -> Option<Result<bool>> {
             (Some(dir), None) => run(Path::new(&dir)),
             _ => Err(color_eyre::eyre::eyre!(
                 "Usage: topgrade --studio-run <absolute run directory>"
+            )),
+        });
+    }
+    if first == "--studio-llvm-plan" {
+        return Some(match (args.next(), args.next()) {
+            (Some(id), None) => llvm::plan(&id).map(|()| true),
+            _ => Err(color_eyre::eyre::eyre!(
+                "Usage: topgrade --studio-llvm-plan <llvm_head|llvm_stable>"
             )),
         });
     }
@@ -333,8 +282,13 @@ fn lock(state: &Path) -> Result<File> {
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)?;
     check_file(&file, &path, true, 0)?;
-    file.try_lock()
-        .wrap_err("Could not acquire Studio maintenance lock; another maintenance run may be active")?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(fs::TryLockError::WouldBlock) => {
+            bail!("Another Topgrade or DevEnv Studio maintenance operation is running. Try again after it finishes.");
+        }
+        Err(error) => return Err(error).wrap_err("Could not acquire Studio maintenance lock"),
+    }
     Ok(file)
 }
 
@@ -375,18 +329,6 @@ fn read_json_bytes(file: &mut File) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 
-fn is_hex(value: &str, length: usize) -> bool {
-    value.len() == length && value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn valid_run_id(value: &str) -> bool {
-    !value.is_empty()
-        && value.len() <= 128
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-}
-
 fn request(dir: &Path) -> Result<Request> {
     ensure!(
         dir.is_absolute() && dir.canonicalize()? == dir,
@@ -398,16 +340,11 @@ fn request(dir: &Path) -> Result<Request> {
         true,
         MAX_JSON,
     )?)?)?;
-    ensure!(
-        request.schema_version == SCHEMA && valid_run_id(&request.run_id),
-        "Invalid Studio request identity"
-    );
-    ensure!(is_hex(&request.review_digest, 64), "Invalid reviewed receipt digest");
-    ensure!(
-        (1..=Step::ALL.len()).contains(&request.steps.len())
-            && request.steps.windows(2).all(|pair| pair[0].id() < pair[1].id()),
-        "Select distinct supported Studio steps"
-    );
+    let run_id = dir
+        .file_name()
+        .and_then(|name| name.to_str())
+        .context("Missing Studio run ID")?;
+    request.validate(run_id).map_err(|err| color_eyre::eyre::eyre!(err))?;
     Ok(request)
 }
 
@@ -508,40 +445,40 @@ fn verify_assets(home: &Path, receipt: &Receipt) -> Result<()> {
     Ok(())
 }
 
-fn verify_release(home: &Path, executable: &Path, reviewed_digest: &str) -> Result<Receipt> {
-    let bin = executable
-        .parent()
-        .ok_or_else(|| color_eyre::eyre::eyre!("Missing engine bin directory"))?;
-    let release = bin
-        .parent()
-        .ok_or_else(|| color_eyre::eyre::eyre!("Missing engine release directory"))?;
+fn verify_engine(home: &Path, executable: &Path, reviewed_digest: &str) -> Result<Receipt> {
     ensure!(
-        release.parent() == Some(home.join(RELEASES).as_path()) && executable.ends_with("bin/topgrade"),
-        "Engine is outside its reviewed managed release"
+        executable == home.join(ENGINE_BIN),
+        "Engine is outside the managed installation"
     );
-    let mut file = open_file(&release.join("studio-engine.json"), false, MAX_JSON)?;
-    let bytes = read_json_bytes(&mut file)?;
-    file.rewind()?;
+    let file = open_file(executable, false, MAX_ASSET)?;
+    let mut bytes = vec![0_u8; MAX_JSON as usize];
+    // Read the receipt from the same opened executable we verify below.
+    let size = unsafe {
+        libc::fgetxattr(
+            file.as_raw_fd(),
+            c"org.devenv-studio.topgrade-engine".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            0,
+            0,
+        )
+    };
+    let size = usize::try_from(size).map_err(|_| io::Error::last_os_error())?;
+    let bytes = &bytes[..size];
     ensure!(
-        sha256(file.try_clone()?)? == reviewed_digest,
+        format!("{:x}", Sha256::digest(bytes)) == reviewed_digest,
         "Reviewed engine receipt has changed"
     );
-    file.rewind()?;
+    let receipt: Receipt = serde_json::from_slice(bytes)?;
     ensure!(
-        bytes == read_json_bytes(&mut file)?,
-        "Engine receipt changed while reading"
-    );
-    let receipt: Receipt = serde_json::from_slice(&bytes)?;
-    ensure!(
-        receipt.schema_version == SCHEMA && is_hex(&receipt.studio_commit, 40) && is_hex(&receipt.component_tree, 40),
+        receipt.schema_version == SCHEMA
+            && receipt.profile_version == SCHEMA
+            && is_hex(&receipt.studio_commit, 40)
+            && is_hex(&receipt.component_tree, 40)
+            && is_hex(&receipt.profile_sha256, 64),
         "Invalid engine receipt provenance"
     );
-    ensure!(
-        executable == home.join(RELEASES).join(&receipt.component_tree).join("bin/topgrade"),
-        "Engine is outside its reviewed managed release"
-    );
-    verify_file(executable, &receipt.binary_sha256)?;
-    verify_file(&release.join("profile-manifest.json"), &receipt.profile_sha256)?;
+    ensure!(sha256(file)? == receipt.binary_sha256, "Managed engine bytes changed");
     verify_assets(home, &receipt)?;
     Ok(receipt)
 }
@@ -589,7 +526,7 @@ fn wait_until(child: &mut Child, deadline: Instant) -> Result<Option<ExitStatus>
     }
 }
 
-fn terminate_group(child: &mut Child, pgid: i32) -> Result<()> {
+pub(crate) fn terminate_group(child: &mut Child, pgid: i32) -> Result<()> {
     for signal in [Signal::SIGTERM, Signal::SIGKILL] {
         signal_group(pgid, Some(signal))?;
         let deadline = Instant::now() + GRACE;
@@ -687,10 +624,14 @@ fn worker(dir: &Path, id: &std::ffi::OsStr, raw: &std::ffi::OsStr) -> Result<()>
             && request.steps.contains(&step),
         "Studio worker did not match the authorized run and process group"
     );
-    step.run()
+    match request.llvm_plan_digest {
+        Some(digest) => llvm::run(step, &digest, dir),
+        None => step.run(),
+    }
 }
 
 fn run_step(state: &Path, run_id: &str, step: Step, mut command: Command) -> Result<Outcome> {
+    let dir = command.get_current_dir().map(Path::to_owned);
     let mut marker = Interruption {
         schema_version: SCHEMA,
         run_id: run_id.to_owned(),
@@ -728,7 +669,12 @@ fn run_step(state: &Path, run_id: &str, step: Step, mut command: Command) -> Res
         }
         return Err(error);
     }
-    let Some(status) = wait_until(&mut child, Instant::now() + STEP_TIMEOUT)? else {
+    let timeout = if step == Step::LlvmHead {
+        Duration::from_secs(4 * 60 * 60)
+    } else {
+        STEP_TIMEOUT
+    };
+    let Some(status) = wait_until(&mut child, Instant::now() + timeout)? else {
         if let Err(error) = terminate_group(&mut child, pgid) {
             eprintln!("Studio helper cleanup: {error:#}");
         }
@@ -739,6 +685,9 @@ fn run_step(state: &Path, run_id: &str, step: Step, mut command: Command) -> Res
         status.signal().is_none() && !signal_group(pgid, None)?,
         "Studio step {step:?} did not finish cleanly ({status}); review the retained interruption marker"
     );
+    if step.manual_llvm() {
+        llvm::check_restoration(&dir.ok_or_else(|| color_eyre::eyre::eyre!("Missing LLVM run directory"))?)?;
+    }
     clear_marker(state)?;
     if status.success() {
         Ok(Outcome::Success)
@@ -754,7 +703,7 @@ fn execute(dir: &Path, request: &Request, events: &mut Events<'_>) -> Result<Out
     let lock = lock(&state)?;
     check_admission(&home, &state)?;
     let executable = env::current_exe()?.canonicalize()?;
-    let receipt = verify_release(&home, &executable, &request.review_digest)?;
+    let receipt = verify_engine(&home, &executable, &request.review_digest)?;
     for (index, &step) in request.steps.iter().enumerate() {
         if exists(&dir.join("cancel"))? {
             return Ok(Outcome::Cancelled);

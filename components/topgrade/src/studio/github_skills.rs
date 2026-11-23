@@ -14,6 +14,8 @@ use std::{
 mod lock;
 pub(super) mod ownership;
 mod remote;
+mod retirement;
+mod staged;
 
 #[cfg(test)]
 mod tests;
@@ -31,6 +33,7 @@ struct Item {
     repo: String,
     meta: Metadata,
     expected: String,
+    commit: String,
 }
 
 impl Item {
@@ -65,8 +68,18 @@ struct Output {
     stderr: String,
 }
 
-fn gh(executable: &Path, args: &[&str]) -> Result<Output> {
-    let mut child = super::tool_command(executable)?
+fn gh(executable: &Path, args: &[&str], stage: Option<(&Path, &str)>) -> Result<Output> {
+    let mut command = super::tool_command(executable)?;
+    if let Some((stage, token)) = stage {
+        command
+            .env("GH_TOKEN", token)
+            .env("GH_CONFIG_DIR", stage.join("config"))
+            .env("GH_NO_UPDATE_NOTIFIER", "1")
+            .env("GH_TELEMETRY", "0")
+            .env("HOME", stage)
+            .current_dir(stage);
+    }
+    let mut child = command
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -161,7 +174,7 @@ fn accepted(output: &Output, group: &[&Item]) -> Result<()> {
     Ok(())
 }
 
-fn resolve_expected(items: &mut [Item], run: &mut impl FnMut(&[&str]) -> Result<Output>) -> Result<()> {
+fn resolve_expected(items: &mut [&mut Item], run: &mut impl FnMut(&[&str]) -> Result<Output>) -> Result<()> {
     let mut directories = BTreeMap::<&str, BTreeSet<&str>>::new();
     for item in items.iter() {
         directories.entry(&item.repo).or_default().insert(&item.meta.directory);
@@ -177,7 +190,9 @@ fn resolve_expected(items: &mut [Item], run: &mut impl FnMut(&[&str]) -> Result<
         missing.join("\n")
     );
     for item in items {
-        item.expected = expected[&item.repo][directory(&item.meta.directory)?].clone();
+        let (commit, trees) = &expected[&item.repo];
+        item.expected = trees[directory(&item.meta.directory)?].clone();
+        item.commit = commit.clone();
     }
     Ok(())
 }
@@ -187,7 +202,6 @@ fn apply_group(
     parent: &Path,
     group: &[&Item],
     snapshot: &Snapshot,
-    protected: bool,
     run: &mut impl FnMut(&[&str]) -> Result<Output>,
 ) -> Result<Snapshot> {
     let before = Snapshot::read(home)?;
@@ -199,12 +213,6 @@ fn apply_group(
             item.path.display()
         );
     }
-    if protected {
-        // All remote hashes were already verified current. A native call could select a newer ref
-        // and write away fields that the current GitHub CLI cannot preserve.
-        return Ok(before);
-    }
-
     let parent = parent.to_str().context("Non-UTF-8 GitHub skill root")?;
     let mut args = vec!["skill", "update", "--dir", parent, "--all"];
     let mut names = group.iter().map(|item| item.meta.name.as_str()).collect::<Vec<_>>();
@@ -244,10 +252,15 @@ struct Summary {
     github: usize,
     npx: usize,
     cursor: usize,
+    local: usize,
     updated: usize,
 }
 
-fn update(home: &Path, run: &mut impl FnMut(&[&str]) -> Result<Output>) -> Result<Summary> {
+fn update(
+    home: &Path,
+    run: &mut impl FnMut(&[&str]) -> Result<Output>,
+    stage_install: &mut impl FnMut(&Path, &[&str]) -> Result<Output>,
+) -> Result<Summary> {
     let listing = run(&["skill", "list", "--json", "skillName,sourceURL,path,pinned,scope"])?;
     ensure!(
         listing.success,
@@ -258,27 +271,35 @@ fn update(home: &Path, run: &mut impl FnMut(&[&str]) -> Result<Output>) -> Resul
         .map_err(|_| color_eyre::eyre::eyre!("Unsupported GitHub CLI skill discovery schema"))?;
     let mut snapshot = Snapshot::read(home)?;
     let (mut selected, delegated) = preflight(rows, home, &snapshot.lock)?;
-    resolve_expected(&mut selected, run)?;
+    let (mut current, deferred): (Vec<_>, Vec<_>) =
+        selected.iter_mut().partition(|item| !retirement::candidate(home, item));
+    resolve_expected(&mut current, run)?;
+    if !deferred.is_empty() {
+        retirement::migrate(home, &mut selected, &snapshot, stage_install)?;
+        let mut successor: Vec<_> = selected.iter_mut().filter(|item| item.expected.is_empty()).collect();
+        resolve_expected(&mut successor, run)?;
+    }
     snapshot.lock.collisions(&selected)?;
-    let planned = selected.iter().filter(|item| item.changed()).count();
     let protected = snapshot.lock.protected();
-    ensure!(
-        !protected || planned == 0,
-        "{planned} GH skill update(s) pending; native GH cannot preserve NPX lock metadata. No skills or lock entries were changed."
-    );
-    let mut groups = BTreeMap::<&Path, Vec<&Item>>::new();
-    for item in &selected {
-        let parent = item.path.parent().context("GitHub skill directory has no parent")?;
-        groups.entry(parent).or_default().push(item);
-    }
-    for (parent, group) in groups {
-        snapshot = apply_group(home, parent, &group, &snapshot, protected, run)?;
-    }
+    let updated = if protected {
+        staged::update(home, &selected, &snapshot, stage_install)?
+    } else {
+        let mut groups = BTreeMap::<&Path, Vec<&Item>>::new();
+        for item in &selected {
+            let parent = item.path.parent().context("GitHub skill directory has no parent")?;
+            groups.entry(parent).or_default().push(item);
+        }
+        for (parent, group) in groups {
+            snapshot = apply_group(home, parent, &group, &snapshot, run)?;
+        }
+        selected.iter().filter(|item| item.changed()).count()
+    };
     Ok(Summary {
         github: selected.len(),
         npx: delegated.npx,
         cursor: delegated.cursor,
-        updated: planned,
+        local: delegated.local,
+        updated,
     })
 }
 
@@ -300,10 +321,32 @@ pub(super) fn run() -> Result<()> {
     {
         bail!("GitHub CLI does not resolve to the expected Homebrew executable");
     }
-    let summary = update(&home, &mut |args| gh(&executable, args))?;
+    let mut token = None;
+    let summary = update(&home, &mut |args| gh(&executable, args, None), &mut |stage, args| {
+        if token.is_none() {
+            let output = gh(&executable, &["auth", "token", "--hostname", "github.com"], None)?;
+            let value = output.stdout.trim();
+            ensure!(
+                output.success && !value.is_empty() && !value.chars().any(char::is_whitespace),
+                "GitHub CLI sign-in is required to authenticate the isolated skill installer"
+            );
+            token = Some(value.to_owned());
+        }
+        gh(
+            &executable,
+            args,
+            Some((stage, token.as_deref().context("Missing GitHub sign-in")?)),
+        )
+    })?;
     println!(
         "Verified {} GitHub skills ({} updated); delegated {} to NPX and {} to Cursor.",
         summary.github, summary.updated, summary.npx, summary.cursor,
     );
+    if summary.local > 0 {
+        println!(
+            "Retained {} reviewed local skill copies without updating them.",
+            summary.local
+        );
+    }
     Ok(())
 }

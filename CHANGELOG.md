@@ -2,6 +2,60 @@
 
 ## Unreleased
 
+- Studio 与 Topgrade 共用维护请求和工具清单。各平台的 gcloud 与 Claude 市场更新采用有界、可核验的重试。GitHub 技能检查复用不可变的 Git 对象。
+
+- macOS 技能更新核对 LeanCTX 的 Git 目录哈希，已验证的宿主副本共用一份安装。相同的 NPX 锁文件只备份一次。
+
+- Studio 桌面端和 Topgrade 引擎共用 Cargo 工作区、锁文件和 CI。滚动安装器按同一提交构建引擎。
+- macOS 技能更新核对私有审核副本，并从可信 Cursor 原生目录恢复缺失的共享镜像。
+- LLVM 维护以官方 main 的滚动版为编译器。Homebrew 兼容依赖只在已安装且仍受其依赖约束时参与原有验证。
+- Xcode Beta 检查沿用 Xcodes 的公共目录缓存。确认有新版才打开交互式下载，验证码直接在终端输入，同一轮不会自动重试认证。原有命令统一调用 Rust 更新器。
+
+- macOS HEAD-sync 在同步 ggml 和 llama.cpp 后修复依赖方的旧动态库链接，并在没有待升级公式时继续执行链接审计。
+- 项目依赖滚动更新记录前后文件摘要，后续可识别仍待审核的更新草稿。
+
+- Topgrade 修复 Scoop 子脚本失败后仍成功退出、WinGet 部分来源或剩余候选未核验、GitHub 技能缺元数据却汇总成功的问题。WSL 稳定版更新遭遇 HTTP 403／429 时可通过精确的 WinGet 官方社区包核验，保留预发布选择和其他失败。
+
+- Topgrade 组件继续同步官方 main 至 `b7ae844e64fb3bd32cd06c00859884f8b916635d`，加入可选的 Vim／Neovim 插件更新输出，并保留 Windows 驱动排除、WSL 与 PowerShell 修复。发布版本仍为 17.16.0。
+
+- 桌面常用界面文字的中英对应关系迁入 JSON，并校验重复条目和格式占位符。新增英文项目入口及 Windows 构建与 Scoop 重部署说明。
+- Windows x64 新增当前 PowerShell 的 MSVC 构建入口，核对编译器、链接器和 SDK，失败时恢复进程环境。
+- Windows Scoop 重部署在安装前识别跨 bucket 同名冲突和被清单省略的已安装项目，避免重复安装或覆盖现有来源。
+- Windows Topgrade 的临时自重命名备份与原程序放在同一安装目录，支持程序与系统 TEMP 位于不同驱动器的环境。现有 Windows 检查任务也会执行 Topgrade 自身的测试。
+
+- macOS HEAD-sync 将 JPEG XL 与需要重建的依赖方作为同一事务更新，保留安装来源、渠道和构建选项。失败时恢复旧 keg，运行验证通过后移出旧 JPEG XL。
+- macOS Skills 清理已核验退役的 `discovering-gcp-data-assets` 及其受管链接。来源暂时不可用或路径无法核实会报告警告并继续，安装、写入和完整性错误仍会失败。
+- macOS 更新中心可分别审核 LLVM 稳定版瓶装更新和 LLVM HEAD 构建。稳定版沿用 LLVM 23.1 的兼容范围，HEAD 使用独立 keg，两项均保留旧版本。
+- LLVM HEAD 首次下载时只获取官方 main 的提交历史和当前提交的文件。下载或提交校验失败时，当前安装仍可用。
+- LLVM 更新使用 Homebrew 的公开接口切换渠道链接，修复构建完成后因访问受保护属性导致的激活失败。
+- Topgrade 在构建前检查 Homebrew tap 冲突，并在 App Store 安装成功后的索引延迟期间仅复查结果。
+- 项目索引隔离无效记录并保留最近一份有效索引，增加 Serena 缓存盘点。Topgrade 引擎增加官方发布跟踪。
+
+- Windows Topgrade 新增可选的用户目录 FreshClam 配置，沿用原生病毒库更新步骤，失败时不尝试提权。
+
+- Krita Next 跟随 KDE 官方 macOS Universal 滚动渠道，可跨版本系列更新。安装前及同构建检查均验证 QtCore／QtGui 完整版本一致且不低于 6.11.3，保留应用与事务回退。
+
+- 修复 Windows 恢复持久化日志尾部时的文件句柄权限，验证独占锁、截尾和继续写入。CI 汇总完整工作区测试结果。
+
+- 修复 Windows Topgrade 配置归档的盘符前缀检查，并验证目录联接无法绕过路径防护。
+
+- 修复 Linux 预览构建中的原生执行器条件编译、macOS Topgrade 稳定工具链的类型推断，并在不支持引擎回退的平台禁用回退命令。
+
+- macOS Cursor 扩展超时立即显示原因。Claude 插件市场批量刷新仅在已知市场单独失败时执行一次官方定向复查，并验证目标及结果。
+
+- macOS Skills 更新只读取所需的已安装名称，使用有界并发和认证 GitHub 查询。BuilderIO 优先验证已锁定目录，路径缺失时保留完整查询和迁移检查。
+- HEAD-sync 在升级配对 keg 前预检两份公式。覆盖审计核验指定的 LeanCTX 镜像，Cursor 更新报告子进程输出中的失败并限制单次执行时长。
+
+- macOS 技能更新校验固定 NPX 包后即时报告逐源结果，为 GitHub 树查询提供有界长超时，并以失败状态报告未核验的来源。
+
+- macOS 无人值守技能更新实时转发 NPX 的 stdout 和 stderr，先脱敏再显示，仍核验逐源失败及更新后的技能锁。
+
+- macOS 更新中心把工具与缓存、只读诊断和终端维护分开呈现。BetterDisplay 和 HEAD-sync 有独立预演入口，Homebrew 清单可筛选已固定版本。
+- Topgrade 组件在枚举其余 Homebrew 更新前验证 ggml 和 llama.cpp 的活动 keg 及完整 SHA。最终运行时验证和公式事务恢复继续保留。
+
+- macOS 更新中心在检查、审核和运行记录中显示 Topgrade 构建身份，区分版本号相同的引擎；提供绑定当前与上一版组件树的终端回退入口。
+- Linux 辅助功能栈的间接依赖 `async-executor` 锁定至 1.14.1，修复 1.14.0 的释放后使用回归。
+
 - Windows 更新中心提供可搜索的 WinGet 已安装清单、官方社区源单包核对与终端升级命令，接入原有的部署审核和执行记录。
 - Topgrade 组件同步上游 17.15.0（`155a490`），保留本机 Rust 维护任务和 profile。
 

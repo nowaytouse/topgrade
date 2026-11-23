@@ -626,16 +626,16 @@ impl Studio {
                 tx("更新本机开发工具", "Update local developer tools"),
                 [
                     tx(
-                        "检查本机 Topgrade 的身份、可用步骤和执行记录。",
-                        "Check the local Topgrade identity, available steps, and run history.",
+                        "检查当前 Topgrade 并展开构建详情。",
+                        "Check the active Topgrade and expand its build details.",
                     ),
                     tx(
                         "选择可在 Studio 执行的步骤，核对范围后单独确认。",
                         "Select steps supported in Studio, review their scope, then confirm separately.",
                     ),
                     tx(
-                        "在本页查看实际结果。需要交互或管理员授权的步骤请在终端处理。",
-                        "Review actual results here. Use Terminal for steps that require interaction or administrator authorization.",
+                        "在「终端维护」查看常用任务的预演。在「执行记录」核对 Studio 的运行结果和实际引擎。",
+                        "Open Terminal maintenance for featured task previews. Use Run history to verify Studio's outcomes and the engine used.",
                     ),
                 ],
             ),

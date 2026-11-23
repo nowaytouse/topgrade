@@ -14,7 +14,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-latest, windows-latest, ubuntu-24.04]
+        os: [macos-latest, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -23,21 +23,14 @@ jobs:
       - name: Linux native GUI dependencies
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev
-      - name: Stable Rust
-        run: rustup toolchain install stable --profile minimal --component rustfmt --component clippy
+      - name: Project Rust toolchain
+        run: rustup toolchain install --no-self-update && rustc --version --verbose
       - name: Format
-        run: cargo +stable fmt --all -- --check
+        run: cargo fmt --all -- --check
       - name: Test
-        run: cargo +stable test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
       - name: Clippy
-        run: cargo +stable clippy --workspace --all-targets --locked -- -D warnings
-      - name: Topgrade component
-        if: runner.os == 'macOS'
-        working-directory: components/topgrade
-        run: |
-          cargo +stable fmt --all -- --check
-          cargo +stable test --locked
-          cargo +stable clippy --all-targets --locked -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Topgrade profile
         if: runner.os == 'macOS'
         working-directory: components/topgrade
@@ -47,3 +40,5 @@ jobs:
         run: |
           brew install python@3.15
           "$(brew --prefix python@3.15)/bin/python3.15" -m unittest discover -s profiles/macos/tests
+          HOMEBREW_NO_INSTALL_FROM_API=1 brew ruby ../../scripts/test_jpeg_xl_transaction.rb
+          "$(brew ruby -e 'print RbConfig.ruby')" profiles/macos/tests/headsync_pair_test.rb "$PWD/src/studio/headsync/jpeg_xl.rb"

@@ -29,8 +29,9 @@ Inspect selected current states: devenv-studio inspect --target win11-ltsc-2024 
 Preview JSON plan: devenv-studio plan --target win11-ltsc-2024 --select explorer-extensions,privacy-advertising-id
 Write new plan file: devenv-studio plan --target win10-ltsc-2021 --select explorer-extensions --output plan.json
 Preview saved profile: devenv-studio plan --profile profile.json
-Capture native preview: devenv-studio --screenshot preview.png
-Apple Silicon Topgrade engine: devenv-studio topgrade-engine <plan|prepare|install|rollback> <absolute checkout> <full commit>
+Capture synthetic native preview: devenv-studio --screenshot preview.png
+Apple Silicon Topgrade engine: devenv-studio topgrade-engine <plan|update|verify-current> <absolute checkout>
+Topgrade upstream tracking: devenv-studio topgrade-engine <check-upstream|record-upstream|export-upstream-agent> <absolute checkout>
 
 Compatibility command: ltsc-studio (same implementation as devenv-studio).
 Targets for Windows system configuration: win10-ltsc-2021, win11-ltsc-2024

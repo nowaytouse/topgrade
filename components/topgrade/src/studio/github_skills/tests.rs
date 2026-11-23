@@ -1,10 +1,15 @@
-use super::{Output, Summary, update};
+use super::{Output, Summary};
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 use std::{
     fs,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
 };
+
+fn update(home: &Path, run: &mut impl FnMut(&[&str]) -> Result<Output>) -> Result<Summary> {
+    super::update(home, run, &mut |_, _| panic!("Unexpected skill migration"))
+}
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const NEW: &str = "2222222222222222222222222222222222222222";
@@ -51,7 +56,7 @@ fn row(path: &Path, alias: &str, source: &str) -> Value {
 fn skill(path: &Path, name: &str, tree: Option<&str>) {
     fs::create_dir_all(path).unwrap();
     let metadata = tree.map_or_else(String::new, |tree| {
-        format!("metadata:\n  github-repo: {SOURCE}\n  github-path: skills/demo\n  github-tree-sha: {tree}\n")
+        format!("metadata:\n  github-repo: {SOURCE}\n  github-path: skills/demo\n  github-tree-sha: {tree}\n  github-ref: refs/tags/release/v1\n")
     });
     fs::write(
         path.join("SKILL.md"),
@@ -94,7 +99,12 @@ fn fake_read(args: &[&str], rows: &[Value], expected: &str) -> Result<Output> {
         return Ok(output(serde_json::to_string(rows).unwrap(), 0));
     }
     assert_eq!(&args[..4], ["api", "--hostname", "github.com", "--include"]);
-    let route = args[4].strip_prefix("repos/demo/repo").unwrap();
+    let route = args.last().unwrap().strip_prefix("repos/demo/repo").unwrap();
+    if route.starts_with("/git/trees/") || route.starts_with("/git/tags/") {
+        assert_eq!(&args[4..args.len() - 1], ["--cache", "24h"]);
+    } else {
+        assert_eq!(args.len(), 5);
+    }
     let body = match route {
         "/releases/latest" => json!({"tag_name":"release/v2"}),
         "/git/ref/tags/release%2Fv2" => json!({"object":{"type":"tag","sha":TAG}}),
@@ -108,21 +118,55 @@ fn fake_read(args: &[&str], rows: &[Value], expected: &str) -> Result<Output> {
 }
 
 #[test]
-fn lossy_lock_is_immutable_for_current_and_pending_skills() {
-    for expected in [OLD, NEW] {
+fn staged_update_preserves_shared_lock_and_locally_edited_skills() {
+    for edited in [false, true] {
         let fixture = Fixture::new(OLD);
         let lock_path = fixture.lock(&json!({"version":3, "skills":{}, "lastSelectedAgents":["cursor"]}));
         let before = fs::read(&lock_path).unwrap();
-        let result = update(&fixture.home, &mut |args| fake_read(args, &fixture.rows, expected));
-        if expected == OLD {
-            assert_eq!(result.unwrap().updated, 0);
+        let live = fixture.github.join("SKILL.md");
+        let pristine = fs::read_to_string(&live).unwrap();
+        fs::set_permissions(&live, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&fixture.github, fs::Permissions::from_mode(0o700)).unwrap();
+        if edited {
+            fs::write(&live, pristine.replace("Fixture body", "Local edit")).unwrap();
+        }
+        let mut staged = 0;
+        let result = super::update(
+            &fixture.home,
+            &mut |args| fake_read(args, &fixture.rows, NEW),
+            &mut |home, args| {
+                assert_ne!(home, fixture.home);
+                assert_eq!(&args[..3], ["skill", "install", "demo/repo"]);
+                let revision = if staged == 0 {
+                    assert_eq!(args[3], "skills/demo/SKILL.md@refs/tags/release/v1");
+                    OLD
+                } else {
+                    assert_eq!(args[3], format!("skills/demo/SKILL.md@{COMMIT}"));
+                    NEW
+                };
+                staged += 1;
+                skill(&Path::new(args[5]).join("demo"), "demo", Some(revision));
+                Ok(output(String::new(), 0))
+            },
+        );
+        if edited {
+            let error = result.unwrap_err();
+            assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
+            assert!(error.to_string().contains("kept local changes"));
+            assert!(fs::read_to_string(&live).unwrap().contains("Local edit"));
+            assert_eq!(staged, 1);
         } else {
-            assert!(
-                result
-                    .unwrap_err()
-                    .to_string()
-                    .contains("cannot preserve NPX lock metadata")
+            assert_eq!(result.unwrap().updated, 1);
+            assert!(fs::read_to_string(&live).unwrap().contains(NEW));
+            assert_eq!(fs::metadata(&live).unwrap().permissions().mode() & 0o777, 0o700);
+            assert_eq!(
+                fs::metadata(&fixture.github).unwrap().permissions().mode() & 0o777,
+                0o700
             );
+            let state = super::super::state_dir(&fixture.home).unwrap();
+            let backup = fs::read_dir(state).unwrap().next().unwrap().unwrap().path();
+            assert_eq!(fs::read_to_string(backup.join("0-demo/SKILL.md")).unwrap(), pristine);
+            assert_eq!(staged, 2);
         }
         assert_eq!(fs::read(lock_path).unwrap(), before);
     }
@@ -148,7 +192,10 @@ fn verifies_native_change_and_delegates_known_owners() {
         row(&lean_copy, "lean-ctx", ""),
         row(&shared, "automate", ""),
     ]);
-    let baseline = json!({"version":3,"skills":{"lean-ctx":entry(OLD,"SKILL.md")},"dismissed":{"old":true}});
+    let mut owner = entry(OLD, "skills/lean-ctx/SKILL.md");
+    owner["source"] = "yvgude/lean-ctx".into();
+    owner["sourceUrl"] = "https://github.com/yvgude/lean-ctx.git".into();
+    let baseline = json!({"version":3,"skills":{"lean-ctx":owner},"dismissed":{"old":true}});
     fixture.lock(&baseline);
     let mut mutations = 0;
     let result = update(&fixture.home, &mut |args| {
@@ -181,6 +228,7 @@ fn verifies_native_change_and_delegates_known_owners() {
             github: 1,
             npx: 2,
             cursor: 1,
+            local: 0,
             updated: 1
         }
     );

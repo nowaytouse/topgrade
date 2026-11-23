@@ -14,7 +14,17 @@ fn github_json(
     allow_missing: bool,
 ) -> Result<Option<Value>> {
     let endpoint = format!("repos/{repo}{route}");
-    let output = run(&["api", "--hostname", "github.com", "--include", &endpoint])?;
+    // A moving branch or latest release must be resolved live on every run. Git
+    // trees and annotated tags addressed by a full SHA are immutable.
+    let immutable = ["/git/trees/", "/git/tags/"]
+        .iter()
+        .any(|prefix| route.strip_prefix(prefix).is_some_and(|id| hex(id, 40)));
+    let mut args = vec!["api", "--hostname", "github.com", "--include"];
+    if immutable {
+        args.extend(["--cache", "24h"]);
+    }
+    args.push(&endpoint);
+    let output = run(&args)?;
     let response = output.stdout.replace("\r\n", "\n");
     let (headers, body) = response
         .split_once("\n\n")
@@ -155,7 +165,7 @@ pub(super) fn expectations(
     repo: &str,
     directories: &BTreeSet<&str>,
     missing: &mut Vec<String>,
-) -> Result<BTreeMap<String, String>> {
+) -> Result<(String, BTreeMap<String, String>)> {
     let commit = native_reference(run, repo)?;
     let (root_sha, root) = tree(run, repo, &commit, None)?;
     let mut cache = BTreeMap::from([(root_sha.clone(), root)]);
@@ -198,5 +208,5 @@ pub(super) fn expectations(
             ));
         }
     }
-    Ok(expected)
+    Ok((commit, expected))
 }

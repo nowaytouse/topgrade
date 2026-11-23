@@ -1,18 +1,22 @@
-use super::{
-    Check, Review, Step,
-    protocol::{IDS, valid_hex},
-};
+use super::{Check, EngineIdentity, Review, Step};
+use crate::process::{Invocation, run_configured};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{c_char, c_int, c_void},
     fs::{self, DirBuilder, File, Metadata, OpenOptions},
     io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    path::{Component, Path, PathBuf},
+    os::{
+        fd::AsRawFd,
+        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
+    },
+    path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
 };
+use studio_core::maintenance::{Step as EngineStep, valid_hex};
 
 mod run;
 pub(super) use run::{history, output_excerpt, run};
@@ -269,6 +273,47 @@ pub(super) fn acquire_mutation_lock() -> Result<File> {
     Ok(lock)
 }
 
+pub(super) fn acquire_engine_activation_lock(home: &Path) -> Result<File> {
+    let base = home.join(".local/share/topgrade-rustup-head");
+    let uid = real_metadata(home)?.uid();
+    let directory =
+        real_metadata(&base).context("Inspect the Topgrade activation state directory")?;
+    ensure!(
+        directory.is_dir() && directory.uid() == uid && directory.mode() & 0o022 == 0,
+        "Topgrade activation state directory must be user-owned and protected from other writers"
+    );
+    let path = base.join("lock");
+    let valid = |metadata: &Metadata| {
+        metadata.is_file()
+            && metadata.uid() == uid
+            && metadata.nlink() == 1
+            && metadata.mode() & 0o077 == 0
+    };
+    if present(&path)? {
+        ensure!(
+            valid(&real_metadata(&path)?),
+            "Unsafe Topgrade activation lock"
+        );
+    }
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(NO_FOLLOW_NONBLOCK)
+        .open(&path)
+        .context("Open the Topgrade activation lock")?;
+    let opened = lock.metadata()?;
+    ensure!(
+        valid(&opened) && same_file(&opened, &real_metadata(&path)?),
+        "Topgrade activation lock changed while opening"
+    );
+    lock.try_lock()
+        .context("Another run or engine switch holds the Topgrade activation lock")?;
+    Ok(lock)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Receipt {
@@ -277,7 +322,15 @@ struct Receipt {
     component_tree: String,
     binary_sha256: String,
     profile_sha256: String,
+    profile_version: u32,
     assets: BTreeMap<String, String>,
+}
+
+struct VerifiedEngine {
+    identity: EngineIdentity,
+    digest: String,
+    assets: BTreeMap<String, String>,
+    metadata: Metadata,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -293,10 +346,17 @@ struct Tool {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in super::super) struct Proof {
     home: PathBuf,
-    binary: PathBuf,
+    engine: EngineIdentity,
     digest: String,
-    component_tree: String,
     tools: BTreeMap<&'static str, Tool>,
+    llvm: Option<LlvmPlan>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+struct LlvmPlan {
+    digest: String,
+    detail: String,
 }
 
 fn require_running(cancel: &AtomicBool) -> Result<()> {
@@ -307,50 +367,69 @@ fn require_running(cancel: &AtomicBool) -> Result<()> {
     Ok(())
 }
 
-fn load_proof(cancel: &AtomicBool) -> Result<Proof> {
-    require_running(cancel)?;
-    let home = account_home()?;
-    no_pending(&home)?;
-    let link = home.join(".local/bin/topgrade");
-    ensure!(
-        fs::symlink_metadata(&link)
-            .context("Managed Topgrade launcher is missing")?
-            .is_symlink(),
-        "Managed Topgrade launcher must point to a Studio engine release"
-    );
-    ensure!(
-        real_metadata(link.parent().unwrap())?.is_dir(),
-        "Invalid Topgrade launcher directory"
-    );
-    let binary = link
-        .canonicalize()
-        .context("Resolve the managed Topgrade engine")?;
-    let releases = home.join(".local/share/topgrade-rustup-head/releases");
-    let relative = binary
-        .strip_prefix(&releases)
-        .context("Topgrade engine is outside its managed releases")?;
-    let parts = relative.components().collect::<Vec<_>>();
-    let [
-        Component::Normal(tree),
-        Component::Normal(bin),
-        Component::Normal(name),
-    ] = parts.as_slice()
-    else {
-        anyhow::bail!("Unexpected managed Topgrade engine layout");
+fn valid_version(version: &str) -> bool {
+    version.len() <= 96
+        && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
+        && version
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+}
+
+unsafe extern "C" {
+    fn fgetxattr(
+        fd: c_int,
+        name: *const c_char,
+        value: *mut c_void,
+        size: usize,
+        position: u32,
+        options: c_int,
+    ) -> isize;
+}
+
+fn engine_receipt(file: &File) -> Result<Vec<u8>> {
+    let mut bytes = vec![0; JSON_LIMIT as usize];
+    // The descriptor remains open and the buffer is writable for its entire length.
+    let len = unsafe {
+        fgetxattr(
+            file.as_raw_fd(),
+            c"org.devenv-studio.topgrade-engine".as_ptr(),
+            bytes.as_mut_ptr().cast(),
+            bytes.len(),
+            0,
+            0,
+        )
     };
-    let tree = tree.to_str().context("Invalid Topgrade component tree")?;
+    if len < 0 {
+        return Err(std::io::Error::last_os_error())
+            .context("Read the installed Topgrade engine receipt");
+    }
+    bytes.truncate(len as usize);
+    Ok(bytes)
+}
+
+fn inspect_engine(home: &Path, binary: &Path, cancel: &AtomicBool) -> Result<VerifiedEngine> {
     ensure!(
-        *bin == "bin" && *name == "topgrade" && valid_hex(tree, 40),
-        "Unexpected managed Topgrade engine layout"
+        binary == home.join(".local/bin/topgrade"),
+        "Expected the default Topgrade executable"
     );
-    let release = releases.join(tree);
-    let bytes = read_regular(&release.join("studio-engine.json"), JSON_LIMIT)
-        .context("Installed Topgrade does not have a readable Studio engine receipt")?;
+    let directory = real_metadata(&home.join(".local/bin"))?;
+    let uid = real_metadata(home)?.uid();
+    ensure!(
+        directory.is_dir() && directory.uid() == uid && directory.mode() & 0o022 == 0,
+        "Invalid Topgrade executable directory"
+    );
+    let (file, executable) = open_regular(binary, FILE_LIMIT)?;
+    ensure!(
+        executable.uid() == uid && executable.mode() & 0o022 == 0 && executable.mode() & 0o111 != 0,
+        "Unsafe Topgrade executable"
+    );
+    let bytes = engine_receipt(&file)?;
     let receipt: Receipt = serde_json::from_slice(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid Studio engine receipt schema"))?;
     ensure!(
         receipt.schema_version == 1
-            && receipt.component_tree == tree
+            && receipt.profile_version == 1
+            && valid_hex(&receipt.component_tree, 40)
             && valid_hex(&receipt.studio_commit, 40)
             && valid_hex(&receipt.binary_sha256, 64)
             && valid_hex(&receipt.profile_sha256, 64)
@@ -361,15 +440,70 @@ fn load_proof(cancel: &AtomicBool) -> Result<Proof> {
                 .is_some_and(|hash| valid_hex(hash, 64))),
         "Studio engine receipt has an unexpected provenance or asset set"
     );
+    let output = hash_command()
+        .stdin(file)
+        .output()
+        .context("Hash the verified Topgrade executable")?;
     ensure!(
-        real_metadata(&binary)?.mode() & 0o111 != 0
-            && sha256_file(&binary)? == receipt.binary_sha256,
+        hash_output(output)? == receipt.binary_sha256
+            && unchanged(&executable, &real_metadata(binary)?),
         "Managed Topgrade binary has drifted"
     );
+    let output = run_configured(
+        &Invocation {
+            program: binary.to_owned(),
+            args: vec!["--version".into()],
+            vscode_node: false,
+            npm_node: false,
+        },
+        cancel,
+        Duration::from_secs(5),
+        |command| {
+            command.env_clear().env("HOME", home).current_dir(home);
+        },
+    )
+    .context("Read the verified Topgrade binary version")?;
     ensure!(
-        sha256_file(&release.join("profile-manifest.json"))? == receipt.profile_sha256,
-        "Managed Topgrade profile manifest has drifted"
+        output.code == 0
+            && !output.cancelled
+            && !output.timed_out
+            && unchanged(&executable, &real_metadata(binary)?),
+        "Managed Topgrade version probe failed or the executable changed"
     );
+    let version = output
+        .stdout
+        .trim_end_matches(['\n', '\r'])
+        .strip_prefix("topgrade ")
+        .filter(|version| valid_version(version))
+        .context("Unexpected Topgrade version output")?;
+    Ok(VerifiedEngine {
+        identity: EngineIdentity {
+            binary: binary.to_owned(),
+            studio_commit: receipt.studio_commit,
+            component_tree: receipt.component_tree,
+            binary_sha256: receipt.binary_sha256,
+            profile_sha256: receipt.profile_sha256,
+            upstream_version: version.into(),
+            profile_version: receipt.profile_version,
+        },
+        digest: sha256_bytes(&bytes)?,
+        assets: receipt.assets,
+        metadata: executable,
+    })
+}
+
+pub(super) fn verified_engine(home: &Path, binary: &Path) -> Result<EngineIdentity> {
+    let cancel = AtomicBool::new(false);
+    let engine = inspect_engine(home, binary, &cancel)?;
+    Ok(profile_proof(home.to_owned(), &engine, &cancel)?.engine)
+}
+
+fn active_engine(home: &Path, cancel: &AtomicBool) -> Result<VerifiedEngine> {
+    inspect_engine(home, &home.join(".local/bin/topgrade"), cancel)
+}
+
+fn profile_proof(home: PathBuf, engine: &VerifiedEngine, cancel: &AtomicBool) -> Result<Proof> {
+    no_pending(&home)?;
     for name in ASSETS {
         require_running(cancel)?;
         let path = home.join(name);
@@ -378,22 +512,29 @@ fn load_proof(cancel: &AtomicBool) -> Result<Proof> {
         ensure!(
             metadata.uid() == real_metadata(&home)?.uid()
                 && metadata.mode() & 0o022 == 0
-                && sha256_file(&path)? == receipt.assets[name],
+                && sha256_file(&path)? == engine.assets[name],
             "Managed Topgrade asset has drifted: {name}"
         );
     }
-    let digest = sha256_bytes(&bytes)?;
     ensure!(
-        link.canonicalize()? == binary,
-        "Managed Topgrade launcher changed during verification"
+        unchanged(&engine.metadata, &real_metadata(&engine.identity.binary)?),
+        "Managed Topgrade executable changed during verification"
     );
+    no_pending(&home)?;
     Ok(Proof {
         home,
-        binary,
-        digest,
-        component_tree: receipt.component_tree,
+        engine: engine.identity.clone(),
+        digest: engine.digest.clone(),
         tools: BTreeMap::new(),
+        llvm: None,
     })
+}
+
+fn load_proof(cancel: &AtomicBool) -> Result<Proof> {
+    require_running(cancel)?;
+    let home = account_home()?;
+    let engine = active_engine(&home, cancel)?;
+    profile_proof(home, &engine, cancel)
 }
 
 fn tool(name: &str) -> Result<Tool> {
@@ -437,13 +578,7 @@ fn tool(name: &str) -> Result<Tool> {
 }
 
 fn required_tools(id: &str) -> &'static [&'static str] {
-    match id {
-        "github_cli_skills" | "github_cli_extensions" => &["gh"],
-        "helm" => &["helm", "curl"],
-        "brew_linkage_audit" => &["brew"],
-        "tldr" => &["tldr"],
-        _ => &[],
-    }
+    EngineStep::find(id).map_or(&[], EngineStep::tools)
 }
 
 #[derive(Deserialize)]
@@ -495,9 +630,9 @@ fn parse_inventory(bytes: &[u8]) -> Result<Vec<Step>> {
         );
         let terminal = row.mode == InventoryMode::Terminal;
         ensure!(
-            terminal && row.tools.is_empty() && !IDS.contains(&row.id.as_str())
+            terminal && row.tools.is_empty() && EngineStep::find(&row.id).is_none()
                 || !terminal
-                    && IDS.contains(&row.id.as_str())
+                    && EngineStep::find(&row.id).is_some()
                     && row.tools == required_tools(&row.id),
             "Unrecognized Topgrade execution route"
         );
@@ -510,14 +645,17 @@ fn parse_inventory(bytes: &[u8]) -> Result<Vec<Step>> {
         });
     }
     ensure!(
-        IDS.iter().all(|id| seen.contains(*id)),
+        EngineStep::ALL
+            .iter()
+            .filter(|step| !step.manual_llvm())
+            .all(|step| seen.contains(step.id())),
         "Topgrade engine lacks expected native steps"
     );
     Ok(steps)
 }
 
 fn inventory(proof: &Proof) -> Result<Vec<Step>> {
-    let output = Command::new(&proof.binary)
+    let output = Command::new(&proof.engine.binary)
         .arg("--studio-inventory")
         .current_dir(&proof.home)
         .env_clear()
@@ -535,7 +673,14 @@ fn inventory(proof: &Proof) -> Result<Vec<Step>> {
 
 pub(super) fn check(cancel: &AtomicBool) -> Result<Check> {
     require_running(cancel)?;
-    let checked = load_proof(cancel).and_then(|proof| inventory(&proof));
+    let mut engine = None;
+    let checked = (|| -> Result<_> {
+        let home = account_home()?;
+        let active = active_engine(&home, cancel)?;
+        engine = Some(active.identity.clone());
+        let proof = profile_proof(home, &active, cancel)?;
+        inventory(&proof)
+    })();
     let mut steps = match checked {
         Ok(steps) => steps,
         Err(error) => {
@@ -544,6 +689,7 @@ pub(super) fn check(cancel: &AtomicBool) -> Result<Check> {
                 available: false,
                 detail: format!("{error:#}"),
                 steps: Vec::new(),
+                engine,
             });
         }
     };
@@ -560,6 +706,7 @@ pub(super) fn check(cancel: &AtomicBool) -> Result<Check> {
         available: steps.iter().any(|step| step.available && !step.terminal),
         detail: "Managed Topgrade engine, profile and step inventory verified.".into(),
         steps,
+        engine,
     })
 }
 
@@ -572,22 +719,74 @@ fn review_proof(selected: &[String], cancel: &AtomicBool) -> Result<Proof> {
             }
         }
     }
+    if let Some(id) = selected
+        .iter()
+        .find(|id| EngineStep::find(id).is_some_and(EngineStep::manual_llvm))
+    {
+        ensure!(selected.len() == 1, "Review each LLVM channel on its own");
+        let output = run_configured(
+            &Invocation {
+                program: proof.engine.binary.clone(),
+                args: vec!["--studio-llvm-plan".into(), id.into()],
+                vscode_node: false,
+                npm_node: false,
+            },
+            cancel,
+            Duration::from_secs(45),
+            |command| {
+                command
+                    .env_clear()
+                    .env("HOME", &proof.home)
+                    .env("PATH", PATH)
+                    .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+                    .current_dir(&proof.home);
+            },
+        )
+        .context("Inspect the exact LLVM candidate")?;
+        require_running(cancel)?;
+        ensure!(
+            !output.timed_out && !output.cancelled,
+            "LLVM candidate check timed out or was cancelled"
+        );
+        ensure!(
+            output.code == 0,
+            "LLVM candidate unavailable: {}",
+            output.stderr.trim()
+        );
+        let plan: LlvmPlan =
+            serde_json::from_str(&output.stdout).context("Invalid LLVM review output")?;
+        ensure!(
+            valid_hex(&plan.digest, 64)
+                && (1..=600).contains(&plan.detail.len())
+                && !plan.detail.chars().any(char::is_control),
+            "Invalid LLVM review"
+        );
+        proof.llvm = Some(plan);
+    }
     Ok(proof)
 }
 
 pub(super) fn review(selected: &BTreeSet<String>, cancel: &AtomicBool) -> Result<Review> {
     ensure!(
-        !selected.is_empty() && selected.iter().all(|id| IDS.contains(&id.as_str())),
+        !selected.is_empty() && selected.iter().all(|id| EngineStep::find(id).is_some()),
         "Select only known macOS maintenance steps"
     );
     let selected = selected.iter().cloned().collect::<Vec<_>>();
     let proof = review_proof(&selected, cancel)?;
-    let steps = inventory(&proof)?
+    let mut steps: Vec<_> = inventory(&proof)?
         .into_iter()
         .filter(|step| !step.terminal && selected.contains(&step.id))
         .collect();
+    ensure!(
+        steps.len() == selected.len(),
+        "The active engine does not support every selected step"
+    );
+    if let Some(plan) = &proof.llvm {
+        steps[0].detail.clone_from(&plan.detail);
+    }
     Ok(Review {
         steps,
+        engine: proof.engine.clone(),
         proof,
         selected,
     })
@@ -599,8 +798,9 @@ mod tests {
 
     #[test]
     fn catalog_cannot_grant_execution_to_a_terminal_step() {
-        let mut rows = IDS
-            .iter()
+        let mut rows = EngineStep::ALL
+            .into_iter()
+            .map(EngineStep::id)
             .map(|id| {
                 serde_json::json!({
                     "id": id, "label": id, "mode": "controlled", "tools": required_tools(id)

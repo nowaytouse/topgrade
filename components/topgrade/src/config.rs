@@ -111,6 +111,8 @@ pub enum UpdatesAutoReboot {
 #[serde(deny_unknown_fields)]
 pub struct Windows {
     accept_all_updates: Option<bool>,
+    updates_exclude_drivers: Option<bool>,
+    clamav_user_config: Option<bool>,
     updates_auto_reboot: Option<UpdatesAutoReboot>,
     self_rename: Option<bool>,
     open_remotes_in_new_terminal: Option<bool>,
@@ -370,6 +372,8 @@ pub struct Vim {
     force_plug_update: Option<bool>,
 
     vim_pack_prune: Option<bool>,
+
+    show_output: Option<bool>,
 }
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -835,28 +839,18 @@ impl ConfigFile {
                     for include in paths.iter().rev() {
                         let include_path = shellexpand::tilde::<&str>(&include.as_ref()).into_owned();
                         let include_path = PathBuf::from(include_path);
-                        let include_contents = match fs::read_to_string(&include_path) {
-                            Ok(c) => c,
-                            Err(e) => {
-                                error!("Unable to read {}: {e}", include_path.display(),);
-                                continue;
-                            }
-                        };
-                        match toml::from_str::<Self>(&include_contents) {
-                            Ok(mut include_parsed) => result.merge(&mut include_parsed),
-                            Err(e) => {
-                                error!("Failed to deserialize {}: {e}", include_path.display(),);
-                                continue;
-                            }
-                        };
+                        let include_contents = fs::read_to_string(&include_path)
+                            .wrap_err_with(|| format!("Unable to read {}", include_path.display()))?;
+                        let mut include_parsed = toml::from_str::<Self>(&include_contents)
+                            .wrap_err_with(|| format!("Failed to deserialize {}", include_path.display()))?;
+                        result.merge(&mut include_parsed);
                     }
                 }
             }
 
-            match toml::from_str::<Self>(contents) {
-                Ok(mut contents) => result.merge(&mut contents),
-                Err(e) => error!("Failed to deserialize {}: {e}", config_path.display(),),
-            }
+            let mut contents = toml::from_str::<Self>(contents)
+                .wrap_err_with(|| format!("Failed to deserialize {}", config_path.display()))?;
+            result.merge(&mut contents);
         }
 
         debug!("Loaded configuration: {:?}", result);
@@ -936,7 +930,7 @@ pub struct CommandLineArgs {
     #[arg(long = "disable", value_name = "STEP", value_enum, num_args = 1..)]
     disable: Vec<Step>,
 
-    /// Perform only the specified steps
+    /// Perform only the specified steps and skip pre/post commands
     #[arg(long = "only", value_name = "STEP", value_enum, num_args = 1..)]
     only: Vec<Step>,
 
@@ -1081,13 +1075,8 @@ impl Config {
     /// The function parses the command line arguments and reads the configuration file.
     pub fn load(opt: CommandLineArgs) -> Result<Self> {
         let config_directory = config_directory();
-        let config_file = if config_directory.is_dir() {
-            ConfigFile::read(opt.config.clone()).unwrap_or_else(|e| {
-                // Inform the user about errors when loading the configuration,
-                // but fallback to the default config to at least attempt to do something
-                error!("failed to load configuration: {e}");
-                ConfigFile::default()
-            })
+        let config_file = if opt.config.is_some() || config_directory.is_dir() {
+            ConfigFile::read(opt.config.clone()).wrap_err("Topgrade configuration could not be loaded")?
         } else {
             debug!("Configuration directory {} does not exist", config_directory.display());
             ConfigFile::default()
@@ -1140,13 +1129,19 @@ impl Config {
     }
 
     /// The list of commands to run before performing any step.
-    pub fn pre_commands(&self) -> &Option<Commands> {
-        &self.config_file.pre_commands
+    pub fn pre_commands(&self) -> Option<&Commands> {
+        self.config_file
+            .pre_commands
+            .as_ref()
+            .filter(|_| self.opt.only.is_empty())
     }
 
     /// The list of commands to run at the end of all steps
-    pub fn post_commands(&self) -> &Option<Commands> {
-        &self.config_file.post_commands
+    pub fn post_commands(&self) -> Option<&Commands> {
+        self.config_file
+            .post_commands
+            .as_ref()
+            .filter(|_| self.opt.only.is_empty())
     }
 
     /// The list of custom steps.
@@ -1219,13 +1214,9 @@ impl Config {
     }
 
     fn allowed_steps(opt: &CommandLineArgs, config_file: &ConfigFile) -> Vec<Step> {
-        // The enabled steps are
-        let mut enabled_steps: Vec<Step> = Vec::new();
-        // Any steps that are passed with `--only`
-        enabled_steps.extend(&opt.only);
-
-        // Plus any steps in the config file's `misc.only`
-        if let Some(misc) = config_file.misc.as_ref()
+        let mut enabled_steps = opt.only.clone();
+        if enabled_steps.is_empty()
+            && let Some(misc) = config_file.misc.as_ref()
             && let Some(only) = misc.only.as_ref()
         {
             enabled_steps.extend(only);
@@ -1504,6 +1495,25 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// Whether Windows Update should install software updates without device drivers.
+    pub fn updates_exclude_drivers(&self) -> bool {
+        self.config_file
+            .windows
+            .as_ref()
+            .and_then(|windows| windows.updates_exclude_drivers)
+            .unwrap_or(false)
+    }
+
+    /// Whether FreshClam should use the Windows per-user configuration.
+    #[cfg(any(windows, test))]
+    pub fn clamav_user_config(&self) -> bool {
+        self.config_file
+            .windows
+            .as_ref()
+            .and_then(|windows| windows.clamav_user_config)
+            .unwrap_or(false)
+    }
+
     /// Whether to auto reboot for Windows updates that require it
     pub fn windows_updates_auto_reboot(&self) -> UpdatesAutoReboot {
         self.config_file
@@ -1549,7 +1559,7 @@ impl Config {
             .unwrap_or(false)
     }
 
-    /// Should use sudo for Winget
+    /// Should use sudo for WinGet
     pub fn winget_use_sudo(&self) -> bool {
         self.config_file
             .windows
@@ -1627,6 +1637,15 @@ impl Config {
             .vim
             .as_ref()
             .and_then(|c| c.vim_pack_prune)
+            .unwrap_or(false)
+    }
+
+    /// Whether to show the full Vim/Neovim plugin upgrade output
+    pub fn vim_show_output(&self) -> bool {
+        self.config_file
+            .vim
+            .as_ref()
+            .and_then(|c| c.show_output)
             .unwrap_or(false)
     }
 
@@ -2492,6 +2511,42 @@ mod test {
         assert!(toml::from_str::<ConfigFile>(str).is_ok());
     }
 
+    #[test]
+    fn windows_driver_exclusion_is_opt_in_and_does_not_change_update_choices() {
+        let default = config_from_toml("");
+        assert!(!default.updates_exclude_drivers());
+        assert!(default.accept_all_windows_updates());
+        assert!(matches!(default.windows_updates_auto_reboot(), UpdatesAutoReboot::No));
+
+        let selected = config_from_toml(
+            "[windows]\nupdates_exclude_drivers = true\naccept_all_updates = false\nupdates_auto_reboot = \"ask\"\n",
+        );
+        assert!(selected.updates_exclude_drivers());
+        assert!(!selected.accept_all_windows_updates());
+        assert!(matches!(selected.windows_updates_auto_reboot(), UpdatesAutoReboot::Ask));
+        assert!(!config_from_toml("[windows]\nupdates_exclude_drivers = false\n").updates_exclude_drivers());
+    }
+
+    #[test]
+    fn windows_driver_exclusion_preserves_config_precedence() {
+        let mut preferred: ConfigFile = toml::from_str("[windows]\nupdates_exclude_drivers = false\n").unwrap();
+        let mut fallback: ConfigFile = toml::from_str("[windows]\nupdates_exclude_drivers = true\n").unwrap();
+        preferred.merge(&mut fallback);
+        assert_eq!(preferred.windows.unwrap().updates_exclude_drivers, Some(false));
+
+        let mut missing: ConfigFile = toml::from_str("[windows]\n").unwrap();
+        let mut fallback: ConfigFile = toml::from_str("[windows]\nupdates_exclude_drivers = true\n").unwrap();
+        missing.merge(&mut fallback);
+        assert_eq!(missing.windows.unwrap().updates_exclude_drivers, Some(true));
+    }
+
+    #[test]
+    fn windows_freshclam_user_config_is_opt_in() {
+        assert!(!config_from_toml("").clamav_user_config());
+        assert!(!config_from_toml("[windows]\nclamav_user_config = false\n").clamav_user_config());
+        assert!(config_from_toml("[windows]\nclamav_user_config = true\n").clamav_user_config());
+    }
+
     /// Regression test for https://github.com/topgrade-rs/topgrade/issues/2283:
     /// `--edit-config` must work when the config directory does not exist yet.
     #[test]
@@ -2612,6 +2667,31 @@ x = "cmd_x"
             config_file: toml::from_str(toml_str).expect("toml parse error"),
             allowed_steps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn cli_only_limits_steps_and_suppresses_run_hooks() {
+        let mut config = config_from_toml(
+            r#"
+[misc]
+only = ["custom_commands"]
+disable = ["node"]
+[pre_commands]
+before = "before"
+[post_commands]
+after = "after"
+"#,
+        );
+        config.allowed_steps = Config::allowed_steps(&config.opt, &config.config_file);
+        assert!(config.should_run(Step::CustomCommands));
+        assert!(config.pre_commands().is_some());
+        assert!(config.post_commands().is_some());
+
+        config.opt = CommandLineArgs::parse_from(["topgrade", "--only", "node"]);
+        config.allowed_steps = Config::allowed_steps(&config.opt, &config.config_file);
+        assert_eq!(config.allowed_steps, [Step::Node]);
+        assert!(config.pre_commands().is_none());
+        assert!(config.post_commands().is_none());
     }
 
     #[test]

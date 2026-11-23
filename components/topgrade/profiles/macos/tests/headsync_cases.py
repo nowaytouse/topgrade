@@ -28,48 +28,124 @@ end
 '''
 llama = '''class LlamaCpp
   head "https://github.com/ggml-org/llama.cpp.git", branch: "master"
+  def fetch
+    cd "tools/ui" do
+      system "npm", "install", *std_npm_args(prefix: false)
+    end
+  end
+end
+'''
+whisper = '''class WhisperCpp < Formula
+  url "https://github.com/ggml-org/whisper.cpp/archive/refs/tags/v1.9.5.tar.gz"
+  def install
+    system "cmake", "-S", ".", "-B", "build", *args, *std_cmake_args
+  end
 end
 '''
 
 brew = r'''#!/usr/bin/python3
-import os, pathlib, sys
+import os, pathlib, signal, subprocess, sys
 args=sys.argv[1:]
 root=pathlib.Path(os.environ["TEST_ROOT"])
 with (root/"events").open("a") as f: f.write("brew " + " ".join(args) + "\n")
 if args == ["--repo", "homebrew/core"]:
  print(root/"core")
+elif args == ["tap"]:
+ print("homebrew/core\nexample/tools")
+ if os.environ.get("TEST_CATALOG_REFRESH") == "1":
+  print("example/clean\nexample/local")
+elif args[:1] == ["--repo"] and args[1] in ("example/tools", "example/clean", "example/local"):
+ print(root/{"example/tools":"tap", "example/clean":"clean-tap", "example/local":"local-tap"}[args[1]])
+elif args == ["--prefix"]:
+ print(root)
+elif args == ["--cellar", "llvm"]:
+ print(root/"Cellar/llvm")
 elif args == ["update"]:
  if os.environ.get("HOMEBREW_NO_AUTO_UPDATE") != "1": print("auto-update guard missing",file=sys.stderr); sys.exit(30)
  if (root/"state/brew-headsync/active").exists(): print("journal was not recovered",file=sys.stderr); sys.exit(38)
  if os.environ.get("TEST_FAIL") == "update": print("injected brew update failure",file=sys.stderr); sys.exit(39)
+ if os.environ.get("TEST_SWITCH_LLVM_PIN_AFTER_UPDATE") == "1":
+  keg = root/"Cellar/llvm/23.1.4"; keg.mkdir(); pin = root/"var/homebrew/pinned/llvm"; pin.unlink(); pin.symlink_to(keg)
 elif args == ["list", "--formula", "--pinned"]:
  if os.environ.get("TEST_FAIL_LIST") == "pinned": print("simulated pinned list error",file=sys.stderr); sys.exit(36)
  print(os.environ.get("TEST_PINNED", "llvm"))
 elif args == ["list", "--formula", "--full-name"]:
  if os.environ.get("TEST_FAIL_LIST") == "installed": print("simulated installed list error",file=sys.stderr); sys.exit(37)
  print(os.environ.get("TEST_INSTALLED", "llvm\ntopgrade\nz3\natuin"))
+elif len(args) == 4 and args[:2] == ["studio-llvm-worker", "automatic"]:
+ step = args[2]
+ state = root/"state/brew-headsync"
+ journal = pathlib.Path(args[3])
+ assert journal == state/f"{step}-before.json" and not journal.exists()
+ worker = pathlib.Path(os.environ["PATH"].split(os.pathsep,1)[0])
+ assert worker.parent == state and (worker/"brew-studio-llvm-worker.rb").is_file()
+ assert os.environ["HOMEBREW_NO_AUTO_UPDATE"] == "1"
+ if step == "llvm_head":
+  assert pathlib.Path(os.environ["HOMEBREW_CACHE"]).is_relative_to(root/"home")
+  if mode := os.environ.get("TEST_LLVM_HEAD_FAIL"):
+   journal.write_text("{}"); journal.chmod(0o600)
+   if mode == "recovered":
+    done = journal.with_suffix(".json.done")
+    done.write_text('{"restored":true}'); done.chmod(0o600)
+   print("synthetic LLVM preview interruption", file=sys.stderr); sys.exit(49)
+ elif os.environ.get("TEST_LLVM_STABLE_FAIL") == "1":
+  print("synthetic stable LLVM failure", file=sys.stderr); sys.exit(48)
+ elif os.environ.get("TEST_LLVM_STABLE_UPGRADE") == "1":
+  keg = root/"Cellar/llvm/23.1.6"
+  keg.mkdir()
+  (keg/"INSTALL_RECEIPT.json").write_text('{"source":{"spec":"stable"}}')
+  for link in (root/"opt/llvm", root/"var/homebrew/pinned/llvm"):
+   link.unlink(); link.symlink_to(keg)
+  journal.write_text("{}"); journal.chmod(0o600)
+  done = journal.with_suffix(".json.done")
+  done.write_text(__import__("json").dumps({"verified":str(keg)})); done.chmod(0o600)
+ else: assert step == "llvm_stable"
 elif args[:1] == ["upgrade"]:
  if os.environ.get("HOMEBREW_NO_INSTALL_CLEANUP") != "1":
   print("missing cleanup protection", file=sys.stderr); sys.exit(31)
  if os.environ.get("HOMEBREW_NO_AUTO_UPDATE") != "1": print("auto-update guard missing",file=sys.stderr); sys.exit(30)
  if "topgrade" in args: print("topgrade must not reach brew upgrade", file=sys.stderr); sys.exit(32)
  target = args[-1] if args[-1] in ("ggml", "llama.cpp") else "bulk"
- for f in (root/"core/Formula/g/ggml.rb",root/"core/Formula/l/llama.cpp.rb"):
-  if os.environ["TEST_SHA"] not in f.read_text(): print("formula revision mismatch",file=sys.stderr); sys.exit(33)
+ if target != "bulk" or not os.environ.get("TEST_HEADSYNC_NATIVE_CHILD"):
+  for f in (root/"core/Formula/g/ggml.rb",root/"core/Formula/l/llama.cpp.rb"):
+   if os.environ["TEST_SHA"] not in f.read_text(): print("formula revision mismatch",file=sys.stderr); sys.exit(33)
+ if target == "bulk" and os.environ.get("TEST_REQUIRE_UNPIN_FOR_REMAINING") == "1":
+  if (root/"var/homebrew/pinned/llvm").is_symlink():
+   print("Pinned LLVM prevents remaining formula update", file=sys.stderr); sys.exit(44)
+ if "--dry-run" in args:
+  if os.environ.get("TEST_FAIL_PREFLIGHT") == "1":
+   print("Pinned LLVM cannot satisfy llama.cpp",file=sys.stderr); sys.exit(44)
+  if target == "bulk" and os.environ.get("TEST_BULK_PLAN_LLVM") == "1":
+   print("==> Would upgrade dependency: llvm 23.1.5 -> 23.1.6")
+  if target == "bulk" and os.environ.get("TEST_LLVM_STABLE_UPGRADE") == "1":
+   assert (root/"opt/llvm").resolve().name == "23.1.6"
+  sys.exit(0)
  if os.environ.get("TEST_PAUSE_UPGRADE") == target:
   (root/"upgrade-paused").touch()
   for attempt in range(750):
    if (root/"upgrade-release").exists(): break
    __import__("time").sleep(.02)
  if os.environ.get("TEST_FAIL") == target: print("injected upgrade failure",file=sys.stderr); sys.exit(34)
+ if target == "llama.cpp": (root/"pair-installed").touch()
+ if target == "bulk" and os.environ.get("TEST_HEADSYNC_NATIVE_CHILD"):
+  still_outdated = set(os.environ.get("TEST_BULK_STILL_OUTDATED", "").splitlines())
+  upgraded = [arg.rsplit("/", 1)[-1] for arg in args[1:] if not arg.startswith("--")]
+  (root/"bulk-upgraded").write_text("\n".join(name for name in upgraded if name not in still_outdated))
 elif args[:1] == ["outdated"]:
  eligible={name.rsplit("/",1)[-1]:name for name in args[1:] if not name.startswith("--")}
  outdated=set(os.environ.get("TEST_OUTDATED", "topgrade").splitlines())
+ if (root/"core-catalog-refreshed").exists(): outdated.add("postgresql@17")
+ if (root/"jpeg-xl-committed").exists():
+  outdated.difference_update(os.environ.get("TEST_JXL_REBUILDS", "").splitlines())
+  if os.environ.get("TEST_JXL_STILL_OUTDATED") != "1": outdated.discard("jpeg-xl")
+ upgraded = root/"bulk-upgraded"
+ if upgraded.exists(): outdated.difference_update(upgraded.read_text().splitlines())
  found=[name for short,name in eligible.items() if short in outdated]
  mode=os.environ.get("TEST_OUTDATED_MODE", "normal")
  if mode == "malformed": print("{bad json"); sys.exit(1)
  if mode == "one-empty": print('{"formulae": [], "casks": []}'); sys.exit(1)
  if mode == "operational": print("simulated outdated transport failure",file=sys.stderr); sys.exit(2)
+ if mode == "no-json": print("Error: synthetic formula syntax error",file=sys.stderr); sys.exit(1)
  if "--json=v2" in args:
   entries=[{"name":name,"pinned":mode == "newly-pinned"} for name in found]
   if mode == "unselected": entries=[{"name":"not-a-candidate","pinned":False}]
@@ -79,7 +155,71 @@ elif args[:1] == ["outdated"]:
   print("\n".join(found))
  if found: sys.exit(1)
 elif args[:1] == ["uses"]:
- print("topgrade\natuin")
+ if args[-1].endswith("/jpeg-xl"): print(os.environ.get("TEST_JXL_USERS", ""))
+ elif args[-1] == "ggml": print(os.environ.get("TEST_GGML_USERS", ""))
+ elif args[-1] == "llama.cpp": print(os.environ.get("TEST_LLAMA_USERS", ""))
+ else: print("topgrade\natuin")
+elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "repair", "pair-plan", "pair-repair", "pair-recover", "pair-upgrade", "pair-upgrade-recover"):
+ state = (root/"state/brew-headsync").resolve()
+ assert pathlib.Path(args[1]).parent == state and pathlib.Path(args[1]).is_file()
+ assert pathlib.Path(args[3]) == state
+ assert os.environ["HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK"] == "1"
+ assert os.environ["HOMEBREW_NO_INSTALL_CLEANUP"] == "1"
+ if args[2] == "pair-upgrade":
+  assert args[4:] == [os.environ["TEST_SHA"]]
+  pending = state/"ggml-llama-upgrade-active.json"
+  with pending.open("x") as journal: journal.write("{}")
+  caught = []
+  def defer_signal(number, _frame):
+   if not caught: caught.append(number)
+  for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP): signal.signal(number, defer_signal)
+  # This double checks Rust's subprocess contract; the real Ruby transaction's
+  # exact selection, filesystem rollback and interrupted recovery have their own fixtures.
+  try:
+   for formula in ("ggml", "llama.cpp"):
+    if caught: raise RuntimeError("provider transaction interrupted")
+    result = subprocess.run([sys.executable, __file__, "upgrade", "--formula", "--fetch-HEAD", formula])
+    if result.returncode: raise RuntimeError("provider builder failed")
+    if caught: raise RuntimeError("provider transaction interrupted")
+  except Exception as error:
+   pending.unlink()
+   print(str(error), file=sys.stderr)
+   sys.exit(47)
+  pending.unlink()
+ elif args[2] == "pair-upgrade-recover":
+  assert len(args) == 4
+  (state/"ggml-llama-upgrade-active.json").unlink()
+ elif args[2] == "recover":
+  assert len(args) == 4
+  if os.environ.get("TEST_JXL_LEAVE_PENDING") != "1":
+   (state/"jpeg-xl-active.json").unlink(); print("original kegs restored")
+ elif args[2] == "pair-recover":
+  assert len(args) == 4
+  assert not (state/"whisper-formula-active").exists(), "restore the formula before the keg journal"
+  (state/"ggml-llama-active.json").unlink()
+ elif args[2] in ("pair-plan", "pair-repair"):
+  assert args[4:6] == ["ggml", "llama.cpp"]
+  decision = os.environ.get("TEST_PAIR_PLAN", "repair")
+  if args[2] == "pair-plan":
+   assert not (state/"whisper-formula-active").exists()
+   print(decision)
+  elif decision == "whisper-compat":
+   formula = root/"core/Formula/w/whisper.cpp.rb"
+   assert "find_package(llama REQUIRED)" in formula.read_text()
+   assert (state/"whisper-formula-active").is_dir()
+  if args[2] == "pair-repair" and os.environ.get("TEST_PAIR_REPAIR_FAIL") == "1":
+   (state/"ggml-llama-active.json").write_text("{}")
+   sys.exit(46)
+ elif args[2] == "repair":
+  pass
+ elif os.environ.get("TEST_JXL_FAIL") == "1":
+  (state/"jpeg-xl-active.json").write_text("{}")
+  print("synthetic ABI rebuild failure", file=sys.stderr); sys.exit(45)
+ else:
+  (root/"jpeg-xl-committed").touch()
+elif args == ["linkage", "--test"]:
+ if os.environ.get("TEST_BATCH_BROKEN") == "1":
+  print("Broken dependencies:\n  synthetic-jxl-library", file=sys.stderr)
 elif args == ["linkage", "--test", "rust"]:
  if os.environ.get("TEST_RUST_HEALTH", "broken") == "broken":
   print("Broken dependencies: synthetic LLVM"); sys.exit(1)
@@ -90,11 +230,14 @@ elif args == ["list", "--versions", "ggml"]:
 elif args == ["list", "--versions", "llama.cpp"]:
  print("llama.cpp HEAD-"+os.environ["TEST_SHA"][:7]+(" HEAD-deadbee" if os.environ.get("TEST_EXTRA_HEAD") else ""))
 elif len(args) == 2 and args[0] == "--prefix" and args[1] in ("ggml", "llama.cpp"):
- print(root/"opt"/args[1])
+ if os.environ.get("TEST_HEADSYNC_NATIVE_CHILD") and not (root/"pair-installed").exists():
+  print(root/"previous-opt"/args[1])
+ else:
+  print(root/"opt"/args[1])
 elif len(args) == 2 and args[0] == "--cellar" and args[1] in ("ggml", "llama.cpp"):
  print(root/"Cellar"/args[1])
 elif args == ["missing"]:
- pass
+ if missing := os.environ.get("TEST_MISSING"): print(missing)
 else:
  print("unexpected brew call: " + repr(args),file=sys.stderr); sys.exit(35)
 '''
@@ -103,10 +246,51 @@ import os,pathlib,sys
 args=sys.argv[1:]
 root=pathlib.Path(os.environ["TEST_ROOT"])
 with (root/"events").open("a") as f: f.write("git " + " ".join(args) + "\n")
+if len(args)>=3 and args[0] == "-C" and pathlib.Path(args[1]).name == "tap" and os.environ.get("TEST_REAL_TAP") == "1":
+ os.execv("/usr/bin/git", ["/usr/bin/git", *args])
 if len(args)>=4 and args[0] == "-C" and args[2] == "status":
+ if "--porcelain=v2" in args: print("# branch.ab +0 -0")
+ if pathlib.Path(args[1]).resolve() == (root/"tap").resolve():
+  state = os.environ.get("TEST_TAP_STATUS", "clean")
+  if "brew update" in (root/"events").read_text().splitlines():
+   state = os.environ.get("TEST_TAP_AFTER", state)
+  if state == "dirty": print(" M Formula/example.rb")
+  if state == "unmerged": print("u UU Formula/example.rb" if "--porcelain=v2" in args else "UU Formula/example.rb")
+  sys.exit(0)
  state=os.environ.get("TEST_GIT_STATUS", "clean")
  if state == "fail": print("simulated git error",file=sys.stderr); sys.exit(41)
  if state == "dirty": print(" M Formula/g/ggml.rb")
+elif len(args)>=3 and args[0] == "-C" and os.environ.get("TEST_CATALOG_REFRESH") == "1":
+ repo = pathlib.Path(args[1]).name
+ assert repo in ("core", "clean-tap", "local-tap"), args
+ if args[2:] == ["branch", "--show-current"]:
+  print("main")
+ elif args[2:] == ["for-each-ref", "--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads/main"]:
+  print("refs/remotes/origin/main\torigin\trefs/heads/main" if repo != "local-tap" else "\t\t")
+ elif args[2:] == ["remote"] and repo == "local-tap":
+  print("origin")
+ elif args[2:] == ["remote", "get-url", "origin"] and repo == "local-tap":
+  print("." if os.environ.get("TEST_SELF_REMOTE") == "1" else "https://example.invalid/tap")
+ elif args[2:] == ["rev-parse", "--verify", "HEAD"]:
+  print("b"*40 if (root/f"{repo}-catalog-refreshed").exists() else "a"*40)
+ elif args[2:] == ["rev-parse", "--verify", "refs/remotes/origin/main"]:
+  print("b"*40)
+ elif args[2:4] == ["merge-base", "--is-ancestor"]:
+  assert args[4:] in (["b"*40, "a"*40], ["a"*40, "b"*40]), args
+  sys.exit(1 if args[4] == "b"*40 else 0)
+ elif args[2:] == ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", "origin", "refs/heads/main:refs/remotes/origin/main"]:
+  assert repo in ("core", "clean-tap"), args
+  assert not (root/"state/brew-headsync/active").exists(), "catalog refresh before journal recovery"
+  if os.environ.get("TEST_FAIL") == "fetch-" + repo:
+   print("injected catalog fetch failure", file=sys.stderr); sys.exit(46)
+  (root/f"{repo}-catalog-fetched").touch()
+ elif args[2:] == ["merge", "--ff-only", "--no-autostash", "--no-squash", "--no-overwrite-ignore", "--", "b"*40]:
+  assert repo in ("core", "clean-tap") and (root/f"{repo}-catalog-fetched").exists(), args
+  if os.environ.get("TEST_FAIL") == "merge-" + repo:
+   print("injected catalog merge failure", file=sys.stderr); sys.exit(46)
+  (root/f"{repo}-catalog-refreshed").touch()
+ else:
+  print("unexpected catalog Git call: " + repr(args), file=sys.stderr); sys.exit(42)
 elif args[:1] == ["ls-remote"]:
  with (root/"events").open("a") as f:
   f.write("gitconfig count=" + os.environ.get("GIT_CONFIG_COUNT", "") + " key0=" + os.environ.get("GIT_CONFIG_KEY_0", "") + " value0=" + os.environ.get("GIT_CONFIG_VALUE_0", "") + " key1=" + os.environ.get("GIT_CONFIG_KEY_1", "") + " value1=" + os.environ.get("GIT_CONFIG_VALUE_1", "") + "\n")
@@ -129,15 +313,22 @@ class Fixture:
         self.bin = root / "bin"
         for directory in (self.core / "Formula/g", self.core / "Formula/l", self.state,
                           self.home / ".local/bin", self.bin, root / "opt", root / "rust-prefix/bin",
+                          root / "Cellar/llvm/23.1.5", root / "var/homebrew/pinned", root / "var/homebrew/linked",
                           root / "Cellar/ggml" / ("HEAD-" + sha[:7]) / "include",
                           root / "Cellar/llama.cpp" / ("HEAD-" + sha[:7]) / "bin"):
             directory.mkdir(parents=True, exist_ok=True)
+        (root / "Cellar/llvm/23.1.5/INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"spec": "stable"}}))
+        (root / "opt/llvm").symlink_to(root / "Cellar/llvm/23.1.5")
+        (root / "var/homebrew/pinned/llvm").symlink_to(root / "Cellar/llvm/23.1.5")
+        (root / "var/homebrew/locks").mkdir()
+        (root / "var/homebrew/locks/update").touch()
         self.original = {self.core / "Formula/g/ggml.rb": ggml,
                          self.core / "Formula/l/llama.cpp.rb": llama}
         for path, content in self.original.items():
             path.write_text(content)
         for name in ("ggml", "llama.cpp"):
             (root / "opt" / name).symlink_to(root / "Cellar" / name / ("HEAD-" + sha[:7]))
+            (root / "var/homebrew/linked" / name).symlink_to(root / "Cellar" / name / ("HEAD-" + sha[:7]))
             (root / "opt" / name / "INSTALL_RECEIPT.json").write_text(
                 json.dumps({"source": {"spec": "head", "scm_revision": sha}})
             )
@@ -148,12 +339,14 @@ class Fixture:
         (root / "rust-prefix/bin/rustc").chmod(0o755)
         for path, content in ((self.bin / "brew", brew), (self.bin / "git", git),
                               (self.bin / "nm", "#!/bin/sh\necho ggml_backend_sched_set_copy_callback\n"),
-                              (self.bin / "llama-cli", "#!/bin/sh\necho llama-synthetic\n"),
                               (self.home / ".local/bin/topgrade-rustup-headsync", helper)):
             if content.startswith("#!/usr/bin/python3"):
                 content = content.replace("#!/usr/bin/python3", f"#!{sys.executable}", 1)
             path.write_text(content)
             path.chmod(0o755)
+        (self.bin / "llama-cli").symlink_to(root / "opt/llama.cpp/bin/llama-cli")
+        if ruby := os.environ.get("TOPGRADE_FIXTURE_RUBY"):
+            (self.bin / "ruby").symlink_to(Path(ruby).resolve(strict=True))
         (self.bin / "python3").symlink_to(sys.executable)
         (self.bin / "python3.15").symlink_to(sys.executable)
         self.env = {"PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin", "HOME": str(self.home),
@@ -165,6 +358,8 @@ class Fixture:
                     "TEST_INSTALLED": "llvm\ntopgrade\nz3\natuin"}
 
     def run(self, **overrides):
+        for marker in ("bulk-upgraded", "jpeg-xl-committed"):
+            (self.root / marker).unlink(missing_ok=True)
         env = self.env | overrides
         if native:
             env["TEST_HEADSYNC_NATIVE_CHILD"] = "1"
@@ -199,7 +394,7 @@ class Fixture:
 
 def case(name, callback):
     with tempfile.TemporaryDirectory(prefix="headsync-regression-") as directory:
-        fixture = Fixture(Path(directory))
+        fixture = Fixture(Path(directory).resolve())
         try:
             callback(fixture)
         except Exception as error:
@@ -254,8 +449,260 @@ def idempotent(f):
         assert result.returncode == 0, result.stdout
         assert "HEAD sync transaction: OK" in result.stdout
         f.assert_restored()
-    upgrades = [line for line in f.events() if line.startswith("brew upgrade")]
-    assert len(upgrades) == 6 and all("topgrade" not in line for line in upgrades), upgrades
+    upgrades = [line for line in f.events() if line.startswith("brew upgrade") and "--dry-run" not in line]
+    assert len(upgrades) == (4 if native else 6) and all("topgrade" not in line for line in upgrades), upgrades
+
+
+def dirty_tap_preserves_checkout(f, mode, failed_refresh="", self_remote=False):
+    (f.root / "pair-installed").touch()
+    tap = f.root / "tap"
+    upstream = f.root / "upstream"
+    for path in (upstream, f.root / "clean-tap", f.root / "local-tap"):
+        path.mkdir()
+    git_env = f.env | {
+        "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
+        "GIT_COMMITTER_NAME": "Fixture", "GIT_COMMITTER_EMAIL": "fixture@example.test",
+    }
+
+    def run_git(path, *args):
+        return subprocess.check_output(
+            ["/usr/bin/git", "-C", str(path), *args], env=git_env, stderr=subprocess.DEVNULL,
+        ).strip()
+
+    run_git(upstream, "init", "-b", "main")
+    local_paths = ("staged.rb", "unstaged.rb", "untracked.rb", "ignored.rb")
+    staged, unstaged, untracked, ignored = local_paths
+    (upstream / ".gitignore").write_text("ignored.rb\n")
+    for name in (staged, unstaged, "safe.rb"):
+        (upstream / name).write_text("base\n")
+    run_git(upstream, "add", "--", ".gitignore", staged, unstaged, "safe.rb")
+    run_git(upstream, "commit", "-m", "base")
+    run_git(f.root, "clone", str(upstream), str(tap))
+    original = run_git(tap, "rev-parse", "HEAD")
+    (tap / staged).write_text("preserve index and bytes\n")
+    run_git(tap, "add", "--", staged)
+    for name in (unstaged, untracked, ignored):
+        (tap / name).write_text(f"preserve {name}\n")
+    if mode in ("fast-forward", "diverged"):
+        (upstream / "safe.rb").write_text("catalog refresh\n")
+        run_git(upstream, "commit", "-am", "update catalog")
+    elif mode == "overlap":
+        # Git's fast-forward could absorb an identical staged change.
+        (upstream / staged).write_bytes((tap / staged).read_bytes())
+        run_git(upstream, "commit", "-am", "update staged path")
+    elif mode == "ignored-overlap":
+        (upstream / ignored).write_text("tracked upstream\n")
+        run_git(upstream, "add", "-f", "--", ignored)
+        run_git(upstream, "commit", "-m", "track ignored file")
+    if mode == "ahead":
+        run_git(tap, "add", "--", staged, unstaged, untracked)
+        run_git(tap, "commit", "-m", "locally maintained tap")
+    if mode == "diverged":
+        (tap / "fork.rb").write_text("fork-only committed file\n")
+        run_git(tap, "add", "--", "fork.rb")
+        run_git(tap, "commit", "--only", "-m", "fork commit", "--", "fork.rb")
+    start = run_git(tap, "rev-parse", "HEAD")
+    before = run_git(tap, "status", "--porcelain=v1", "--untracked-files=all")
+    staged_before = run_git(tap, "diff", "--cached", "--binary")
+    originals = {name: (tap / name).read_bytes() for name in local_paths}
+    target = run_git(upstream, "rev-parse", "HEAD")
+
+    result = f.run(TEST_REAL_TAP="1", TEST_CATALOG_REFRESH="1",
+                   TEST_INSTALLED="llvm\npostgresql@17", TEST_FAIL=failed_refresh,
+                   TEST_SELF_REMOTE=str(int(self_remote)))
+    events = f.events()
+    assert "brew update" not in events, events
+    assert run_git(tap, "status", "--porcelain=v1", "--untracked-files=all") == before
+    assert run_git(tap, "diff", "--cached", "--binary") == staged_before
+    assert {name: (tap / name).read_bytes() for name in local_paths} == originals
+    core_refreshed = failed_refresh != "fetch-core"
+    if core_refreshed:
+        assert run_git(tap, "rev-parse", "refs/remotes/origin/main") == target
+    if mode == "fast-forward" and core_refreshed:
+        assert run_git(tap, "rev-parse", "HEAD") == target
+        assert (tap / "safe.rb").read_text() == "catalog refresh\n"
+        assert "Updated example/tools:" in result.stdout, result.stdout
+    else:
+        assert run_git(tap, "rev-parse", "HEAD") == start
+    assert not (tap / ".git/MERGE_HEAD").exists()
+    assert not (tap / ".git/refs/stash").exists()
+
+    if failed_refresh:
+        diagnostic = f"injected catalog {failed_refresh.split('-', 1)[0]} failure"
+        assert result.returncode != 0 and diagnostic in result.stdout, result.stdout
+    elif mode == "ignored-overlap":
+        assert result.returncode != 0 and "would be overwritten by merge" in result.stdout, result.stdout
+    else:
+        tap_deferred = mode in ("overlap", "diverged")
+        expected_deferred = tap_deferred or not self_remote
+        assert (result.returncode != 0) == expected_deferred, result.stdout
+        deferred = next((line for line in result.stdout.splitlines()
+                         if "Homebrew catalog refresh deferred for:" in line), "")
+        assert ("example/tools" in deferred) == tap_deferred, deferred
+        assert ("example/local" in deferred) != self_remote, deferred
+        assert "example/clean" not in deferred, deferred
+        if mode == "current":
+            assert "Current example/tools:" in result.stdout and start == original, result.stdout
+        if self_remote:
+            assert "Preserving example/local: local-only catalog" in result.stdout, result.stdout
+
+    upgrades = [line for line in events if line.startswith("brew upgrade ") and "--dry-run" not in line]
+    if not core_refreshed:
+        assert not upgrades and not (f.root / "core-catalog-refreshed").exists(), events
+        assert not any(line.startswith(f"git -C {tap} fetch ") for line in events), events
+    else:
+        assert "already installed at the full target revision" in result.stdout, result.stdout
+        assert upgrades == ["brew upgrade --formula --fetch-HEAD postgresql@17"], events
+        assert (f.root / "core-catalog-refreshed").exists()
+        assert (f.root / "clean-tap-catalog-refreshed").exists() == (not failed_refresh)
+        [initial, verified] = [i for i, line in enumerate(events)
+                               if line == "brew outdated --formula --fetch-HEAD --json=v2 postgresql@17"]
+        refreshes = [i for i, line in enumerate(events) if line.startswith("git -C ") and
+                     (" fetch " in line or " merge " in line)]
+        assert refreshes[-1] < initial < events.index(upgrades[0]) < verified, events
+    f.assert_restored()
+
+
+def tap_conflict_stops_before_pair(f, after_update):
+    result = f.run(**{"TEST_TAP_AFTER" if after_update else "TEST_TAP_STATUS": "unmerged"})
+    assert result.returncode != 0 and "example/tools has unresolved Git conflicts" in result.stdout, result.stdout
+    assert ("brew update" in f.events()) == after_update, f.events()
+    assert not any(line.startswith("brew upgrade ") for line in f.events()), f.events()
+    f.assert_restored()
+
+
+def outdated_exit_one_without_json_explains_error(f):
+    result = f.run(TEST_OUTDATED_MODE="no-json")
+    assert result.returncode != 0 and "no formula inventory" in result.stdout, result.stdout
+    assert "synthetic formula syntax error" in result.stdout, result.stdout
+    f.assert_restored()
+
+
+def jpeg_xl_abi_transaction(f, users, fail=False):
+    target = "nyamiiko/headfixes/jpeg-xl"
+    consumer = "homebrew-ffmpeg/ffmpeg/ffmpeg"
+    result = f.run(TEST_INSTALLED=f"llvm\n{target}\n{consumer}\nz3", TEST_OUTDATED="jpeg-xl\nffmpeg\nz3",
+                   TEST_JXL_USERS=users, TEST_JXL_FAIL=str(int(fail)),
+                   TEST_JXL_REBUILDS="ffmpeg" if consumer in users.splitlines() else "")
+    events = f.events()
+    [transaction] = [line for line in events if line.startswith("brew ruby ") and " run " in line]
+    assert transaction.split(" run ", 1)[1].split()[1:] == [target, *users.splitlines()], events
+    upgrades = [line for line in events if line.startswith("brew upgrade ")]
+    assert all(target not in line for line in upgrades), events
+    bulk = [line for line in upgrades if line.endswith(" z3") and "--dry-run" not in line]
+    if fail:
+        assert result.returncode != 0 and "original kegs restored" in result.stdout, result.stdout
+        assert not bulk, events
+        assert not (f.state / "jpeg-xl-active.json").exists()
+        [recovery] = [line for line in events if line.startswith("brew ruby ") and " recover " in line]
+        assert events.index(transaction) < events.index(recovery), events
+    else:
+        assert result.returncode == 0 and len(bulk) == 1, (result.stdout, events)
+        assert events.index(transaction) < events.index(bulk[0]), events
+        assert (consumer not in bulk[0]) == (consumer in users.splitlines()), events
+        [before, after] = [i for i, line in enumerate(events)
+                           if line.startswith("brew ruby ") and " repair " in line]
+        assert before < events.index(transaction) < events.index(bulk[0]) < after, events
+    f.assert_restored()
+
+
+def jpeg_xl_repairs_current_provider(f):
+    (f.root / "pair-installed").touch()
+    target = "nyamiiko/headfixes/jpeg-xl"
+    result = f.run(TEST_INSTALLED=f"llvm\n{target}\nvips", TEST_JXL_USERS="vips")
+    assert result.returncode == 0 and "No remaining outdated formulae" in result.stdout, result.stdout
+    events = f.events()
+    [repair] = [line for line in events if line.startswith("brew ruby ") and " repair " in line]
+    assert repair.split(" repair ", 1)[1].split()[1:] == [target, "vips"], events
+    assert not any(line.startswith("brew upgrade ") or " run " in line for line in events), events
+    f.assert_restored()
+
+
+def jpeg_xl_recovers_before_brew_refresh(f, leave_pending=False):
+    f.state.mkdir(parents=True, exist_ok=True)
+    pending = f.state / "jpeg-xl-active.json"
+    pending.write_text("{}")
+    result = f.run(TEST_JXL_LEAVE_PENDING=str(int(leave_pending)))
+    assert f.events()[0].startswith("brew ruby ") and " recover " in f.events()[0], f.events()
+    if leave_pending:
+        assert result.returncode != 0 and "left a pending journal" in result.stdout, result.stdout
+        assert pending.exists() and "brew update" not in f.events(), f.events()
+    else:
+        assert result.returncode == 0 and not pending.exists(), result.stdout
+    f.assert_restored()
+
+
+def broken_post_upgrade_linkage_fails(f, outdated="z3"):
+    (f.root / "pair-installed").touch()
+    result = f.run(TEST_OUTDATED=outdated, TEST_BATCH_BROKEN="1")
+    assert result.returncode != 0 and "Linkage check at the end of Homebrew maintenance" in result.stdout, result.stdout
+    assert "synthetic-jxl-library" in result.stdout and "HEAD sync transaction: OK" not in result.stdout, result.stdout
+    f.assert_restored()
+
+
+def pair_consumer_repair_order(f):
+    f.state.mkdir(parents=True, exist_ok=True)
+    (f.state / "ggml-llama-active.json").write_text("{}")
+    result = f.run(TEST_GGML_USERS="llama.cpp\nwhisper.cpp",
+                   TEST_LLAMA_USERS="homebrew-ffmpeg/ffmpeg/ffmpeg\nwhisper.cpp",
+                   TEST_OUTDATED="z3")
+    assert result.returncode == 0, result.stdout
+    events = f.events()
+    assert " pair-recover " in events[0] and not (f.state / "ggml-llama-active.json").exists(), events
+    [first, second] = [i for i, line in enumerate(events) if " pair-repair " in line]
+    [first_plan, second_plan] = [i for i, line in enumerate(events) if " pair-plan " in line]
+    pair_upgrade = events.index("brew upgrade --formula --fetch-HEAD llama.cpp")
+    bulk_upgrade = events.index("brew upgrade --formula --fetch-HEAD z3")
+    linkage = events.index("brew linkage --test")
+    assert pair_upgrade < first_plan < first < bulk_upgrade < second_plan < second < linkage, events
+    expected = ["ggml", "llama.cpp", "homebrew-ffmpeg/ffmpeg/ffmpeg", "whisper.cpp"]
+    assert events[first].split(" pair-repair ", 1)[1].split()[1:] == expected, events
+    assert events[second].split(" pair-repair ", 1)[1].split()[1:] == expected, events
+    f.assert_restored()
+
+
+def pair_consumer_repair_failure_recovers(f):
+    result = f.run(TEST_LLAMA_USERS="whisper.cpp", TEST_OUTDATED="z3", TEST_PAIR_REPAIR_FAIL="1")
+    assert result.returncode != 0 and "ggml/llama.cpp consumer linkage repair failed" in result.stdout, result.stdout
+    events = f.events()
+    assert any(" pair-recover " in line for line in events), events
+    assert "brew upgrade --formula --fetch-HEAD z3" not in events, events
+    assert not (f.state / "ggml-llama-active.json").exists()
+    f.assert_restored()
+
+
+def whisper_compat_overlay_is_restored(f):
+    (f.root / "pair-installed").touch()
+    path = f.core / "Formula/w/whisper.cpp.rb"
+    path.parent.mkdir()
+    path.write_text(whisper)
+    original = path.stat()
+    result = f.run(TEST_GGML_USERS="whisper.cpp", TEST_PAIR_PLAN="whisper-compat", TEST_OUTDATED="")
+    assert result.returncode == 0, result.stdout
+    assert any(" pair-repair " in line for line in f.events()), f.events()
+    assert path.read_text() == whisper
+    restored = path.stat()
+    assert (original.st_mode, original.st_mtime_ns) == (restored.st_mode, restored.st_mtime_ns)
+    assert not (f.state / "whisper-formula-active").exists()
+    f.assert_restored()
+
+
+def whisper_overlay_recovers_before_pair_kegs(f):
+    path = f.core / "Formula/w/whisper.cpp.rb"
+    path.parent.mkdir()
+    journal = f.state / "whisper-formula-active"
+    patched = whisper.replace("def install", "def install\n    # synthetic overlay")
+    for folder, content in (("original", whisper), ("patched", patched)):
+        (journal / folder).mkdir(parents=True)
+        (journal / folder / path.name).write_text(content)
+    path.write_text(patched)
+    (f.state / "ggml-llama-active.json").write_text("{}")
+    result = f.run(TEST_PAIR_PLAN="current", TEST_FAIL="update")
+    assert result.returncode != 0 and "injected brew update failure" in result.stdout, result.stdout
+    assert any(" pair-recover " in line for line in f.events()), f.events()
+    assert path.read_text() == whisper
+    assert not journal.exists() and not (f.state / "ggml-llama-active.json").exists()
+    f.assert_restored()
 
 
 def rust_guard(f):
@@ -306,8 +753,24 @@ def different_full_revision(f):
     f.assert_restored()
 
 
+def mismatched_pair_stops_remaining(f):
+    different_full_revision(f)
+    events = f.events()
+    assert "brew upgrade --formula --fetch-HEAD llama.cpp" in events, events
+    assert not any(line.startswith("brew outdated ") for line in events), events
+
+
+def blocked_pair_does_not_upgrade(f):
+    result = f.run(TEST_FAIL_PREFLIGHT="1")
+    assert result.returncode != 0 and "preflight failed before either keg was upgraded" in result.stdout, result.stdout
+    upgrades = [line for line in f.events() if line.startswith("brew upgrade ")]
+    assert upgrades == ["brew upgrade --dry-run --formula --fetch-HEAD ggml llama.cpp"], upgrades
+    f.assert_restored()
+
+
 def pin_scan_exclusions(f):
-    result = f.run(TEST_INSTALLED="llvm\nnyamiiko/tools/llvm-head\ntopgrade\nz3\natuin",
+    versioned = "\nllvm@22" if native else ""
+    result = f.run(TEST_INSTALLED=f"llvm\nnyamiiko/tools/llvm-head\ntopgrade\nz3\natuin{versioned}",
                    TEST_OUTDATED="topgrade\nz3")
     assert result.returncode == 0, result.stdout
     scan = next(line for line in f.events() if line.startswith("brew outdated "))
@@ -334,6 +797,168 @@ def outdated_exit_one_nonempty_is_parsed(f):
     scan = next(line for line in f.events() if line.startswith("brew outdated "))
     assert "--json=v2" in scan, scan
     assert "brew upgrade --formula --fetch-HEAD atuin" in f.events(), f.events()
+    f.assert_restored()
+
+
+def remaining_llvm_pin_is_suspended_for_upgrades(f):
+    # A real Homebrew build may reject a pinned LLVM dependency even when the
+    # current stable LLVM keg is installed alongside a HEAD LLVM keg.
+    result = f.run(TEST_OUTDATED="z3", TEST_REQUIRE_UNPIN_FOR_REMAINING="1")
+    assert result.returncode == 0, result.stdout
+    events = f.events()
+    preview = "brew upgrade --dry-run --formula --fetch-HEAD z3"
+    actual = "brew upgrade --formula --fetch-HEAD z3"
+    assert events.index(preview) < events.index(actual), events
+    pin = f.root / "var/homebrew/pinned/llvm"
+    assert pin.is_symlink() and pin.resolve() == (f.root / "opt/llvm").resolve(), events
+    assert not pin.with_name(".llvm.topgrade-headsync-suspended").exists(), events
+    f.assert_restored()
+
+
+def remaining_upgrade_failure_restores_exact_llvm_pin(f):
+    result = f.run(TEST_OUTDATED="z3", TEST_REQUIRE_UNPIN_FOR_REMAINING="1", TEST_FAIL="bulk")
+    assert result.returncode != 0 and "injected upgrade failure" in result.stdout, result.stdout
+    pin = f.root / "var/homebrew/pinned/llvm"
+    assert pin.is_symlink() and pin.resolve() == (f.root / "opt/llvm").resolve(), f.events()
+    assert not pin.with_name(".llvm.topgrade-headsync-suspended").exists(), f.events()
+    f.assert_restored()
+
+
+def remaining_llvm_dependency_plan_fails_closed(f):
+    result = f.run(TEST_OUTDATED="z3", TEST_BULK_PLAN_LLVM="1")
+    assert result.returncode != 0 and "would modify LLVM" in result.stdout, result.stdout
+    events = f.events()
+    assert "brew upgrade --dry-run --formula --fetch-HEAD z3" in events, events
+    assert "brew upgrade --formula --fetch-HEAD z3" not in events, events
+    pin = f.root / "var/homebrew/pinned/llvm"
+    assert pin.is_symlink() and pin.resolve() == (f.root / "opt/llvm").resolve(), events
+    assert not pin.with_name(".llvm.topgrade-headsync-suspended").exists(), events
+    f.assert_restored()
+
+
+def llvm_channels_run_in_order(f):
+    result = f.run(TEST_INSTALLED="llvm\nnyamiiko/tools/llvm-head\nz3",
+                   TEST_OUTDATED="z3", TEST_LLVM_STABLE_UPGRADE="1")
+    assert result.returncode == 0, result.stdout
+    events = f.events()
+    stable = next(i for i, line in enumerate(events) if "automatic llvm_stable " in line)
+    head = next(i for i, line in enumerate(events) if "automatic llvm_head " in line)
+    bulk = events.index("brew upgrade --formula --fetch-HEAD z3")
+    pin = f.root / "var/homebrew/pinned/llvm"
+    assert stable < bulk < head and pin.resolve().name == "23.1.6", events
+    assert not list(f.state.glob("llvm_*-before.json*"))
+    f.assert_restored()
+
+
+def rolling_llvm_without_compatibility_keg(f, missing=False, implicit=False):
+    opt = f.root / "opt/llvm"
+    pin = f.root / "var/homebrew/pinned/llvm"
+    rack = f.root / "Cellar/llvm"
+    opt.unlink()
+    pin.unlink()
+    receipt = rack / "23.1.5/INSTALL_RECEIPT.json"
+    receipt.unlink()
+    receipt.parent.rmdir()
+    rack.rmdir()
+    result = f.run(TEST_PINNED="", TEST_INSTALLED="nyamiiko/tools/llvm-head\nz3",
+                   TEST_OUTDATED="z3", TEST_MISSING="rust: llvm" if missing else "",
+                   TEST_BULK_PLAN_LLVM="1" if implicit else "")
+    events = f.events()
+    assert not any("automatic llvm_stable " in line for line in events), events
+    if missing:
+        assert result.returncode != 0 and "rust: llvm" in result.stdout, result.stdout
+        assert not any(line.startswith("brew upgrade ") for line in events), events
+    elif implicit:
+        assert result.returncode != 0 and "would modify LLVM" in result.stdout, result.stdout
+        assert "brew upgrade --formula --fetch-HEAD z3" not in events, events
+    else:
+        assert result.returncode == 0, result.stdout
+        assert "brew upgrade --formula --fetch-HEAD z3" in events, events
+        assert any("automatic llvm_head " in line for line in events), events
+    assert not (opt.exists() or pin.exists() or rack.exists()), events
+    f.assert_restored()
+
+
+def llvm_stable_failure_stops_before_dependants(f):
+    result = f.run(TEST_OUTDATED="z3", TEST_LLVM_STABLE_FAIL="1")
+    assert result.returncode != 0 and "synthetic stable LLVM failure" in result.stdout, result.stdout
+    assert not any(line.startswith("brew upgrade ") for line in f.events())
+    assert (f.root / "var/homebrew/pinned/llvm").resolve().name == "23.1.5"
+
+
+def incomplete_llvm_update_preserves_journal(f):
+    journal = f.state / "llvm_head-before.json"
+    journal.write_text('{"earlier":"transaction"}')
+    result = f.run(TEST_OUTDATED="z3")
+    assert result.returncode != 0 and "LLVM restoration was incomplete" in result.stdout, result.stdout
+    assert not any(line == "brew update" or line.startswith("brew upgrade ") for line in f.events())
+    assert journal.read_text() == '{"earlier":"transaction"}'
+
+
+def llvm_preview_failure_keeps_completed_formula_updates(f, restored=True):
+    result = f.run(TEST_INSTALLED="llvm\nnyamiiko/tools/llvm-head\nz3",
+                   TEST_OUTDATED="z3", TEST_BULK_STILL_OUTDATED="z3",
+                   TEST_LLVM_HEAD_FAIL="recovered" if restored else "incomplete")
+    assert result.returncode != 0, result.stdout
+    assert "synthetic LLVM preview interruption" in result.stdout, result.stdout
+    events = f.events()
+    assert events.count("brew upgrade --formula --fetch-HEAD ggml") == 1, events
+    assert events.count("brew upgrade --formula --fetch-HEAD llama.cpp") == 1, events
+    if restored:
+        assert "Homebrew still reports outdated formulae: z3" in result.stdout, result.stdout
+        assert "LLVM preview update did not complete; restoration check passed" in result.stdout, result.stdout
+        assert "HEAD sync transaction: OK" in result.stdout, result.stdout
+        assert not list(f.state.glob("llvm_*-before.json*"))
+    else:
+        assert "LLVM restoration was incomplete" in result.stdout, result.stdout
+        assert "restoration check passed" not in result.stdout, result.stdout
+        assert (f.state / "llvm_head-before.json").exists()
+    f.assert_restored()
+
+
+def successful_bulk_upgrade_leaves_outdated_formula(f):
+    result = f.run(TEST_OUTDATED="z3\natuin", TEST_RUST_HEALTH="healthy",
+                   TEST_BULK_STILL_OUTDATED="z3")
+    assert result.returncode != 0, result.stdout
+    assert "Homebrew still reports outdated formulae: z3" in result.stdout, result.stdout
+    events = f.events()
+    [initial, verified] = [i for i, line in enumerate(events)
+                           if line == "brew outdated --formula --fetch-HEAD --json=v2 z3 atuin"]
+    assert initial < events.index("brew upgrade --formula --fetch-HEAD z3 atuin") < verified, events
+    f.assert_restored()
+
+
+def media_formula_statuses_use_existing_scans(f, remains=False):
+    target = "homebrew-ffmpeg/ffmpeg/ffmpeg"
+    result = f.run(TEST_INSTALLED=f"llvm\n{target}\nlibavif\nopencv",
+                   TEST_PINNED="llvm\nopencv", TEST_OUTDATED="ffmpeg",
+                   TEST_BULK_STILL_OUTDATED="ffmpeg" if remains else "")
+    assert (result.returncode != 0) == remains, result.stdout
+    for expected in (
+            f"CHECKING {target}", "CURRENT libavif",
+            "SKIPPED opencv: protected or pinned", f"UPDATE_PENDING {target}",
+            f"{'STILL_OUTDATED' if remains else 'UPDATED'} {target}"):
+        assert expected in result.stdout, result.stdout
+    scans = [line for line in f.events() if line.startswith("brew outdated ")]
+    assert scans == [
+        f"brew outdated --formula --fetch-HEAD --json=v2 {target} libavif",
+        f"brew outdated --formula --fetch-HEAD --json=v2 {target}",
+    ], scans
+    f.assert_restored()
+
+
+def successful_jpeg_xl_upgrade_leaves_outdated_formula(f):
+    target = "nyamiiko/headfixes/jpeg-xl"
+    result = f.run(TEST_INSTALLED=f"llvm\n{target}", TEST_OUTDATED="jpeg-xl",
+                   TEST_JXL_STILL_OUTDATED="1")
+    assert result.returncode != 0, result.stdout
+    assert f"Homebrew still reports outdated formulae: {target}" in result.stdout, result.stdout
+    events = f.events()
+    [initial, verified] = [i for i, line in enumerate(events)
+                           if line == f"brew outdated --formula --fetch-HEAD --json=v2 {target}"]
+    [transaction] = [i for i, line in enumerate(events) if line.startswith("brew ruby ") and " run " in line]
+    assert initial < transaction < verified, events
+    assert not any(line.startswith("brew upgrade ") and target in line for line in events), events
     f.assert_restored()
 
 
@@ -437,6 +1062,75 @@ def refuses_symlinked_journal(f):
     assert "brew update" not in f.events(), f.events()
 
 
+def llvm_link_rejected(f, mode):
+    pin = f.root / "var/homebrew/pinned/llvm"
+    opt = f.root / "opt/llvm"
+    if mode == "mismatch":
+        keg = f.root / "Cellar/llvm/23.1.4"
+        keg.mkdir()
+        pin.unlink()
+        pin.symlink_to(keg)
+    elif mode == "head":
+        keg = f.root / "Cellar/llvm/HEAD-deadbee"
+        keg.mkdir()
+        (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"spec": "head"}}))
+        pin.unlink()
+        opt.unlink()
+        pin.symlink_to(keg)
+        opt.symlink_to(keg)
+    elif mode == "receipt":
+        (f.root / "Cellar/llvm/23.1.5/INSTALL_RECEIPT.json").write_text(json.dumps({"source": {"spec": "head"}}))
+    elif mode == "dangling":
+        pin.unlink()
+        pin.symlink_to(f.root / "Cellar/llvm/missing")
+    elif mode == "outside":
+        keg = f.root / "outside/23.1.5"
+        keg.mkdir(parents=True)
+        pin.unlink()
+        opt.unlink()
+        pin.symlink_to(keg)
+        opt.symlink_to(keg)
+    elif mode == "missing_receipt":
+        (f.root / "Cellar/llvm/23.1.5/INSTALL_RECEIPT.json").unlink()
+    elif mode == "not_link":
+        pin.unlink()
+        pin.mkdir()
+    elif mode == "receipt_symlink":
+        receipt = f.root / "Cellar/llvm/23.1.5/INSTALL_RECEIPT.json"
+        target = f.root / "other-receipt.json"
+        target.write_text(json.dumps({"source": {"spec": "stable"}}))
+        receipt.unlink()
+        receipt.symlink_to(target)
+    elif mode == "receipt_oversize":
+        (f.root / "Cellar/llvm/23.1.5/INSTALL_RECEIPT.json").write_bytes(b" " * (256 * 1024 + 1))
+    result = f.run()
+    assert result.returncode != 0 and "LLVM" in result.stdout, result.stdout
+    assert "brew update" not in f.events(), f.events()
+    assert not any(line.startswith("brew upgrade ") for line in f.events()), f.events()
+    f.assert_restored()
+
+
+def llvm_mismatch_still_recovers_existing_journal(f):
+    f.journal()
+    keg = f.root / "Cellar/llvm/23.1.4"
+    keg.mkdir()
+    pin = f.root / "var/homebrew/pinned/llvm"
+    pin.unlink()
+    pin.symlink_to(keg)
+    result = f.run()
+    assert result.returncode != 0 and "same LLVM Cellar keg" in result.stdout, result.stdout
+    assert "brew update" not in f.events(), f.events()
+    f.assert_restored()
+
+
+def llvm_pin_changed_during_update(f):
+    result = f.run(TEST_SWITCH_LLVM_PIN_AFTER_UPDATE="1")
+    assert result.returncode != 0 and "same LLVM Cellar keg" in result.stdout, result.stdout
+    assert "brew update" in f.events(), f.events()
+    assert not any(line.startswith("brew upgrade ") for line in f.events()), f.events()
+    f.assert_restored()
+
+
 def refuses_pinned_pair(f):
     result = f.run(TEST_PINNED="llvm\nllama.cpp")
     assert result.returncode != 0 and "cannot be upgraded while either formula is pinned" in result.stdout, result.stdout
@@ -530,6 +1224,58 @@ cases = [
 ]
 if native:
     cases += [
+        ("JPEG XL and installed dependents use one coordinated upgrade", lambda f: jpeg_xl_abi_transaction(f, "vips\nhomebrew-ffmpeg/ffmpeg/ffmpeg")),
+        ("JPEG XL with no declared dependents still uses the transaction", lambda f: jpeg_xl_abi_transaction(f, "")),
+        ("JPEG XL rollback stops the rest of the batch", lambda f: jpeg_xl_abi_transaction(f, "vips", True)),
+        ("JPEG XL repair runs even with no outdated formulas", jpeg_xl_repairs_current_provider),
+        ("Interrupted JPEG XL recovery runs before Homebrew refresh", jpeg_xl_recovers_before_brew_refresh),
+        ("Pending JPEG XL recovery prevents Homebrew refresh", lambda f: jpeg_xl_recovers_before_brew_refresh(f, True)),
+        ("broken linkage after a successful Homebrew command is a failure", broken_post_upgrade_linkage_fails),
+        ("broken linkage with zero outdated formulae is still a failure", lambda f: broken_post_upgrade_linkage_fails(f, "")),
+        ("pair repair recovers before refresh and brackets ordinary upgrades", pair_consumer_repair_order),
+        ("pair repair failure recovers before reporting failure", pair_consumer_repair_failure_recovers),
+        ("Whisper compatibility overlay is scoped and restored", whisper_compat_overlay_is_restored),
+        ("interrupted Whisper overlay is restored before pair kegs", whisper_overlay_recovers_before_pair_kegs),
+        ("remaining LLVM pin is suspended while ordinary formulae upgrade", remaining_llvm_pin_is_suspended_for_upgrades),
+        ("remaining formula failure restores exact stable LLVM pin", remaining_upgrade_failure_restores_exact_llvm_pin),
+        ("remaining formula preflight refuses an unjournaled LLVM upgrade", remaining_llvm_dependency_plan_fails_closed),
+        ("stable LLVM runs before its consumers and preview runs after", llvm_channels_run_in_order),
+        ("rolling LLVM alone runs without installing stable LLVM", rolling_llvm_without_compatibility_keg),
+        ("missing compatibility ABI stops rolling-only maintenance", lambda f: rolling_llvm_without_compatibility_keg(f, missing=True)),
+        ("rolling-only maintenance rejects an implicit LLVM install", lambda f: rolling_llvm_without_compatibility_keg(f, implicit=True)),
+        ("stable LLVM failure stops dependency upgrades", llvm_stable_failure_stops_before_dependants),
+        ("an incomplete LLVM update preserves its journal", incomplete_llvm_update_preserves_journal),
+        ("recovered LLVM preview failure retains partial formula results", llvm_preview_failure_keeps_completed_formula_updates),
+        ("LLVM preview failure with incomplete restoration remains hard failure", lambda f: llvm_preview_failure_keeps_completed_formula_updates(f, False)),
+        ("bulk upgrade exit 0 with a remaining outdated formula is incomplete", successful_bulk_upgrade_leaves_outdated_formula),
+        ("media formulas report current, upgraded and pinned from existing scans", media_formula_statuses_use_existing_scans),
+        ("media formulas remaining outdated are reported without success", lambda f: media_formula_statuses_use_existing_scans(f, True)),
+        ("JPEG XL transaction exit 0 with an outdated target is incomplete", successful_jpeg_xl_upgrade_leaves_outdated_formula),
+        ("current dirty tap checks the tracker and preserves its local files", lambda f: dirty_tap_preserves_checkout(f, "current")),
+        ("self-remote tap has no pending upstream refresh", lambda f: dirty_tap_preserves_checkout(f, "current", self_remote=True)),
+        ("disjoint dirty tap fast-forward preserves index and working files", lambda f: dirty_tap_preserves_checkout(f, "fast-forward", self_remote=True)),
+        ("staged path overlap leaves local edits and tracking separate", lambda f: dirty_tap_preserves_checkout(f, "overlap", self_remote=True)),
+        ("diverged dirty tap is deferred without creating a merge", lambda f: dirty_tap_preserves_checkout(f, "diverged", self_remote=True)),
+        ("ignored file is protected when upstream starts tracking it", lambda f: dirty_tap_preserves_checkout(f, "ignored-overlap", self_remote=True)),
+        ("clean tap with local commits uses guarded refresh", lambda f: dirty_tap_preserves_checkout(f, "ahead", self_remote=True)),
+        ("core catalog fetch failure prevents formula upgrades", lambda f: dirty_tap_preserves_checkout(f, "current", "fetch-core")),
+        ("clean tap merge failure still upgrades from the refreshed core catalog", lambda f: dirty_tap_preserves_checkout(f, "current", "merge-clean-tap")),
+        ("existing tap conflict stops before either mutation", lambda f: tap_conflict_stops_before_pair(f, False)),
+        ("tap conflict after refresh stops before either keg upgrade", lambda f: tap_conflict_stops_before_pair(f, True)),
+        ("exit 1 without JSON retains the Homebrew diagnostic", outdated_exit_one_without_json_explains_error),
+        ("LLVM mismatched pin stops before mutation", lambda f: llvm_link_rejected(f, "mismatch")),
+        ("LLVM mismatch still recovers existing journal", llvm_mismatch_still_recovers_existing_journal),
+        ("LLVM pin change during update stops before formula patch", llvm_pin_changed_during_update),
+        ("LLVM HEAD pin stops before mutation", lambda f: llvm_link_rejected(f, "head")),
+        ("LLVM non-stable receipt stops before mutation", lambda f: llvm_link_rejected(f, "receipt")),
+        ("LLVM dangling pin stops before mutation", lambda f: llvm_link_rejected(f, "dangling")),
+        ("LLVM keg outside cellar stops before mutation", lambda f: llvm_link_rejected(f, "outside")),
+        ("LLVM missing receipt stops before mutation", lambda f: llvm_link_rejected(f, "missing_receipt")),
+        ("LLVM non-symlink pin stops before mutation", lambda f: llvm_link_rejected(f, "not_link")),
+        ("LLVM symlinked receipt stops before mutation", lambda f: llvm_link_rejected(f, "receipt_symlink")),
+        ("LLVM oversized receipt stops before mutation", lambda f: llvm_link_rejected(f, "receipt_oversize")),
+        ("pinned dependency failure stops both keg upgrades", blocked_pair_does_not_upgrade),
+        ("mismatched active pair stops before remaining enumeration", mismatched_pair_stops_remaining),
         ("tap-qualified formula name survives the exact scan and upgrade", exact_tap_name),
         ("restored formulae retain original mode and nanosecond mtime", preserve_formula_metadata),
         ("legacy POSIX lock excludes the Rust updater", refuses_posix_lock_contention),

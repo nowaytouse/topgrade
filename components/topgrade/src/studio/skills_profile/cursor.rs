@@ -1,5 +1,8 @@
 use super::*;
-use crate::studio::github_skills::ownership::{CURSOR_NAMES, USER_CONFIG, name_matches, repository};
+use crate::studio::github_skills::ownership::{
+    CURSOR_NAMES, REVIEWED_REX_SHA, USER_CONFIG, lean_ctx_mirror, lean_ctx_mirror_path, name_matches, repository,
+    reviewed_local, reviewed_local_rex,
+};
 use chrono::Utc;
 use regex::Regex;
 use serde_json::json;
@@ -19,14 +22,14 @@ static SKIPPED: LazyLock<Regex> =
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI pattern"));
 
 #[derive(PartialEq, Eq)]
-struct Entry {
-    hash: String,
-    mode: u32,
+pub(in crate::studio) struct Entry {
+    pub(in crate::studio) hash: String,
+    pub(in crate::studio) mode: u32,
 }
 
-type Tree = BTreeMap<PathBuf, Entry>;
+pub(in crate::studio) type Tree = BTreeMap<PathBuf, Entry>;
 
-fn tree(root: &Path) -> Result<Tree> {
+pub(in crate::studio) fn tree(root: &Path) -> Result<Tree> {
     check_dir(root, false)?;
     ensure!(root.canonicalize()? == root, "Unexpected Cursor skill root");
     let mut files = Tree::new();
@@ -83,12 +86,12 @@ fn copy(root: &Path, stage: &Path, path: &Path, entry: &Entry) -> Result<()> {
     atomic_write(&stage.join(path), &data, entry.mode)
 }
 
-fn exchange(left: &Path, right: &Path) -> Result<()> {
+pub(in crate::studio) fn exchange(left: &Path, right: &Path) -> Result<()> {
     let left = CString::new(left.as_os_str().as_bytes())?;
     let right = CString::new(right.as_os_str().as_bytes())?;
     // One rename keeps the prior installation at the private backup path even on abrupt exit.
     if unsafe { nix::libc::renamex_np(left.as_ptr(), right.as_ptr(), nix::libc::RENAME_SWAP) } != 0 {
-        return Err(io::Error::last_os_error()).context("Atomically exchange Cursor skill and backup");
+        return Err(io::Error::last_os_error()).context("Atomically exchange skill and backup");
     }
     Ok(())
 }
@@ -96,11 +99,30 @@ fn exchange(left: &Path, right: &Path) -> Result<()> {
 fn mirror(native: &Path, shared: &Path, name: &str, backup_dir: &Path) -> Result<&'static str> {
     let source = native.join(name);
     let target = shared.join(name);
-    let native_before = tree(&source)?;
-    let shared_before = tree(&target)?;
+    let native_before = tree(&source).wrap_err("Cursor skill source is unavailable or invalid")?;
+    ensure!(name_matches(&source, name)?, "Cursor skill source identity mismatch");
+    if !exists(&target)? {
+        let stage = tempfile::tempdir_in(backup_dir)?;
+        for (path, entry) in native_before.iter().filter(|(path, _)| !config(path)) {
+            copy(&source, stage.path(), path, entry)?;
+        }
+        let staged = tree(stage.path())?;
+        ensure!(
+            equivalent(&native_before, &staged) && tree(&source)? == native_before,
+            "Cursor skill source changed while staging a missing mirror"
+        );
+        crate::studio::preview::move_exclusive(stage.path(), &target)?;
+        ensure!(
+            tree(&target)? == staged,
+            "Restored Cursor skill failed read-back verification"
+        );
+        sync_directory(shared)?;
+        return Ok("RESTORED");
+    }
+    let shared_before = tree(&target).wrap_err("Existing Cursor skill is invalid; preserved for review")?;
     ensure!(
-        name_matches(&source, name)? && name_matches(&target, name)?,
-        "Cursor skill identity mismatch"
+        name_matches(&target, name)?,
+        "Installed Cursor skill identity mismatch; preserved for review"
     );
     if equivalent(&native_before, &shared_before) {
         return Ok("CURRENT");
@@ -218,6 +240,16 @@ fn npx_owned(home: &Path, row: &Row, entry: &Value) -> bool {
             .is_ok_and(|actual| in_root(&actual) && open_file(&actual.join("SKILL.md"), false, DATA_LIMIT).is_ok())
 }
 
+fn npx_lean_ctx_mirror(home: &Path, row: &Row, entry: &Value) -> Result<bool> {
+    if row.skill_name != "lean-ctx"
+        || !lean_ctx_mirror_path(home, &row.path)
+        || super::lean_ctx::locked_hash(entry).is_none()
+    {
+        return Ok(false);
+    }
+    lean_ctx_mirror(&home.join(SHARED).join("lean-ctx"), &row.path)
+}
+
 fn normalized_origin(url: &str) -> String {
     url.trim_end_matches('/').trim_end_matches(".git").to_ascii_lowercase()
 }
@@ -231,12 +263,21 @@ fn origin_matches(source: &str, entry: &Value) -> bool {
     })
 }
 
+fn retained_local_rex(home: &Path, row: &Row, sha: &str) -> Result<bool> {
+    if row.skill_name != "rex" || row.pinned || row.source_url.as_deref().is_some_and(|source| !source.is_empty()) {
+        return Ok(false);
+    }
+    reviewed_local_rex(home, &row.path, row.scope.as_deref().unwrap_or_default(), sha)
+}
+
 fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
     let rows = rows(home, None)?;
     let lock_path = lock_path(home)?;
     let lock = bytes(&lock_path, DATA_LIMIT)?;
     let data = super::json(&lock)?;
     let entries = lock_entries(&data)?;
+    // Native discovery can collapse several host links into their shared target.
+    let lean_hosts = super::lean_ctx::audit(home, &data["skills"]["lean-ctx"])?;
     let dry = capture(
         command(home, "gh", None)?.args(["skill", "update", "--all", "--dry-run"]),
         Duration::from_secs(600),
@@ -272,7 +313,12 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
         let name = &row.skill_name;
         let source = row.source_url.as_deref().filter(|source| !source.is_empty());
         let entry = entries.get(name).unwrap_or(&Value::Null);
-        let npx = npx_owned(home, row, entry);
+        let mirror = source.is_none() && !row.pinned && npx_lean_ctx_mirror(home, row, entry)?;
+        let npx = if source.is_none() && lean_ctx_mirror_path(home, &row.path) {
+            mirror
+        } else {
+            npx_owned(home, row, entry)
+        };
         if source.is_none() {
             *untracked.entry(name.as_str()).or_insert(0usize) += 1;
         }
@@ -288,8 +334,14 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
             "PINNED_NOT_LATEST"
         } else if source.is_some() {
             "GH_TRACKED"
+        } else if mirror {
+            "NPX_MIRROR_VERIFIED"
         } else if npx {
             "NPX_TRACKED"
+        } else if retained_local_rex(home, row, REVIEWED_REX_SHA)?
+            || reviewed_local(home, &row.path, row.scope.as_deref().unwrap_or_default(), name)?
+        {
+            "REVIEWED_LOCAL_RETAINED_NOT_UPDATED"
         } else if CURSOR_NAMES.contains(&name.as_str()) && row.path == shared.join(name) {
             let native = native.join(name);
             if name_matches(&native, name)? && equivalent(&tree(&native)?, &tree(&row.path)?) {
@@ -352,6 +404,7 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
         &serde_json::to_vec_pretty(&json!({
             "checked_at": Utc::now().to_rfc3339(),
             "installed_entries": rows.len(),
+            "verified_lean_ctx_hosts": lean_hosts,
             "gh_missing_source_warnings": missing.len(),
             "gh_skipped_source_warnings": SKIPPED.captures_iter(&plain).count(),
             "gh_exit_code": dry.status.code(),
@@ -359,7 +412,7 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
             "unresolved": unresolved,
             "all_entries": all,
             "errors": errors,
-            "note": "Ownership audit. Separate updater steps must still succeed.",
+            "note": "Ownership audit. Reviewed local entries were retained without updating. Separate updater steps report source checks and update results.",
         }))?,
         0o600,
     )?;
@@ -441,6 +494,135 @@ fn mirror_keeps_configuration_and_archives_previous_tree() -> Result<()> {
     assert!(String::from_utf8(bytes(&shared.join("design/SKILL.md"), MAX_FILE)?)?.ends_with("new\n"));
     assert!(String::from_utf8(bytes(&backup.join("design/SKILL.md"), MAX_FILE)?)?.ends_with("old\n"));
     assert_eq!(mirror(&native, &shared, "design", &backup)?, "CURRENT");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn mirror_restores_absence_from_named_source_and_preserves_corruption() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path().canonicalize()?;
+    let native = directory(&home, Path::new("native"), true)?;
+    let shared = directory(&home, Path::new("shared"), true)?;
+    let backup = directory(&home, Path::new("backups"), true)?;
+    let target = shared.join("design");
+
+    assert!(
+        mirror(&native, &shared, "design", &backup)
+            .unwrap_err()
+            .to_string()
+            .contains("source is unavailable")
+    );
+    assert!(!exists(&target)?);
+
+    let source = directory(&native, Path::new("design"), true)?;
+    let markdown = b"---\nname: design\n---\nverified native copy\n";
+    fs::write(source.join("SKILL.md"), markdown)?;
+    fs::write(source.join(".env"), b"native-only configuration")?;
+    assert_eq!(mirror(&native, &shared, "design", &backup)?, "RESTORED");
+    assert_eq!(bytes(&target.join("SKILL.md"), MAX_FILE)?, markdown);
+    assert!(!exists(&target.join(".env"))?);
+    assert_eq!(mirror(&native, &shared, "design", &backup)?, "CURRENT");
+
+    fs::remove_file(target.join("SKILL.md"))?;
+    fs::write(target.join("private.txt"), b"preserve")?;
+    assert!(
+        mirror(&native, &shared, "design", &backup)
+            .unwrap_err()
+            .to_string()
+            .contains("preserved for review")
+    );
+    assert_eq!(bytes(&target.join("private.txt"), MAX_FILE)?, b"preserve");
+    assert!(!exists(&target.join("SKILL.md"))?);
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn coverage_requires_exact_lean_ctx_mirror_and_owner() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path().canonicalize()?;
+    let canonical = directory(&home, Path::new(".agents/skills/lean-ctx"), true)?;
+    let entry = json!({
+        "sourceType": "github",
+        "source": "yvgude/lean-ctx",
+        "sourceUrl": "https://github.com/yvgude/lean-ctx.git",
+        "skillPath": "skills/lean-ctx/SKILL.md",
+        "skillFolderHash": "a".repeat(40),
+    });
+    let skill = b"---\nname: lean-ctx\n---\nVerified content\n";
+    fs::write(canonical.join("SKILL.md"), skill)?;
+    for relative in [
+        ".cursor/skills/lean-ctx",
+        ".copilot/skills/lean-ctx",
+        ".config/opencode/skills/lean-ctx",
+    ] {
+        let mirror = directory(&home, Path::new(relative), true)?;
+        let row = Row {
+            skill_name: "lean-ctx".to_owned(),
+            source_url: None,
+            path: mirror.clone(),
+            pinned: false,
+            scope: None,
+        };
+        fs::write(mirror.join("SKILL.md"), skill)?;
+        fs::write(mirror.join("SKILL.md.bak"), "Local backup")?;
+        assert!(npx_lean_ctx_mirror(&home, &row, &entry)?);
+        let mut foreign = entry.clone();
+        foreign["sourceUrl"] = json!("https://github.com/other/lean-ctx");
+        assert!(!npx_lean_ctx_mirror(&home, &row, &foreign)?);
+        fs::write(mirror.join("SKILL.md"), "Drift")?;
+        assert!(!npx_lean_ctx_mirror(&home, &row, &entry)?);
+        fs::write(mirror.join("SKILL.md.v4-migration.lock"), "Unexpected")?;
+        assert!(npx_lean_ctx_mirror(&home, &row, &entry).is_err());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn reviewed_local_rex_coverage_accepts_home_relative_project_scope_for_exact_copies() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let home = temp.path().canonicalize()?;
+    let canonical = home.join(".agents/skills/rex");
+    let mirror = home.join(".claude/skills/rex");
+    fs::create_dir_all(&canonical)?;
+    fs::create_dir_all(&mirror)?;
+    let content = b"synthetic reviewed fixture";
+    fs::write(canonical.join("SKILL.md"), content)?;
+    fs::write(mirror.join("SKILL.md"), content)?;
+    let hash = digest(content);
+    let mut row = Row {
+        skill_name: "rex".into(),
+        source_url: None,
+        path: canonical.clone(),
+        pinned: false,
+        scope: Some("user".into()),
+    };
+    assert!(retained_local_rex(&home, &row, &hash)?);
+    row.path = mirror.clone();
+    assert!(retained_local_rex(&home, &row, &hash)?);
+    row.scope = Some("project".into());
+    assert!(retained_local_rex(&home, &row, &hash)?);
+    row.scope = Some("unknown".into());
+    assert!(!retained_local_rex(&home, &row, &hash)?);
+    row.scope = None;
+    assert!(!retained_local_rex(&home, &row, &hash)?);
+    row.scope = Some("user".into());
+    row.pinned = true;
+    assert!(!retained_local_rex(&home, &row, &hash)?);
+    row.pinned = false;
+    row.source_url = Some("https://example.invalid/repo".into());
+    assert!(!retained_local_rex(&home, &row, &hash)?);
+    row.source_url = None;
+    row.path = home.join("rex");
+    assert!(!retained_local_rex(&home, &row, &hash)?);
+    row.path = mirror.clone();
+    fs::write(mirror.join("extra"), b"unknown")?;
+    assert!(!retained_local_rex(&home, &row, &hash)?);
+    fs::remove_file(mirror.join("extra"))?;
+    fs::write(mirror.join("SKILL.md"), b"unknown")?;
+    assert!(!retained_local_rex(&home, &row, &hash)?);
     Ok(())
 }
 

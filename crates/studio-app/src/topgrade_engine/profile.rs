@@ -154,6 +154,7 @@ fn mapping(source: &str) -> Result<String> {
                     | "topgrade-skills-verified.py"
                     | "topgrade-skills-integrity.py"
                     | "normalize-gh-skill-lock.py"
+                    | "topgrade-project-indexes.py"
                     | "topgrade-select-xcode-beta"
                     | "proxy-auto-run"
                     | "update-gradle-nightly"
@@ -182,6 +183,7 @@ fn mapping(source: &str) -> Result<String> {
                     | "topgrade.d/90-skills-coverage.toml"
                     | "topgrade.d/90-xcode-beta-select.toml"
                     | "topgrade.d/95-skills-unattended.toml"
+                    | "topgrade.d/96-project-indexes.toml"
             ) =>
         {
             format!(".config/{name}")
@@ -332,7 +334,7 @@ fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
     }))
 }
 
-fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
+pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     snapshot(path)?
         .map(|file| {
             serde_json::from_slice(&file.bytes).with_context(|| format!("Read {}", path.display()))
@@ -516,7 +518,16 @@ fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
     atomic(path, &bytes, 0o600, None)
 }
 
-fn lock(home: &Path) -> Result<(PathBuf, File)> {
+pub(super) struct ProfileLock(File);
+
+impl Drop for ProfileLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain the descriptor until exec closes it.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(super) fn lock(home: &Path) -> Result<(PathBuf, ProfileLock)> {
     root(home)?;
     let state = safe_path(home, STATE)?;
     ensure_dirs(home, &state)?;
@@ -538,7 +549,7 @@ fn lock(home: &Path) -> Result<(PathBuf, File)> {
         "Unsafe profile lock"
     );
     file.try_lock().context("Profile installer is busy")?;
-    Ok((state, file))
+    Ok((state, ProfileLock(file)))
 }
 
 fn prepare(state: &Path, id: &str, plan: &Plan) -> Result<(PathBuf, Journal)> {
@@ -642,6 +653,29 @@ fn apply(source: &Path, home: &Path) -> Result<Value> {
         json!({"status": "installed", "transaction": id, "changed": plan.changes.len(), "unchanged": plan.unchanged,
         "rollback": format!("--rollback {id}")}),
     )
+}
+
+fn receipt_matches(record: Option<&Installed>, plan: &Plan) -> bool {
+    record.is_some_and(|record| {
+        record.files.len() == plan.desired.len()
+            && plan
+                .desired
+                .iter()
+                .all(|(path, (hash, _))| record.files.get(path) == Some(hash))
+    })
+}
+
+fn verified_plan(source: &Path, home: &Path) -> Result<Plan> {
+    let plan = plan(source, home)?;
+    ensure!(
+        plan.changes.is_empty() && receipt_matches(plan.previous.as_ref(), &plan),
+        "Live profile files or installed receipt differ from the engine profile"
+    );
+    Ok(plan)
+}
+
+pub(super) fn verify_installed(source: &Path, home: &Path) -> Result<usize> {
+    Ok(verified_plan(source, home)?.unchanged)
 }
 
 fn rollback(home: &Path, state: &Path, id: &str) -> Result<Value> {

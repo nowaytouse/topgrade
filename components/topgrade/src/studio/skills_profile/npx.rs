@@ -6,7 +6,7 @@ use regex::Regex;
 use serde_json::json;
 use std::{
     fs::OpenOptions,
-    io::{Seek, SeekFrom},
+    io::{BufRead, BufReader, Seek, SeekFrom},
     os::unix::fs::{MetadataExt, OpenOptionsExt},
     sync::LazyLock,
 };
@@ -16,6 +16,12 @@ const SOURCE_URL: &str = "https://github.com/mattpocock/skills";
 const FIELDS: [&str; 4] = ["source", "sourceType", "sourceUrl", "skillPath"];
 const ROOTS: [&str; 4] = [".agents/skills", ".codex/skills", ".claude/skills", ".cursor/skills"];
 const SKILLS_PACKAGE: &str = "skills@1.7.6";
+const RETIRED_DISCOVERY: &str = "discovering-gcp-data-assets";
+const DISCOVERY_SOURCE: &str = "GoogleCloudPlatform/data-agent-kit-plugin";
+const DISCOVERY_URL: &str = "https://github.com/GoogleCloudPlatform/data-agent-kit-plugin.git";
+const DISCOVERY_TREE: &str = "db4886d8941a99c86ac44b2fe1ad427763c6c7f5";
+const DISCOVERY_SHA256: &str = "558a0e0738a9d9448463193371400a3a82c6e17d24b6915cd35477f5329d3bd4";
+const DISCOVERY_MARKER: &str = "Verified upstream retirement of discovering-gcp-data-assets";
 
 static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI pattern"));
 static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
@@ -23,7 +29,7 @@ static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
         .expect("static failure pattern")
 });
 static SUCCESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"All global skills are up to date|Updated [0-9]+ skill\(s\)|No global skills to check")
+    Regex::new(r"(?m)All global skills are up to date|Updated [0-9]+ skill\(s\)|No global skills (?:to check|tracked in lock file)|^Skill source checks finished with warnings: [1-9][0-9]* source\(s\) skipped$")
         .expect("static success pattern")
 });
 
@@ -45,6 +51,93 @@ fn present_ref(record: &Value) -> bool {
     ["ref", "pinnedRef"]
         .iter()
         .any(|name| !record[name].is_null() && record[name].as_str() != Some(""))
+}
+
+fn reviewed_discovery_lock(record: &Value) -> bool {
+    record["source"] == DISCOVERY_SOURCE
+        && record["sourceType"] == "github"
+        && record["sourceUrl"] == DISCOVERY_URL
+        && record["skillPath"] == "skills/discovering-gcp-data-assets/SKILL.md"
+        && record["skillFolderHash"] == DISCOVERY_TREE
+        && !present_ref(record)
+}
+
+fn discovery_paths(home: &Path, record: &Value, reviewed_digest: &str) -> Result<Option<Vec<(PathBuf, bool)>>> {
+    if !reviewed_discovery_lock(record) {
+        return Ok(None);
+    }
+    let relative = Path::new(ROOTS[0]).join(RETIRED_DISCOVERY);
+    let canonical = home.join(&relative);
+    let mut paths = Vec::new();
+    for root in &ROOTS[1..] {
+        let path = home.join(root).join(RETIRED_DISCOVERY);
+        if exists(&path)? && fs::symlink_metadata(&path)?.is_symlink() {
+            let target = fs::read_link(&path)?;
+            if target == canonical || target == Path::new("../..").join(&relative) {
+                directory(home, Path::new(root), false)?;
+                paths.push((path, false));
+            }
+        }
+    }
+    if exists(&canonical)? {
+        let local = directory(home, &relative, false)?;
+        let mut files = fs::read_dir(&local)?;
+        // An empty or absent canonical directory can be left by an interrupted retirement.
+        if let Some(file) = files.next().transpose()? {
+            let skill = file.path();
+            if file.file_name() != "SKILL.md"
+                || files.next().transpose()?.is_some()
+                || digest(&bytes(&skill, DATA_LIMIT)?) != reviewed_digest
+            {
+                return Ok(None);
+            }
+            paths.push((skill, false));
+        }
+        paths.push((local, true));
+    }
+    Ok(Some(paths))
+}
+
+fn remove_discovery(lock_path: &Path, snapshot: &[u8], lock: &mut Value, paths: &[(PathBuf, bool)]) -> Result<()> {
+    let file = open_file(lock_path, false, DATA_LIMIT)?;
+    file.try_lock()
+        .wrap_err("Another process is maintaining the shared skill lock")?;
+    let identity = file.metadata()?;
+    let current = fs::symlink_metadata(lock_path)?;
+    ensure!(
+        current.is_file()
+            && (current.dev(), current.ino()) == (identity.dev(), identity.ino())
+            && bounded(&file, DATA_LIMIT)? == snapshot,
+        "Shared skill lock changed before retiring {RETIRED_DISCOVERY}"
+    );
+    for (path, is_directory) in paths {
+        if *is_directory {
+            fs::remove_dir(path)?;
+        } else {
+            fs::remove_file(path)?;
+        }
+        sync_directory(path.parent().context("Missing retired skill parent")?)?;
+        ensure!(!exists(path)?, "Retired skill path was recreated: {}", path.display());
+    }
+    lock["skills"]
+        .as_object_mut()
+        .context("Invalid shared lock entries")?
+        .remove(RETIRED_DISCOVERY)
+        .context("Missing verified retired skill lock entry")?;
+    let mut data = serde_json::to_vec_pretty(lock)?;
+    data.push(b'\n');
+    ensure!(data.len() as u64 <= DATA_LIMIT, "Retired skill lock is too large");
+    ensure!(
+        bytes(lock_path, DATA_LIMIT)? == snapshot,
+        "Shared skill lock changed during retirement"
+    );
+    atomic_write(lock_path, &data, identity.mode() & 0o777)?;
+    ensure!(
+        bytes(lock_path, DATA_LIMIT)? == data,
+        "Retired skill lock failed verification"
+    );
+    println!("Removed upstream-retired {RETIRED_DISCOVERY} and its lock entry. Successor: discover-assets.");
+    Ok(())
 }
 
 fn plan(mut lock: Value, rows: &[Row], home: &Path) -> Result<(Value, Vec<Value>)> {
@@ -217,6 +310,42 @@ fn accepted(output: &str, success: bool) -> bool {
     success && !FAILURE.is_match(&plain) && SUCCESS.is_match(&plain)
 }
 
+fn tee(reader: &mut dyn Read, mut sink: impl Write, secrets: &[String], mut remaining: u64) -> Result<Vec<u8>> {
+    let mut reader = BufReader::new(reader);
+    let mut record = Vec::new();
+    let mut evidence = Vec::new();
+    let mut emit = |record: &[u8]| -> Result<()> {
+        let mut text = String::from_utf8_lossy(record).into_owned();
+        for secret in secrets {
+            text = text.replace(secret, "[REDACTED]");
+        }
+        sink.write_all(text.as_bytes())?;
+        sink.flush()?;
+        evidence.extend_from_slice(text.as_bytes());
+        Ok(())
+    };
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            if !record.is_empty() {
+                emit(&record)?;
+            }
+            return Ok(evidence);
+        }
+        let boundary = chunk.iter().position(|byte| matches!(byte, b'\n' | b'\r'));
+        let count = boundary.map_or(chunk.len(), |index| index + 1);
+        ensure!(count as u64 <= remaining, "Skill update output exceeded its size limit");
+        remaining -= count as u64;
+        record.extend_from_slice(&chunk[..count]);
+        reader.consume(count);
+        if boundary.is_some() {
+            // Buffer one record so credentials split across pipe reads never reach the terminal.
+            emit(&record)?;
+            record.clear();
+        }
+    }
+}
+
 fn verify_lock(before: &Value, after: &Value) -> Result<()> {
     let new = lock_entries(after)?;
     let old = lock_entries(before)?;
@@ -244,14 +373,42 @@ fn verify_lock(before: &Value, after: &Value) -> Result<()> {
     Ok(())
 }
 
+// A byte-identical preimage is sufficient for every run that starts from the same lock.
+fn archive_lock(root: &Path, original: &[u8]) -> Result<PathBuf> {
+    let path = root.join(format!("npx-{}.json", digest(original)));
+    if !exists(&path)? {
+        let mut temp = tempfile::NamedTempFile::new_in(root)?;
+        temp.write_all(original)?;
+        temp.as_file().sync_all()?;
+        if let Err(error) = temp.persist_noclobber(&path)
+            && error.error.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(error.into());
+        }
+        sync_directory(root)?;
+    }
+    ensure!(
+        bounded(open_file(&path, true, DATA_LIMIT)?, DATA_LIMIT)? == original,
+        "NPX lock backup differs from its content address: {}",
+        path.display()
+    );
+    Ok(path)
+}
+
 pub(super) fn run(home: &Path) -> Result<()> {
     let route = Route::detect();
     normalize(home, &route)?;
     let lock_path = lock_path(home)?;
     let original = bytes(&lock_path, DATA_LIMIT)?;
     let before = super::json(&original)?;
-    lock_entries(&before)?;
+    let lean_hosts = super::lean_ctx::prepare(home, &before["skills"]["lean-ctx"])?;
+    let old = lock_entries(&before)?.get(RETIRED_DISCOVERY).unwrap_or(&Value::Null);
+    let retired_paths = discovery_paths(home, old, DISCOVERY_SHA256)?;
     let mut command = command(home, "npx", Some(&route))?;
+    command.env(
+        "DEVENV_STUDIO_RETIRE_DISCOVERY",
+        if retired_paths.is_some() { "1" } else { "0" },
+    );
     let mut secrets = Vec::new();
     for name in ["GITHUB_TOKEN", "GH_TOKEN"] {
         if let Ok(value) = std::env::var(name)
@@ -280,23 +437,32 @@ pub(super) fn run(home: &Path) -> Result<()> {
     }
     let work = tempfile::tempdir()?;
     npm_config(&mut command, work.path())?;
+    let launcher = work.path().join("skills.mjs");
+    fs::write(&launcher, include_str!("skills-1.7.6.mjs"))?;
+    let node = resolve_tool("node")?;
     let archive_root = directory(home, Path::new(".local/state/topgrade-skill-lock"), true)?;
-    let archive = tempfile::Builder::new()
-        .prefix("npx-")
-        .tempdir_in(&archive_root)?
-        .keep();
-    atomic_write(&archive.join("original.skill-lock.json"), &original, 0o600)?;
-    sync_directory(&archive_root)?;
+    let archive = archive_lock(&archive_root, &original)?;
     ensure!(
         bytes(&lock_path, DATA_LIMIT)? == original,
         "Shared skill lock changed before NPX execution"
     );
-    let out = capture(
+    println!("Running {SKILLS_PACKAGE} update --global --yes (per-source results)");
+    let out = capture_with(
         command
             .current_dir(work.path())
-            .args(["--yes", SKILLS_PACKAGE, "update", "--global", "--yes"]),
+            .args(["--yes", "--package", SKILLS_PACKAGE, "--"])
+            .arg(node)
+            .arg(launcher)
+            .args(["update", "--global", "--yes"]),
         Duration::from_secs(900),
         DATA_LIMIT,
+        move |reader, limit, stderr| {
+            if stderr {
+                tee(reader, io::stderr(), &secrets, limit)
+            } else {
+                tee(reader, io::stdout(), &secrets, limit)
+            }
+        },
     )
     .wrap_err_with(|| {
         format!(
@@ -304,28 +470,41 @@ pub(super) fn run(home: &Path) -> Result<()> {
             archive.display()
         )
     })?;
-    let mut output = format!(
+    let output = format!(
         "{}\n{}",
         String::from_utf8_lossy(&out.out),
         String::from_utf8_lossy(&out.err)
     );
-    for secret in secrets {
-        output = output.replace(&secret, "[REDACTED]");
-    }
-    print!("{output}");
     ensure!(
         accepted(&output, out.status.success()),
-        "Skills update did not verify every source ({}). Pre-update lock saved at {}",
+        "Skills update or integrity verification failed ({}). Pre-update lock saved at {}",
         out.status,
         archive.display()
     );
-    let after = super::json(&bytes(&lock_path, DATA_LIMIT)?)?;
+    let after_bytes = bytes(&lock_path, DATA_LIMIT)?;
+    let mut after = super::json(&after_bytes)?;
     verify_lock(&before, &after).wrap_err_with(|| {
         format!(
             "NPX lock verification failed; pre-update lock saved at {}",
             archive.display()
         )
     })?;
+    super::lean_ctx::verify(home, &after["skills"]["lean-ctx"], &lean_hosts)?;
+    if output.lines().any(|line| line == DISCOVERY_MARKER) {
+        let paths = retired_paths.context("Unexpected proof for an unverified retired skill")?;
+        let record = &after["skills"][RETIRED_DISCOVERY];
+        ensure!(
+            record == old && discovery_paths(home, record, DISCOVERY_SHA256)?.as_ref() == Some(&paths),
+            "Retired discovery skill changed during the update; pre-update lock saved at {}",
+            archive.display()
+        );
+        remove_discovery(&lock_path, &after_bytes, &mut after, &paths).wrap_err_with(|| {
+            format!(
+                "Retired skill cleanup interrupted; pre-update lock saved at {}",
+                archive.display()
+            )
+        })?;
+    }
     Ok(())
 }
 
@@ -334,9 +513,92 @@ mod tests {
     use super::*;
 
     #[test]
+    fn lock_backups_are_idempotent_and_refuse_replaced_evidence() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path().canonicalize()?;
+        let old = archive_lock(&root, b"old")?;
+        let ino = fs::metadata(&old)?.ino();
+        assert_eq!(archive_lock(&root, b"old")?, old);
+        assert_eq!(fs::metadata(&old)?.ino(), ino);
+        let new = archive_lock(&root, b"new")?;
+        assert_ne!(old, new);
+        assert_eq!(fs::read_dir(&root)?.count(), 2);
+        fs::write(&old, b"local edit")?;
+        assert!(archive_lock(&root, b"old").is_err());
+        assert_eq!(fs::read(&old)?, b"local edit");
+        fs::remove_file(&old)?;
+        std::os::unix::fs::symlink(&new, &old)?;
+        assert!(archive_lock(&root, b"old").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn live_output_arrives_before_exit_and_hidden_failure_still_fails() -> Result<()> {
+        use std::os::unix::net::UnixStream;
+
+        let work = tempfile::tempdir()?;
+        let resume = work.path().join("resume");
+        let (mut out, out_sink) = UnixStream::pair()?;
+        let (mut err, err_sink) = UnixStream::pair()?;
+        out.set_read_timeout(Some(Duration::from_secs(5)))?;
+        err.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let arg = resume.clone();
+        let worker = thread::spawn(move || {
+            capture_with(
+                crate::studio::command(Path::new("/bin/sh"))
+                    .args([
+                        "-c",
+                        "printf 'fetching\\r'; printf 'diagnostic\\n' >&2; \
+                         while [ ! -f \"$1\" ]; do /bin/sleep 0.01; done; \
+                         printf 'test-cre'; printf 'dential\\n'; \
+                         printf 'Failed to check source\\n' >&2; \
+                         printf 'All global skills are up to date'",
+                        "fixture",
+                    ])
+                    .arg(arg),
+                Duration::from_secs(10),
+                4096,
+                move |reader, limit, stderr| {
+                    tee(
+                        reader,
+                        if stderr { &err_sink } else { &out_sink },
+                        &["test-credential".into()],
+                        limit,
+                    )
+                },
+            )
+        });
+        let mut first = [0; 9];
+        out.read_exact(&mut first)?;
+        assert_eq!(&first, b"fetching\r");
+        let mut diagnostic = [0; 11];
+        err.read_exact(&mut diagnostic)?;
+        assert_eq!(&diagnostic, b"diagnostic\n");
+        fs::write(resume, [])?;
+
+        let captured = worker.join().expect("fixture capture thread")?;
+        let stdout = String::from_utf8(captured.out)?;
+        let stderr = String::from_utf8(captured.err)?;
+        let mut tail = String::new();
+        out.read_to_string(&mut tail)?;
+        assert_eq!(tail, "[REDACTED]\nAll global skills are up to date");
+        assert!(stdout.ends_with(&tail));
+        assert!(captured.status.success());
+        assert!(!accepted(&format!("{stdout}\n{stderr}"), captured.status.success()));
+        Ok(())
+    }
+
+    #[test]
     fn output_requires_success_evidence_and_rejects_hidden_failure() {
         assert!(accepted("All global skills are up to date", true));
+        assert!(accepted("No global skills tracked in lock file.", true));
         assert!(accepted("Updated 12 skill(s)", true));
+        let warning = "Warning: example/unavailable — source unavailable; local skills kept";
+        let summary = format!("{warning}\nSkill source checks finished with warnings: 1 source(s) skipped");
+        assert!(!accepted(warning, true));
+        assert!(accepted(&summary, true));
+        assert!(!accepted(&summary, false));
+        assert!(!accepted(&format!("{summary}\nError: lock write failed"), true));
         assert!(!accepted(
             "All global skills are up to date\r\u{1b}[32m✗ source check\u{1b}[0m",
             true
@@ -344,6 +606,66 @@ mod tests {
         assert!(!accepted("Updated 1 skill(s)\nError: source failed", true));
         assert!(!accepted("Updated 1 skill(s)", false));
         assert!(!accepted("", true));
+    }
+
+    #[test]
+    fn retirement_is_limited_to_the_reviewed_discovery_lock() -> Result<()> {
+        let known = json!({
+            "source": DISCOVERY_SOURCE,
+            "sourceType": "github",
+            "sourceUrl": DISCOVERY_URL,
+            "skillPath": "skills/discovering-gcp-data-assets/SKILL.md",
+            "skillFolderHash": DISCOVERY_TREE,
+        });
+        assert!(reviewed_discovery_lock(&known));
+        for (key, replacement) in [
+            ("source", "example/other"),
+            ("sourceUrl", "https://example.test/other.git"),
+            ("skillPath", "skills/unreviewed/SKILL.md"),
+            ("skillFolderHash", "unreviewed"),
+            ("ref", "old-release"),
+            ("pinnedRef", "old-release"),
+        ] {
+            let mut changed = known.clone();
+            changed[key] = replacement.into();
+            assert!(!reviewed_discovery_lock(&changed), "{key}");
+        }
+        let work = tempfile::tempdir()?;
+        let home = work.path().canonicalize()?;
+        let path = Path::new(ROOTS[0]).join(RETIRED_DISCOVERY);
+        let canonical = directory(&home, &path, true)?;
+        let skill = canonical.join("SKILL.md");
+        fs::write(&skill, b"synthetic reviewed content")?;
+        let hash = digest(b"synthetic reviewed content");
+        let owned = directory(&home, Path::new(".claude/skills"), true)?.join(RETIRED_DISCOVERY);
+        let independent = directory(&home, Path::new(".codex/skills"), true)?.join(RETIRED_DISCOVERY);
+        std::os::unix::fs::symlink(Path::new("../..").join(&path), &owned)?;
+        fs::create_dir(&independent)?;
+        let unknown = canonical.join("personal.txt");
+        fs::write(&unknown, b"synthetic unexpected file")?;
+        assert!(discovery_paths(&home, &known, &hash)?.is_none());
+        fs::remove_file(&unknown)?;
+        assert!(discovery_paths(&home, &known, &digest(b"different"))?.is_none());
+        let lock_path = home.join(LOCK_PATH);
+        let mut lock = json!({"version": 3, "skills": {
+            (RETIRED_DISCOVERY): known,
+            "unrelated": {"source": "example/other"}
+        }});
+        let snapshot = serde_json::to_vec(&lock)?;
+        atomic_write(&lock_path, &snapshot, 0o600)?;
+        let paths = discovery_paths(&home, &lock["skills"][RETIRED_DISCOVERY], &hash)?.unwrap();
+        assert!(remove_discovery(&lock_path, b"changed", &mut lock, &paths).is_err());
+        assert!(exists(&owned)? && exists(&skill)?);
+
+        fs::remove_file(&skill)?;
+        let interrupted = discovery_paths(&home, &lock["skills"][RETIRED_DISCOVERY], &hash)?.unwrap();
+        remove_discovery(&lock_path, &snapshot, &mut lock, &interrupted)?;
+        assert!(!exists(&owned)? && !exists(&canonical)?);
+        assert!(independent.is_dir());
+        let installed = super::super::json(&bytes(&lock_path, DATA_LIMIT)?)?;
+        assert_eq!(installed["skills"], json!({"unrelated": {"source": "example/other"}}));
+        assert!(discovery_paths(&home, &installed["skills"][RETIRED_DISCOVERY], &hash)?.is_none());
+        Ok(())
     }
 
     #[test]
@@ -391,6 +713,7 @@ mod tests {
             source_url: Some(SOURCE_URL.into()),
             path,
             pinned: false,
+            scope: None,
         };
         let (normalized, changes) = plan(original.clone(), std::slice::from_ref(&row), &home)?;
         assert_eq!(changes.len(), 1);

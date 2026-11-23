@@ -128,6 +128,10 @@ impl Lock {
         Ok(lock)
     }
 
+    pub(super) fn has_entry(&self, name: &str) -> bool {
+        self.skills.keys().any(|key| key.rsplit('/').next() == Some(name))
+    }
+
     pub(super) fn npx_registered(&self, name: &str) -> bool {
         self.skills.get(name).is_some_and(|entry| {
             entry.source_type == "github"
@@ -137,6 +141,18 @@ impl Lock {
                     .as_ref()
                     .is_some_and(|path| (path == "SKILL.md" || path.ends_with("/SKILL.md")) && directory(path).is_ok())
                 && hex(&entry.skill_folder_hash, 40)
+        })
+    }
+
+    pub(super) fn lean_ctx_registered(&self) -> bool {
+        self.skills.get("lean-ctx").is_some_and(|entry| {
+            super::ownership::lean_ctx_owner(
+                &entry.source_type,
+                &entry.source,
+                &entry.source_url,
+                entry.skill_path.as_deref(),
+                &entry.skill_folder_hash,
+            ) && entry.pinned_ref.is_none()
         })
     }
 

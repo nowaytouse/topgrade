@@ -73,6 +73,7 @@ pub(in crate::studio) struct Metadata {
     pub source: String,
     pub directory: String,
     pub tree: String,
+    pub reference: Option<String>,
 }
 
 pub(in crate::studio) fn repository(url: &str) -> Result<String> {
@@ -134,7 +135,7 @@ fn header(path: &Path) -> Result<String> {
 
 pub(in crate::studio) fn metadata(path: &Path) -> Result<Metadata> {
     let header = header(path).wrap_err_with(|| format!("Incomplete GitHub skill metadata: {}", path.display()))?;
-    let value = |field: &str, nested: bool| -> Result<String> {
+    let value = |field: &str, nested: bool| -> Result<Option<String>> {
         let mut matches = header.lines().filter_map(|line| {
             let indented = line.starts_with([' ', '\t']);
             (indented == nested)
@@ -142,18 +143,21 @@ pub(in crate::studio) fn metadata(path: &Path) -> Result<Metadata> {
                 .and_then(|line| line.split_once(':'))
                 .and_then(|(key, value)| (key == field).then_some(value))
         });
-        let first = matches.next().context("Missing GitHub skill metadata field")?;
+        let Some(first) = matches.next() else {
+            return Ok(None);
+        };
         ensure!(
             matches.next().is_none() && !first.trim().is_empty(),
             "Missing or duplicate GitHub skill metadata field {field}"
         );
-        Ok(first.trim().trim_matches(['\'', '"']).into())
+        Ok(Some(first.trim().trim_matches(['\'', '"']).into()))
     };
     let result = Metadata {
-        name: value("name", false)?,
-        source: value("github-repo", true)?,
-        directory: value("github-path", true)?,
-        tree: value("github-tree-sha", true)?,
+        name: value("name", false)?.context("Missing name metadata")?,
+        source: value("github-repo", true)?.context("Missing github-repo metadata")?,
+        directory: value("github-path", true)?.context("Missing github-path metadata")?,
+        tree: value("github-tree-sha", true)?.context("Missing github-tree-sha metadata")?,
+        reference: value("github-ref", true)?,
     };
     ensure!(
         path.file_name().and_then(|name| name.to_str()) == Some(&result.name) && hex(&result.tree, 40),
@@ -227,7 +231,42 @@ fn cursor_equivalent(native: &Path, shared: &Path, name: &str) -> Result<bool> {
         && name_matches(native, name)?)
 }
 
-fn lean_ctx_mirror(canonical: &Path, mirror: &Path) -> Result<bool> {
+pub(in crate::studio) const LEAN_CTX_HOSTS: &[&str] = &[
+    ".cursor/skills/lean-ctx",
+    ".copilot/skills/lean-ctx",
+    ".config/opencode/skills/lean-ctx",
+];
+
+pub(in crate::studio) fn lean_ctx_mirror_path(home: &Path, path: &Path) -> bool {
+    LEAN_CTX_HOSTS.iter().any(|relative| path == home.join(relative))
+}
+
+pub(in crate::studio) fn lean_ctx_owner(kind: &str, source: &str, url: &str, path: Option<&str>, hash: &str) -> bool {
+    kind == "github"
+        && source == "yvgude/lean-ctx"
+        && repository(url).is_ok_and(|repo| repo == source)
+        && path == Some("skills/lean-ctx/SKILL.md")
+        && hex(hash, 40)
+}
+
+pub(in crate::studio) fn lean_ctx_link(canonical: &Path, mirror: &Path) -> Result<bool> {
+    regular_directory(mirror.parent().context("Missing LeanCTX host directory")?)?;
+    regular_directory(canonical)?;
+    // Only the leaf may be a link. Reject a redirected parent or another intermediate link.
+    let destination = fs::read_link(mirror)?;
+    let mut base = mirror.parent().context("Missing LeanCTX host directory")?;
+    let mut tail = destination.as_path();
+    while let Ok(rest) = tail.strip_prefix("..") {
+        base = base.parent().context("Invalid LeanCTX host link")?;
+        tail = rest;
+    }
+    Ok(base.join(tail) == canonical)
+}
+
+pub(in crate::studio) fn lean_ctx_mirror(canonical: &Path, mirror: &Path) -> Result<bool> {
+    if fs::symlink_metadata(mirror)?.is_symlink() {
+        return Ok(lean_ctx_link(canonical, mirror)? && name_matches(canonical, "lean-ctx")?);
+    }
     let reviewed = |path: &Path| -> Result<_> {
         let mut files = tree(path)?;
         files.remove(Path::new("SKILL.md.bak"));
@@ -247,6 +286,45 @@ fn lean_ctx_mirror(canonical: &Path, mirror: &Path) -> Result<bool> {
 pub(super) struct Delegated {
     pub npx: usize,
     pub cursor: usize,
+    pub local: usize,
+}
+
+pub(in crate::studio) const REVIEWED_REX_SHA: &str = "8ceee7ec6e022deec6080f1dc03729e320eba969db28476c5922b2fbfae5cde4";
+
+pub(in crate::studio) fn reviewed_local_rex(home: &Path, path: &Path, scope: &str, sha: &str) -> Result<bool> {
+    let canonical = home.join(".agents/skills/rex");
+    let mirror = home.join(".claude/skills/rex");
+    // GH reports home-relative skills as project scope when invoked from home.
+    if !matches!(scope, "user" | "project") || (path != canonical && path != mirror) {
+        return Ok(false);
+    }
+    let reviewed = BTreeMap::from([(PathBuf::from("SKILL.md"), sha.to_owned())]);
+    Ok(tree(&canonical)? == reviewed && tree(&mirror)? == reviewed)
+}
+
+pub(in crate::studio) const REVIEWED_LOCAL_SKILLS: &str = ".local/share/devenv-studio/reviewed-skills";
+
+pub(in crate::studio) fn reviewed_local(home: &Path, path: &Path, scope: &str, name: &str) -> Result<bool> {
+    if !matches!(scope, "user" | "project")
+        || !component(name)
+        || CURSOR_NAMES.contains(&name)
+        || path != home.join(".agents/skills").join(name)
+    {
+        return Ok(false);
+    }
+    let root = home.join(REVIEWED_LOCAL_SKILLS);
+    let source = root.join(name);
+    if !super::super::exists(&source)? {
+        return Ok(false);
+    }
+    super::super::check_dir(&root, true)?;
+    super::super::check_dir(&source, true)?;
+    ensure!(
+        name_matches(&source, name)?,
+        "Reviewed local skill identity mismatch: {}",
+        source.display()
+    );
+    Ok(tree(&source)? == tree(path)?)
 }
 
 pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec<Item>, Delegated)> {
@@ -277,6 +355,16 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
             "Ambiguous, pinned or unsupported skill entry: {}",
             row.path.display()
         );
+        let canonical = home.join(".agents/skills").join(name);
+        if row.source_url.is_empty() && lean_ctx_mirror_path(home, &row.path) {
+            ensure!(
+                lock.lean_ctx_registered() && lean_ctx_mirror(&canonical, &row.path)?,
+                "Registered LeanCTX copy differs from its canonical owner: {}",
+                row.path.display()
+            );
+            delegated.npx += 1;
+            continue;
+        }
         regular_directory(&row.path)?;
         super::super::open_file(&row.path.join("SKILL.md"), false, SKILL_LIMIT)?;
         if !row.source_url.is_empty() {
@@ -293,28 +381,12 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
                 repo,
                 meta,
                 expected: String::new(),
+                commit: String::new(),
             });
             continue;
         }
-        let canonical = home.join(".agents/skills").join(name);
         let registered = lock.npx_registered(name);
         if row.path == canonical && registered && name_matches(&row.path, name)? {
-            delegated.npx += 1;
-        } else if name == "lean-ctx"
-            && registered
-            && [
-                ".cursor/skills/lean-ctx",
-                ".copilot/skills/lean-ctx",
-                ".config/opencode/skills/lean-ctx",
-            ]
-            .iter()
-            .any(|root| row.path == home.join(root))
-        {
-            ensure!(
-                lean_ctx_mirror(&canonical, &row.path)?,
-                "Registered LeanCTX copy differs from its canonical owner: {}",
-                row.path.display()
-            );
             delegated.npx += 1;
         } else if row.path == canonical && CURSOR_NAMES.contains(&name) {
             ensure!(
@@ -323,6 +395,10 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
                 row.path.display()
             );
             delegated.cursor += 1;
+        } else if (name == "rex" && reviewed_local_rex(home, &row.path, &row.scope, REVIEWED_REX_SHA)?)
+            || reviewed_local(home, &row.path, &row.scope, name)?
+        {
+            delegated.local += 1;
         } else {
             color_eyre::eyre::bail!(
                 "No verified updater owns this metadata-less skill: {}",
@@ -331,4 +407,61 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
         }
     }
     Ok((selected, delegated))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_rex_requires_reviewed_bytes_at_both_user_paths() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let home = temporary.path().canonicalize()?;
+        let canonical = home.join(".agents/skills/rex");
+        let mirror = home.join(".claude/skills/rex");
+        let content = b"---\nname: rex\n---\nSynthetic local skill\n";
+        for path in [&canonical, &mirror] {
+            fs::create_dir_all(path)?;
+            fs::write(path.join("SKILL.md"), content)?;
+        }
+        let sha = super::super::super::sha256(fs::File::open(canonical.join("SKILL.md"))?)?;
+        assert!(reviewed_local_rex(&home, &canonical, "user", &sha)?);
+        assert!(reviewed_local_rex(&home, &mirror, "project", &sha)?);
+        assert!(!reviewed_local_rex(&home, &home.join("rex"), "project", &sha)?);
+        fs::write(mirror.join("SKILL.md"), b"changed")?;
+        assert!(!reviewed_local_rex(&home, &canonical, "user", &sha)?);
+        Ok(())
+    }
+
+    #[test]
+    fn local_source_requires_matching_private_copy_and_installation() -> Result<()> {
+        use std::os::unix::fs::{DirBuilderExt as _, symlink};
+
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().canonicalize()?;
+        let name = "local-custom";
+        let installed = home.join(".agents/skills").join(name);
+        let source_root = home.join(REVIEWED_LOCAL_SKILLS);
+        let source = source_root.join(name);
+        fs::create_dir_all(&installed)?;
+        let markdown = b"---\nname: local-custom\n---\noriginal\n";
+        fs::write(installed.join("SKILL.md"), markdown)?;
+        assert!(!reviewed_local(&home, &installed, "user", name)?);
+
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&source)?;
+        fs::write(source.join("SKILL.md"), markdown)?;
+        assert!(reviewed_local(&home, &installed, "user", name)?);
+        assert!(!reviewed_local(&home, &source, "user", name)?);
+        assert!(!reviewed_local(&home, &installed, "repository", name)?);
+
+        fs::write(installed.join("extra.txt"), b"changed")?;
+        assert!(!reviewed_local(&home, &installed, "project", name)?);
+        fs::remove_file(installed.join("extra.txt"))?;
+
+        let file = source.join("SKILL.md");
+        fs::remove_file(&file)?;
+        symlink(installed.join("SKILL.md"), &file)?;
+        assert!(reviewed_local(&home, &installed, "user", name).is_err());
+        Ok(())
+    }
 }

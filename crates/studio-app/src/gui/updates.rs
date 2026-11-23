@@ -12,6 +12,7 @@ pub(super) type WindowsInventory = Result<windows_inventory::Inventory, String>;
 enum Section {
     Tasks,
     Installed,
+    Terminal,
     History,
 }
 
@@ -63,6 +64,9 @@ impl UiState {
             return;
         }
         let changed = if selected {
+            if !self.can_add_step(id) {
+                return;
+            }
             self.selected.insert(id.into())
         } else {
             self.selected.remove(id)
@@ -70,6 +74,12 @@ impl UiState {
         if changed {
             self.clear_review();
         }
+    }
+
+    fn can_add_step(&self, id: &str) -> bool {
+        self.selected.contains(id)
+            || self.selected.is_empty()
+            || (!manual_llvm(id) && !self.selected.iter().any(|id| manual_llvm(id)))
     }
 
     fn can_review(&self, busy: bool) -> bool {
@@ -111,7 +121,11 @@ impl UiState {
         match check {
             Ok(check) => {
                 let notice = Notice {
-                    text: check.detail.clone(),
+                    text: if check.available {
+                        tx("更新入口已核验", "Update capability verified").into()
+                    } else {
+                        check.detail.clone()
+                    },
                     error: !check.available,
                 };
                 self.check = Some(check);
@@ -134,6 +148,20 @@ impl UiState {
             return cancelled_notice();
         }
         match review {
+            Ok(review)
+                if self.check.as_ref().and_then(|check| check.engine.as_ref())
+                    != Some(&review.engine) =>
+            {
+                self.invalidate_check();
+                Notice {
+                    text: tx(
+                        "引擎在检查后已切换。请重新检查并选择步骤。",
+                        "The engine changed after the check. Check again and select steps.",
+                    )
+                    .into(),
+                    error: true,
+                }
+            }
             Ok(review) if self.can_review(false) && self.matches_review(&review.steps) => {
                 self.review = Some(review);
                 Notice {
@@ -310,11 +338,19 @@ impl Studio {
                 Section::History,
                 tx("执行记录", "Run history"),
             );
+            if cfg!(target_os = "macos") {
+                ui.selectable_value(
+                    &mut self.updates.section,
+                    Section::Terminal,
+                    tx("终端维护", "Terminal maintenance"),
+                );
+            }
         });
         ui.add_space(8.0);
         match self.updates.section {
             Section::Tasks if cfg!(windows) => self.windows_tasks_view(ui, busy),
             Section::Tasks => self.update_tasks_view(ui, busy),
+            Section::Terminal => self.terminal_tasks_view(ui, busy),
             Section::Installed if cfg!(windows) => {
                 if self.updates.windows.show(ui, busy) {
                     self.start_worker(
@@ -400,10 +436,10 @@ impl Studio {
     }
 
     fn update_tasks_view(&mut self, ui: &mut egui::Ui, busy: bool) {
-        ui.heading(tx("更新本机开发工具", "Update local developer tools"));
+        ui.heading(tx("软件与工具更新", "Software and tool updates"));
         ui.label(tx(
-            "检查本机 Topgrade，再选择、审核和确认更新。检查只读取本地状态。",
-            "Check the local Topgrade, then select, review, and confirm updates. The check reads local state.",
+            "先检查本机可用任务，再按需选择。检查只读取本地状态。",
+            "Check which tasks are available on this Mac, then choose what to review. This check reads local state.",
         ));
         if primary(
             ui,
@@ -416,36 +452,119 @@ impl Studio {
         }
         let mut selection_change = None;
         if let Some(check) = &self.updates.check {
-            if check.available {
-                ui.label(tx(
-                    "已核验本机 Topgrade 引擎和配置。",
-                    "Local Topgrade engine and profile verified.",
-                ));
-            } else {
+            if !check.available {
                 ui.colored_label(palette().danger, &check.detail);
             }
-            if !check.steps.is_empty() {
-                ui.heading(tx("可在 Studio 执行", "Run in Studio"));
-            }
-            for step in check.steps.iter().filter(|step| !step.terminal) {
-                let mut selected = self.updates.selected.contains(&step.id);
-                let label = step_label(&step.id, &step.label);
+            let title = check.engine.as_ref().map_or_else(
+                || tx("更新引擎", "Update engine").to_owned(),
+                |engine| {
+                    lf!(
+                        "更新引擎 · Topgrade {} · {}",
+                        "Update engine · Topgrade {} · {}",
+                        engine.upstream_version,
+                        short_id(&engine.binary_sha256)
+                    )
+                },
+            );
+            egui::CollapsingHeader::new(title)
+                .id_salt("update-engine")
+                .show(ui, |ui| engine_card(ui, check));
+            ui.add_space(12.0);
+            if check.steps.iter().any(|step| !step.terminal) {
                 ui.horizontal_wrapped(|ui| {
-                    if ui
-                        .add_enabled(
-                            !busy && check.available && step.available && !step.terminal,
-                            egui::Checkbox::new(&mut selected, label),
-                        )
-                        .changed()
-                    {
-                        selection_change = Some((step.id.clone(), selected));
-                    }
-                    if !step.available {
-                        ui.label(tx("不可用", "Unavailable"));
-                    }
+                    ui.heading(tx("可在 Studio 执行", "Run in Studio"));
+                    let count = check
+                        .steps
+                        .iter()
+                        .filter(|step| check.available && step.available && !step.terminal)
+                        .count();
+                    badge(
+                        ui,
+                        &lf!("{} 项可审核", "{} available to review", count),
+                        palette().wash,
+                        palette().ink,
+                    );
                 });
-                ui.label(RichText::new(step_detail(step)).color(palette().muted));
+                ui.label(tx(
+                    "选择后审核。任务可用性检查不查询上游更新。",
+                    "Select tasks for review. The availability check does not query upstream updates.",
+                ));
+                for group in [
+                    tx("工具与缓存", "Tools and caches"),
+                    tx("只读诊断", "Read-only diagnostics"),
+                    tx("LLVM 工具链", "LLVM toolchain"),
+                ] {
+                    let steps = check
+                        .steps
+                        .iter()
+                        .filter(|step| !step.terminal && task_group(&step.id) == group);
+                    if steps.clone().next().is_none() {
+                        continue;
+                    }
+                    surface_frame().inner_margin(12.0).show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        ui.strong(group);
+                        if group == task_group("llvm_stable") {
+                            ui.label(tx(
+                                "LLVM HEAD 跟进官方主分支。Homebrew Rust 兼容依赖单独审核。",
+                                "LLVM HEAD follows upstream main. Review the Homebrew Rust compatibility dependency separately.",
+                            ));
+                        }
+                        for (index, step) in steps.enumerate() {
+                            if index > 0 {
+                                ui.separator();
+                            }
+                            ui.push_id(&step.id, |ui| {
+                                let mut selected = self.updates.selected.contains(&step.id);
+                                ui.horizontal(|ui| {
+                                    task_mark(ui, &step.id);
+                                    ui.vertical(|ui| {
+                                        ui.horizontal_wrapped(|ui| {
+                                            if ui
+                                                .add_enabled(
+                                                    !busy
+                                                        && check.available
+                                                        && step.available
+                                                        && self.updates.can_add_step(&step.id),
+                                                    egui::Checkbox::new(
+                                                        &mut selected,
+                                                        step_label(&step.id, &step.label),
+                                                    ),
+                                                )
+                                                .changed()
+                                            {
+                                                selection_change =
+                                                    Some((step.id.clone(), selected));
+                                            }
+                                            if !check.available || !step.available {
+                                                badge(
+                                                    ui,
+                                                    tx("不可用", "Unavailable"),
+                                                    palette().wash,
+                                                    palette().ink,
+                                                );
+                                            }
+                                        });
+                                        ui.label(
+                                            RichText::new(step_detail(step)).color(palette().muted),
+                                        );
+                                    });
+                                });
+                            });
+                        }
+                    });
+                    ui.add_space(6.0);
+                }
             }
+        }
+        if self.updates.check.is_none() && !busy {
+            ui.label(
+                RichText::new(tx(
+                    "检查后可看到当前引擎、可用任务和上一次运行。",
+                    "Check to see the current engine, available tasks, and the last run.",
+                ))
+                .color(palette().muted),
+            );
         }
         if let Some((id, selected)) = selection_change {
             self.updates.select_step(&id, selected);
@@ -470,6 +589,7 @@ impl Studio {
             surface_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
                 ui.heading(tx("即将执行的步骤", "Steps to run"));
+                engine_summary(ui, &review.engine);
                 for step in &review.steps {
                     ui.strong(step_label(&step.id, &step.label));
                     ui.label(RichText::new(step_detail(step)).color(palette().muted));
@@ -505,17 +625,14 @@ impl Studio {
         if run {
             self.start_update_run();
         }
+    }
 
-        if self
-            .updates
-            .check
-            .as_ref()
-            .is_some_and(|check| !check.steps.is_empty())
+    fn terminal_tasks_view(&mut self, ui: &mut egui::Ui, busy: bool) {
+        if let Some(check) = &self.updates.check
+            && !check.steps.is_empty()
         {
+            terminal_catalog(ui, &check.steps, &mut self.updates.catalog_query, busy);
             ui.separator();
-            if let Some(check) = &self.updates.check {
-                terminal_catalog(ui, &check.steps, &mut self.updates.catalog_query, busy);
-            }
             ui.heading(tx("在终端执行完整更新", "Run the full update in Terminal"));
             ui.label(tx(
                 "命令使用当前 Topgrade 配置，范围与上方选择独立。请在 Studio 空闲时运行，在终端核对范围并处理提示或管理员授权。",
@@ -530,8 +647,41 @@ impl Studio {
             {
                 ui.ctx().copy_text(maintenance::TERMINAL_COMMAND.to_owned());
             }
+        } else {
+            ui.heading(tx("终端维护", "Terminal maintenance"));
+            ui.label(tx(
+                "先检查本机，再查看常用任务及其预演命令。",
+                "Check this Mac to view featured tasks and their preview commands.",
+            ));
+            if primary(ui, tx("检查终端入口", "Check Terminal options"), !busy).clicked() {
+                self.start_update_check();
+            }
         }
     }
+}
+
+fn diagnostic_step(id: &str) -> bool {
+    matches!(id, "brew_linkage_audit" | "cli_versions")
+}
+
+fn task_mark(ui: &mut egui::Ui, id: &str) {
+    let mark = match id {
+        "brew_linkage_audit" => "HB",
+        "cli_versions" => "CLI",
+        "github_cli_extensions" | "github_cli_skills" => "GH",
+        "helm" => "H",
+        "tldr" => "TL",
+        _ => "TG",
+    };
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(36.0, 36.0), egui::Sense::hover());
+    ui.painter().rect_filled(rect, 8, palette().wash);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        mark,
+        egui::FontId::monospace(12.0),
+        palette().ink,
+    );
 }
 
 impl UiState {
@@ -564,13 +714,19 @@ impl UiState {
                     {
                         continue;
                     }
-                    egui::CollapsingHeader::new(format!(
-                        "{} · {}",
-                        run_status_label(&report.status),
-                        report.run_id
-                    ))
-                    .id_salt(("update-history", &report.run_id))
-                    .show(ui, |ui| report_details(ui, report));
+                    let status = run_status_label(&report.status);
+                    let title = match &report.engine {
+                        Some(engine) => format!(
+                            "{status} · Topgrade {} / {} · {}",
+                            engine.upstream_version,
+                            short_id(&engine.binary_sha256),
+                            report.run_id
+                        ),
+                        None => format!("{status} · {}", report.run_id),
+                    };
+                    egui::CollapsingHeader::new(title)
+                        .id_salt(("update-history", &report.run_id))
+                        .show(ui, |ui| report_details(ui, report));
                 }
             }
         }
@@ -592,6 +748,96 @@ fn cancelled_notice() -> Notice {
     }
 }
 
+fn engine_card(ui: &mut egui::Ui, check: &maintenance::Check) {
+    surface_frame().show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.heading(tx("当前更新引擎", "Current update engine"));
+        let Some(engine) = &check.engine else {
+            ui.label(tx(
+                "当前引擎身份未核验。",
+                "The current engine identity is unverified.",
+            ));
+            return;
+        };
+        engine_summary(ui, engine);
+        ui.label(if check.available {
+            tx(
+                "DevEnv Studio 受管构建 · 本次已核验",
+                "DevEnv Studio managed build · Verified in this check",
+            )
+        } else {
+            tx(
+                "查看上方检查结果，确认当前配置状态。",
+                "See the check result above for the current profile status.",
+            )
+        });
+        engine_details(ui, tx("当前引擎详情", "Current engine details"), engine);
+    });
+}
+
+fn engine_summary(ui: &mut egui::Ui, engine: &maintenance::EngineIdentity) {
+    ui.horizontal_wrapped(|ui| {
+        ui.strong(lf!("Topgrade {}", "Topgrade {}", engine.upstream_version));
+        ui.label(lf!(
+            "组件 {}",
+            "Component {}",
+            short_id(&engine.component_tree)
+        ));
+        ui.label(lf!("产物 {}", "Binary {}", short_id(&engine.binary_sha256)));
+        ui.label(lf!(
+            "配置清单 v{} · {}",
+            "Profile manifest v{} · {}",
+            engine.profile_version,
+            short_id(&engine.profile_sha256)
+        ));
+    });
+}
+
+fn short_id(id: &str) -> &str {
+    id.get(..12).unwrap_or(id)
+}
+
+fn engine_details(ui: &mut egui::Ui, title: &str, engine: &maintenance::EngineIdentity) {
+    egui::CollapsingHeader::new(title)
+        .id_salt(&engine.component_tree)
+        .show(ui, |ui| {
+            let details = [
+                tx(
+                    "来源 · DevEnv Studio 受管构建",
+                    "Source · DevEnv Studio managed build",
+                )
+                .to_owned(),
+                lf!("Topgrade {}", "Topgrade {}", engine.upstream_version),
+                lf!(
+                    "Studio 构建提交 · {}",
+                    "Studio build commit · {}",
+                    engine.studio_commit
+                ),
+                lf!("组件树 · {}", "Component tree · {}", engine.component_tree),
+                lf!("二进制 · {}", "Binary · {}", engine.binary.display()),
+                lf!(
+                    "二进制 SHA-256 · {}",
+                    "Binary SHA-256 · {}",
+                    engine.binary_sha256
+                ),
+                lf!(
+                    "配置清单 v{} · SHA-256 {}",
+                    "Profile manifest v{} · SHA-256 {}",
+                    engine.profile_version,
+                    engine.profile_sha256
+                ),
+            ]
+            .join("\n");
+            ui.label(RichText::new(&details).monospace());
+            if ui
+                .button(tx("复制引擎身份", "Copy engine identity"))
+                .clicked()
+            {
+                ui.ctx().copy_text(details);
+            }
+        });
+}
+
 fn report_details(ui: &mut egui::Ui, report: &maintenance::Report) {
     let colors = palette();
     let color = if report.status == maintenance::RunStatus::Verified {
@@ -600,7 +846,24 @@ fn report_details(ui: &mut egui::Ui, report: &maintenance::Report) {
         colors.danger
     };
     ui.colored_label(color, run_status_label(&report.status));
-    ui.label(&report.detail);
+    if report.status == maintenance::RunStatus::Verified {
+        ui.label(tx(
+            "所选步骤均返回成功。是否实际更新，请核对步骤输出及更新后的状态。",
+            "All selected steps returned success. Check the output and resulting state to confirm what changed.",
+        ));
+    } else {
+        ui.label(&report.detail);
+    }
+    if let Some(engine) = &report.engine {
+        engine_summary(ui, engine);
+        engine_details(ui, tx("执行引擎详情", "Run engine details"), engine);
+    } else if let Some(tree) = &report.engine_tree {
+        ui.label(lf!(
+            "旧记录 · 组件树 {}",
+            "Earlier record · Component tree {}",
+            tree
+        ));
+    }
     for step in &report.steps {
         let status = match step.status {
             maintenance::StepStatus::Success => tx("完成", "Completed"),
@@ -650,11 +913,25 @@ fn report_details(ui: &mut egui::Ui, report: &maintenance::Report) {
 
 fn run_status_label(status: &maintenance::RunStatus) -> &'static str {
     match status {
-        maintenance::RunStatus::Verified => tx("执行结果已核验", "Run result verified"),
+        maintenance::RunStatus::Verified => tx("步骤成功 · 退出 0", "Steps succeeded · Exit 0"),
         maintenance::RunStatus::Failed => tx("执行失败", "Run failed"),
         maintenance::RunStatus::Cancelled => tx("执行已取消", "Run cancelled"),
         maintenance::RunStatus::TimedOut => tx("执行超时", "Run timed out"),
         maintenance::RunStatus::Incomplete => tx("执行结果未完整核验", "Run result incomplete"),
+    }
+}
+
+fn manual_llvm(id: &str) -> bool {
+    matches!(id, "llvm_head" | "llvm_stable")
+}
+
+fn task_group(id: &str) -> &'static str {
+    if manual_llvm(id) {
+        tx("LLVM 工具链", "LLVM toolchain")
+    } else if diagnostic_step(id) {
+        tx("只读诊断", "Read-only diagnostics")
+    } else {
+        tx("工具与缓存", "Tools and caches")
     }
 }
 
@@ -665,6 +942,11 @@ fn step_label<'a>(id: &str, fallback: &'a str) -> &'a str {
         "github_cli_extensions" => tx("GitHub CLI 扩展", "GitHub CLI extensions"),
         "github_cli_skills" => tx("GitHub CLI 技能", "GitHub CLI skills"),
         "helm" => tx("Helm 仓库", "Helm repositories"),
+        "llvm_head" => tx("滚动 LLVM（HEAD）", "Rolling LLVM (HEAD)"),
+        "llvm_stable" => tx(
+            "Homebrew Rust 的 LLVM 依赖",
+            "LLVM dependency for Homebrew Rust",
+        ),
         "tldr" => tx("TLDR 命令手册", "TLDR command pages"),
         _ => fallback,
     }
@@ -695,9 +977,17 @@ fn step_detail(step: &maintenance::Step) -> &str {
             "核验或刷新现有 Helm 仓库索引。",
             "Verify or refresh existing Helm repository indexes.",
         ),
+        "llvm_head" => tx(
+            "单独构建已审核的 LLVM main 提交。编译可能耗时数小时。",
+            "Build the reviewed LLVM main commit in its separate keg. This may take several hours.",
+        ),
+        "llvm_stable" => tx(
+            "只接受已安装 ABI 系列的官方 LLVM 瓶装。核验 Homebrew Rust 后更新兼容依赖并保留旧 keg。",
+            "Use an official LLVM bottle for the installed ABI series. Verify Homebrew Rust and retain the previous keg.",
+        ),
         "tldr" => tx(
-            "刷新本机 TLDR 手册缓存。",
-            "Refresh the local TLDR command reference cache.",
+            "刷新 TLDR 手册缓存。使用多语言缓存时，请先在 tealdeer 中明确配置下载语言。",
+            "Refresh the TLDR cache. If you keep multiple languages, configure tealdeer's download languages first.",
         ),
         _ => "",
     }
@@ -718,6 +1008,14 @@ fn operation_detail(id: &str) -> &'static str {
         "helm" => tx(
             "helm repo list · 校验缓存 · 必要时运行 helm repo update",
             "helm repo list · verify cache · helm repo update when needed",
+        ),
+        "llvm_head" => tx(
+            "Homebrew · nyamiiko/tools/llvm-head · 核验已安装提交",
+            "Homebrew · nyamiiko/tools/llvm-head · verify installed commit",
+        ),
+        "llvm_stable" => tx(
+            "Homebrew · homebrew/core/llvm · 仅瓶装 · 核验 Rust 和 pin",
+            "Homebrew · homebrew/core/llvm · bottle only · verify Rust and pin",
         ),
         "tldr" => "tldr --update",
         _ => "",
@@ -745,6 +1043,40 @@ fn terminal_catalog(
     busy: bool,
 ) {
     let count = steps.iter().filter(|step| step.terminal).count();
+    ui.heading(tx("终端维护", "Terminal maintenance"));
+    ui.label(tx(
+        "复制命令前先核对范围。预演会使用本机配置及其前后置命令。",
+        "Review the scope before copying a command. Previews use the local configuration and its pre/post commands.",
+    ));
+    surface_frame().inner_margin(12.0).show(ui, |ui| {
+        ui.set_width(ui.available_width());
+        ui.strong(tx("常用维护入口", "Featured maintenance"));
+        for (name, description) in [
+            (
+                "BetterDisplay Internal Update",
+                tx(
+                    "应用更新 · 先核对版本、签名与运行状态。",
+                    "App update · Check the version, signature, and running state first.",
+                ),
+            ),
+            (
+                "Homebrew Formulae (HEAD-synced)",
+                tx(
+                    "公式更新 · 核对 LLVM 固定版本、HEAD 构建范围及恢复状态。",
+                    "Formula updates · Check the LLVM pin, HEAD build scope, and recovery state.",
+                ),
+            ),
+        ] {
+            ui.push_id(name, |ui| {
+                ui.separator();
+                ui.strong(name);
+                ui.label(RichText::new(description).color(palette().muted));
+                let label = lf!("复制 {} 预演命令", "Copy {} preview command", name);
+                copy_profile_preview(ui, name, &label, busy);
+            });
+        }
+    });
+    ui.add_space(8.0);
     egui::CollapsingHeader::new(format!("{} ({count})", tx("Topgrade 步骤目录", "Topgrade step catalog")))
         .id_salt("topgrade-step-catalog")
         .show(ui, |ui| {
@@ -784,30 +1116,125 @@ fn terminal_catalog(
                 "These tasks use the local profile's checks and recovery. Preview each task in Terminal.",
             ));
             for name in [
-                "Homebrew Formulae (HEAD-synced)", "Mac App Store (verified)", "gcloud (verified)",
+                "Mac App Store (verified)",
                 "SQLite Python trunk", "SQLite trunk", "TourBox Beta Update", "Xcode Beta Update",
-                "BetterDisplay Internal Update", "Preview macOS Apps", "Conda frozen base",
+                "Preview macOS Apps", "Conda frozen base",
                 "Conda default", "Gradle Nightly Toolchain", "Rolling Project Dependencies",
                 "npm Bundled Dependency Security", "Topgrade Skills Coverage Gate",
             ] {
                 ui.push_id(name, |ui| {
                     ui.horizontal_wrapped(|ui| {
                         ui.label(name);
-                        if ui.add_enabled(!busy, egui::Button::new(tx("复制预演命令", "Copy preview command"))).clicked() {
-                            ui.ctx().copy_text(format!(
-                                "{} --dry-run --no-self-update --no-tmux --show-skipped --only custom_commands --custom-commands '{name}'",
-                                maintenance::TERMINAL_COMMAND
-                            ));
-                        }
+                        let label = lf!("复制 {} 预演命令", "Copy {} preview command", name);
+                        copy_profile_preview(ui, name, &label, busy);
                     });
                 });
             }
         });
 }
 
+fn copy_profile_preview(ui: &mut egui::Ui, name: &str, label: &str, busy: bool) {
+    if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
+        ui.ctx().copy_text(format!(
+            "{} --dry-run --no-self-update --no-tmux --show-skipped --only custom_commands --custom-commands '{name}'",
+            maintenance::TERMINAL_COMMAND
+        ));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn featured_terminal_tasks_only_offer_preview_and_respect_busy_state() {
+        let context = egui::Context::default();
+        context.enable_accesskit();
+        let mut output = context.run_ui(
+            egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(650.0, 520.0),
+                )),
+                ..Default::default()
+            },
+            |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    terminal_catalog(ui, &[], &mut String::new(), true);
+                });
+            },
+        );
+        output.textures_delta.clear();
+        let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+        for name in [
+            "BetterDisplay Internal Update",
+            "Homebrew Formulae (HEAD-synced)",
+        ] {
+            let button = nodes
+                .iter()
+                .find(|(_, node)| {
+                    node.role() == egui::accesskit::Role::Button
+                        && node.label().is_some_and(|label| {
+                            label.contains(name)
+                                && (label.contains("预演命令") || label.contains("preview command"))
+                        })
+                })
+                .expect("named Terminal preview button");
+            assert!(button.1.is_disabled());
+        }
+    }
+
+    #[test]
+    fn current_rolling_engine_has_accessible_identity() {
+        let identity = |hex: &str| maintenance::EngineIdentity {
+            binary: PathBuf::from("/test/bin/topgrade"),
+            studio_commit: hex.repeat(40),
+            component_tree: hex.repeat(40),
+            binary_sha256: hex.repeat(64),
+            profile_sha256: hex.repeat(64),
+            profile_version: 1,
+            upstream_version: "17.15.0".into(),
+        };
+        let check = maintenance::Check {
+            available: true,
+            detail: String::new(),
+            steps: Vec::new(),
+            engine: Some(identity("a")),
+        };
+        let render = |check: &maintenance::Check| {
+            let context = egui::Context::default();
+            context.enable_accesskit();
+            let mut output = context.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(680.0, 900.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| engine_card(ui, check));
+                },
+            );
+            output.textures_delta.clear();
+            output.platform_output.accesskit_update.unwrap().nodes
+        };
+        let nodes = render(&check);
+        for (zh, en) in [
+            ("组件 aaaaaaaaaaaa", "Component aaaaaaaaaaaa"),
+            ("产物 aaaaaaaaaaaa", "Binary aaaaaaaaaaaa"),
+        ] {
+            assert!(
+                nodes.iter().any(|(_, node)| {
+                    [node.label(), node.value()]
+                        .into_iter()
+                        .flatten()
+                        .any(|text| text == zh || text == en)
+                }),
+                "Missing identity {en} in {nodes:?}"
+            );
+        }
+    }
 
     #[test]
     fn copied_step_preview_uses_a_fixed_launcher_and_rejects_shell_tokens() {
@@ -834,6 +1261,7 @@ mod tests {
             Ok(maintenance::Check {
                 available: true,
                 detail: String::new(),
+                engine: None,
                 steps: vec![
                     step("helm", true, false),
                     step("github_cli_skills", true, false),
@@ -907,6 +1335,8 @@ mod tests {
                     status,
                     steps: Vec::new(),
                     detail: "test result".into(),
+                    engine: None,
+                    engine_tree: None,
                 }),
                 Ok(Vec::new()),
             );

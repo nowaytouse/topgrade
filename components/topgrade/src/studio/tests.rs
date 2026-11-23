@@ -14,7 +14,8 @@ fn studio_shared_lock_refuses_contention_and_linked_files() {
     let temp = tempfile::tempdir().unwrap();
     let state = temp.path().canonicalize().unwrap();
     let first = lock(&state).unwrap();
-    assert!(lock(&state).is_err());
+    let busy = lock(&state).unwrap_err();
+    assert!(busy.to_string().contains("maintenance operation is running"));
     // Parallel tests spawn processes. A fork can briefly inherit the descriptor
     // before close-on-exec, so explicitly unlock before asserting reacquisition.
     first.unlock().unwrap();
@@ -52,7 +53,8 @@ fn studio_pending_activation_blocks_admission() {
 #[test]
 fn studio_request_requires_private_directory_and_distinct_known_steps() {
     let temp = tempfile::tempdir().unwrap();
-    let dir = temp.path().canonicalize().unwrap();
+    let dir = temp.path().canonicalize().unwrap().join("run-42");
+    fs::create_dir(&dir).unwrap();
     fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
     let path = dir.join("request.json");
     let mut data = serde_json::json!({
@@ -64,13 +66,20 @@ fn studio_request_requires_private_directory_and_distinct_known_steps() {
     private_file(&path, &serde_json::to_vec(&data).unwrap());
     assert_eq!(request(&dir).unwrap().steps, [Step::GithubCliSkills, Step::Helm]);
 
-    data["steps"] = serde_json::json!(Step::ALL);
+    data["run_id"] = "another-run".into();
     fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
-    assert_eq!(request(&dir).unwrap().steps, Step::ALL);
+    assert!(request(&dir).is_err());
+    data["run_id"] = "run-42".into();
+
+    let routine: Vec<_> = Step::ALL.into_iter().filter(|step| !step.manual_llvm()).collect();
+    data["steps"] = serde_json::json!(routine);
+    fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+    assert_eq!(request(&dir).unwrap().steps, routine);
     for steps in [
         serde_json::json!(["helm", "helm"]),
         serde_json::json!(["helm", "github_cli_skills"]),
         serde_json::json!(["brew_formula"]),
+        serde_json::json!(["llvm_head"]),
         serde_json::json!(["unknown"]),
     ] {
         data["steps"] = steps;
@@ -84,16 +93,42 @@ fn studio_request_requires_private_directory_and_distinct_known_steps() {
 }
 
 #[test]
-fn studio_release_rejects_asset_drift_and_receipt_replacement() {
+fn studio_llvm_requires_an_exclusive_candidate_and_manual_entry() {
+    let temp = tempfile::tempdir().unwrap();
+    let dir = temp.path().canonicalize().unwrap().join("reviewed-llvm");
+    fs::create_dir(&dir).unwrap();
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let path = dir.join("request.json");
+    let mut data = serde_json::json!({
+        "schema_version": 1,
+        "run_id": "reviewed-llvm",
+        "steps": ["llvm_stable"],
+        "review_digest": "f".repeat(64),
+        "llvm_plan_digest": "a".repeat(64),
+    });
+    private_file(&path, &serde_json::to_vec(&data).unwrap());
+    assert_eq!(request(&dir).unwrap().steps, [Step::LlvmStable]);
+    for ids in [
+        &["llvm_head", "llvm_stable"][..],
+        &["helm", "llvm_stable"][..],
+        &["helm"][..],
+    ] {
+        data["steps"] = serde_json::json!(ids);
+        fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
+        assert!(request(&dir).is_err());
+    }
+    assert!(run_native_profile("llvm_stable", RunType::Dry).is_err());
+    assert!(run_native_profile("llvm_head", RunType::Dry).is_err());
+}
+
+#[test]
+fn studio_rolling_engine_rejects_asset_drift_and_receipt_replacement() {
     let temp = tempfile::tempdir().unwrap();
     let home = temp.path().canonicalize().unwrap();
-    let tree = "a".repeat(40);
-    let release = home.join(RELEASES).join(&tree);
-    let executable = release.join("bin/topgrade");
+    let executable = home.join(".local/bin/topgrade");
     fs::create_dir_all(executable.parent().unwrap()).unwrap();
     private_file(&executable, b"fixture engine");
-    let profile = release.join("profile-manifest.json");
-    private_file(&profile, b"fixture profile");
+    fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
 
     let mut assets = BTreeMap::new();
     for relative in REQUIRED_ASSETS {
@@ -102,30 +137,50 @@ fn studio_release_rejects_asset_drift_and_receipt_replacement() {
         private_file(&path, relative.as_bytes());
         assets.insert(relative, digest(&path));
     }
-    let receipt = release.join("studio-engine.json");
-    private_file(
-        &receipt,
-        &serde_json::to_vec(&serde_json::json!({
-            "schema_version": 1,
-            "studio_commit": "b".repeat(40),
-            "component_tree": tree,
-            "binary_sha256": digest(&executable),
-            "profile_sha256": digest(&profile),
-            "assets": assets,
-        }))
-        .unwrap(),
-    );
-    let reviewed = digest(&receipt);
-    verify_release(&home, &executable, &reviewed).unwrap();
+
+    let receipt = serde_json::json!({
+        "schema_version": 1,
+        "studio_commit": "b".repeat(40),
+        "component_tree": "a".repeat(40),
+        "binary_sha256": digest(&executable),
+        "profile_sha256": "c".repeat(64),
+        "profile_version": 1,
+        "assets": assets,
+    })
+    .to_string();
+    let receipt_fixture = home.join("receipt-fixture");
+    private_file(&receipt_fixture, receipt.as_bytes());
+    let reviewed = digest(&receipt_fixture);
+    let write_receipt = |value: &str| {
+        command(Path::new("/usr/bin/xattr"))
+            .args(["-w", "org.devenv-studio.topgrade-engine", value])
+            .arg(&executable)
+            .status_checked()
+            .unwrap();
+    };
+    write_receipt(&receipt);
+    verify_engine(&home, &executable, &reviewed).unwrap();
 
     let asset = REQUIRED_ASSETS[0];
     fs::write(home.join(asset), b"unexpected config").unwrap();
-    let error = verify_release(&home, &executable, &reviewed).err().unwrap();
+    let error = verify_engine(&home, &executable, &reviewed).err().unwrap();
     assert!(error.to_string().contains("Managed file changed"));
     fs::write(home.join(asset), asset).unwrap();
-    fs::write(&receipt, b"{}").unwrap();
-    let error = verify_release(&home, &executable, &reviewed).err().unwrap();
+
+    fs::write(&executable, b"unexpected binary").unwrap();
+    let error = verify_engine(&home, &executable, &reviewed).err().unwrap();
+    assert!(error.to_string().contains("Managed engine bytes changed"));
+    fs::write(&executable, b"fixture engine").unwrap();
+
+    write_receipt("{}");
+    let error = verify_engine(&home, &executable, &reviewed).err().unwrap();
     assert!(error.to_string().contains("Reviewed engine receipt has changed"));
+
+    write_receipt(&receipt);
+    let other = home.join("other");
+    fs::rename(&executable, &other).unwrap();
+    symlink(&other, &executable).unwrap();
+    assert!(verify_engine(&home, &executable, &reviewed).is_err());
 }
 
 #[test]
@@ -158,7 +213,7 @@ fn studio_clean_child_exit_clears_marker_but_signal_retains_it() {
 fn studio_inventory_uses_topgrade_step_ids_and_only_controls_reviewed_operations() {
     use clap::ValueEnum;
     let rows = inventory::entries();
-    assert_eq!(rows.len(), crate::step::Step::value_variants().len() + 2);
+    assert_eq!(rows.len(), crate::step::Step::value_variants().len() + 4);
     assert!(rows.windows(2).all(|pair| pair[0].id < pair[1].id));
     let ids: Vec<_> = rows
         .iter()

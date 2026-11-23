@@ -19,7 +19,7 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::LazyLock;
 use std::{fs, io::Write};
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
-use tempfile::tempfile_in;
+use tempfile::{tempdir, tempfile_in};
 use tracing::{debug, error, warn};
 
 use crate::HOME_DIR;
@@ -37,9 +37,12 @@ use crate::utils::{
     PathExt, check_is_python_2_or_shim, is_installed_via_homebrew, require, require_one, require_option, which,
 };
 use crate::{
-    error::{DryRun, SkipStep, StepFailed},
+    error::{DryRun, PartialStep, SkipStep, StepFailed, TopgradeError},
     terminal::print_warning,
 };
+
+#[cfg(target_os = "macos")]
+mod cursor_update;
 
 #[cfg(target_os = "linux")]
 pub static IS_WSL: LazyLock<bool> = LazyLock::new(|| {
@@ -456,44 +459,10 @@ pub fn run_krew_upgrade(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(krew).args(["upgrade"]).status_checked()
 }
 
+mod gcloud;
+
 pub fn run_gcloud_components_update(ctx: &ExecutionContext) -> Result<()> {
-    let gcloud = require("gcloud")?;
-
-    if gcloud.starts_with("/snap") {
-        return Ok(());
-    }
-
-    print_separator("gcloud");
-
-    let output = ctx
-        .execute(&gcloud)
-        .args(["components", "update", "--quiet"])
-        .output()?;
-
-    let output = match output {
-        ExecutorOutput::Wet(wet) => wet,
-        ExecutorOutput::Dry => return Ok(()),
-    };
-
-    // When `gcloud` is installed via `apt`, the components update via `apt` as well
-    let stderr = String::from_utf8(output.stderr)?;
-    if stderr.contains("You cannot perform this action because the Google Cloud CLI component manager")
-        && stderr.contains("is disabled for this installation")
-    {
-        return Err(
-            SkipStep("The Google Cloud CLI component manager is disabled for this installation".to_string()).into(),
-        );
-    }
-
-    // Flush captured output
-    std::io::stdout().write_all(&output.stdout)?;
-    std::io::stderr().write_all(stderr.as_bytes())?;
-
-    if !output.status.success() {
-        bail!("gcloud component update failed");
-    }
-
-    Ok(())
+    gcloud::update(ctx.run_type())
 }
 
 pub fn run_jetpack(ctx: &ExecutionContext) -> Result<()> {
@@ -882,7 +851,8 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
 
     print_separator(variant.display_name());
 
-    ctx.execute(bin)
+    let mut command = ctx.execute(bin);
+    command
         .args_if_some(
             // If the variant supports profiles and we have configured use of a profile
             if variant.supports_profiles() {
@@ -893,8 +863,16 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
             // Add the profile argument
             |profile| ["--profile", profile],
         )
-        .arg("--update-extensions")
-        .status_checked()?;
+        .arg("--update-extensions");
+    #[cfg(target_os = "macos")]
+    if matches!(variant, VSCodeVariant::Cursor) {
+        cursor_update::run(&mut command, std::time::Duration::from_secs(360))
+            .inspect_err(|error| eprintln!("Cursor extensions: {error:#}"))?;
+    } else {
+        command.status_checked()?;
+    }
+    #[cfg(not(target_os = "macos"))]
+    command.status_checked()?;
 
     if !ctx.config().vscode_cleanup_obsolete_extensions() {
         return Ok(());
@@ -1518,7 +1496,7 @@ pub fn run_stack_update(ctx: &ExecutionContext) -> Result<()> {
     }
 
     let stack = require("stack")?;
-    print_separator("stack");
+    print_separator("Stack");
 
     ctx.execute(stack).arg("upgrade").status_checked()
 }
@@ -1620,6 +1598,9 @@ pub fn run_myrepos_update(ctx: &ExecutionContext) -> Result<()> {
 pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> Result<()> {
     print_separator(name);
 
+    if command == "@studio:gcloud_verified" {
+        return run_gcloud_components_update(ctx);
+    }
     if let Some(id) = command.strip_prefix("@studio:") {
         #[cfg(target_os = "macos")]
         return crate::studio::run_native_profile(id, ctx.run_type());
@@ -2015,7 +1996,221 @@ fn update_github_cli_skills(run_type: RunType, gh: &Path, updater: Option<&Path>
             .status_checked();
     }
 
-    run_type.execute(gh).args(["skill", "update", "--all"]).status_checked()
+    if run_type.dry() {
+        return run_type.execute(gh).args(["skill", "update", "--all"]).status_checked();
+    }
+
+    // JSON describes GitHub tracking, not ownership by another installer. Do not
+    // infer a repository or inject metadata into copies managed by another tool.
+    let ExecutorOutput::Wet(inventory) = run_type
+        .execute(gh)
+        .args(["skill", "list", "--json", "sourceURL,pinned"])
+        .output()?
+    else {
+        return Ok(());
+    };
+    std::io::stderr().lock().write_all(&inventory.stderr)?;
+    if !inventory.status.success() {
+        std::io::stdout().lock().write_all(&inventory.stdout)?;
+        return Err(github_cli_skills_process_error(&inventory, "gh skill list"));
+    }
+    let skills: Vec<GithubCliSkillTracking> = serde_json::from_slice(&inventory.stdout)
+        .wrap_err("Could not verify GitHub CLI skill tracking from JSON; no skills were updated")?;
+    let (untracked, tracked) = skills
+        .iter()
+        .filter(|skill| !skill.pinned)
+        .fold((0, 0), |(missing, tracked), skill| {
+            if skill.source_url.trim().is_empty() {
+                (missing + 1, tracked)
+            } else {
+                (missing, tracked + 1)
+            }
+        });
+    let inventory_warnings = github_cli_skills_warning_count(&inventory.stderr);
+    if tracked == 0 {
+        verify_github_cli_skills_coverage(untracked, inventory_warnings)?;
+        println!("No unpinned GitHub-tracked skills to update.");
+        return Ok(());
+    }
+
+    let ExecutorOutput::Wet(output) = run_type.execute(gh).args(["skill", "update", "--all"]).output()? else {
+        return Ok(());
+    };
+    std::io::stdout().lock().write_all(&output.stdout)?;
+    std::io::stderr().lock().write_all(&output.stderr)?;
+    verify_github_cli_skills_output(&output, untracked, inventory_warnings)
+}
+
+#[derive(Deserialize)]
+struct GithubCliSkillTracking {
+    #[serde(rename = "sourceURL")]
+    source_url: String,
+    pinned: bool,
+}
+
+fn github_cli_skills_process_error(output: &std::process::Output, command: &str) -> color_eyre::eyre::Report {
+    TopgradeError::ProcessFailedWithOutput(
+        command.into(),
+        output.status,
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    )
+    .into()
+}
+
+fn github_cli_skills_warning_count(output: &[u8]) -> usize {
+    static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI regex"));
+    let plain = ANSI.replace_all(output, &b""[..]);
+    String::from_utf8_lossy(&plain)
+        .lines()
+        .filter(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            line.contains("has no github metadata")
+                || line.starts_with("skipping ")
+                || line.starts_with(['!', '⚠', '✗', '✘'])
+                || line.starts_with("warning:")
+                || line.starts_with("error:")
+        })
+        .count()
+}
+
+fn verify_github_cli_skills_output(
+    output: &std::process::Output,
+    untracked: usize,
+    inventory_warnings: usize,
+) -> Result<()> {
+    // A real process failure must remain a failure, even if it also printed
+    // metadata warnings or an optimistic "up to date" message.
+    if !output.status.success() {
+        return Err(github_cli_skills_process_error(output, "gh skill update --all"));
+    }
+    let warnings = inventory_warnings
+        + github_cli_skills_warning_count(&output.stdout)
+        + github_cli_skills_warning_count(&output.stderr);
+    verify_github_cli_skills_coverage(untracked, warnings)
+}
+
+fn verify_github_cli_skills_coverage(untracked: usize, warnings: usize) -> Result<()> {
+    if untracked > 0 || warnings > 0 {
+        return Err(PartialStep(format!(
+            "GitHub CLI skills update is incomplete: {untracked} unpinned skill(s) without GitHub metadata remain unverified; \
+             {warnings} warning line(s) were reported."
+        ))
+        .into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod github_cli_skills_output_tests {
+    use super::{GithubCliSkillTracking, update_github_cli_skills, verify_github_cli_skills_output};
+    use crate::error::{PartialStep, TopgradeError};
+    use crate::execution_context::RunType;
+    use std::path::Path;
+    use std::process::{ExitStatus, Output};
+
+    fn output(code: u32, stdout: &str, stderr: &str) -> Output {
+        #[cfg(unix)]
+        let status = {
+            use std::os::unix::process::ExitStatusExt;
+            ExitStatus::from_raw((code as i32) << 8)
+        };
+        #[cfg(windows)]
+        let status = {
+            use std::os::windows::process::ExitStatusExt;
+            ExitStatus::from_raw(code)
+        };
+        Output {
+            status,
+            stdout: stdout.as_bytes().to_vec(),
+            stderr: stderr.as_bytes().to_vec(),
+        }
+    }
+
+    #[test]
+    fn missing_metadata_and_up_to_date_are_partial_despite_exit_zero() {
+        let output = output(
+            0,
+            "",
+            "\u{1b}[33m!\u{1b}[0m example has no GitHub metadata\nAll skills are up to date.\n",
+        );
+        let error = verify_github_cli_skills_output(&output, 56, 0).unwrap_err();
+        assert!(error.downcast_ref::<PartialStep>().is_some());
+        assert!(error.to_string().contains("56 unpinned skill(s)"));
+        assert!(error.to_string().contains("1 warning line(s)"));
+    }
+
+    #[test]
+    fn json_tracking_gaps_are_partial_even_without_a_text_warning() {
+        let skills: Vec<GithubCliSkillTracking> =
+            serde_json::from_str(r#"[{"sourceURL":"","pinned":false},{"sourceURL":"","pinned":true}]"#).unwrap();
+        let untracked = skills
+            .iter()
+            .filter(|skill| !skill.pinned && skill.source_url.trim().is_empty())
+            .count();
+        assert_eq!(untracked, 1);
+        assert!(
+            verify_github_cli_skills_output(&output(0, "", "All skills are up to date.\n"), untracked, 0)
+                .unwrap_err()
+                .downcast_ref::<PartialStep>()
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn skipping_or_inventory_warning_prevents_clean_success() {
+        for (stderr, inventory_warnings) in [("! Skipping example: could not resolve source\n", 0), ("", 1)] {
+            assert!(
+                verify_github_cli_skills_output(
+                    &output(0, "All skills are up to date.\n", stderr),
+                    0,
+                    inventory_warnings
+                )
+                .unwrap_err()
+                .downcast_ref::<PartialStep>()
+                .is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn native_nonzero_preserves_failure_and_diagnostics() {
+        let error = verify_github_cli_skills_output(&output(23, "partial progress\n", "! metadata warning\n"), 56, 0)
+            .unwrap_err();
+        match error.downcast_ref::<TopgradeError>().unwrap() {
+            TopgradeError::ProcessFailedWithOutput(command, status, diagnostics) => {
+                assert_eq!(command, "gh skill update --all");
+                assert_eq!(status.code(), Some(23));
+                assert!(diagnostics.contains("partial progress"));
+                assert!(diagnostics.contains("metadata warning"));
+            }
+            other => panic!("Unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn clean_success_and_intentional_pins_remain_successful() {
+        for text in [
+            "All skills are up to date.\n",
+            "Updated example\n",
+            "Updated my-skipping-helper\n",
+            "⊘ example is pinned to v1 (skipped)\nAll skills are up to date.\n",
+        ] {
+            verify_github_cli_skills_output(&output(0, "", text), 0, 0).unwrap();
+        }
+    }
+
+    #[test]
+    fn dry_run_never_starts_a_native_command_or_updater() {
+        let missing_gh = Path::new("nonexistent-gh-skill-test-command");
+        let missing_updater = Path::new("nonexistent-gh-skill-test-updater");
+        for updater in [None, Some(missing_updater)] {
+            update_github_cli_skills(RunType::Dry, missing_gh, updater).unwrap();
+        }
+    }
 }
 
 pub fn update_julia_packages(ctx: &ExecutionContext) -> Result<()> {
@@ -2112,9 +2307,62 @@ mod helm_tests {
 
     #[test]
     fn github_cli_native_skills_update_keeps_all_arguments() {
-        let (_dir, gh, calls) =
-            fake_helm(r#"test "$#" = 3 && test "$1" = skill && test "$2" = update && test "$3" = --all || exit 99"#);
+        let (_dir, gh, calls) = fake_helm(
+            r#"test "$1" = skill || exit 99
+case "$2" in
+list)
+  test "$#" = 4 && test "$3" = --json && test "$4" = sourceURL,pinned || exit 99
+  printf '[{"sourceURL":"https://github.com/example/skills","pinned":false}]\n'
+  ;;
+update)
+  test "$#" = 3 && test "$3" = --all || exit 99
+  printf 'All skills are up to date.\n' >&2
+  ;;
+*) exit 99 ;;
+esac"#,
+        );
         update_github_cli_skills(RunType::Wet, &gh, None).unwrap();
+        assert_eq!(call_count(&calls), 2);
+    }
+
+    #[test]
+    fn github_cli_skills_skips_native_update_when_no_tracked_skill_is_eligible() {
+        for (inventory, partial) in [
+            (r#"[]"#, false),
+            (
+                r#"[{"sourceURL":"https://github.com/example/skills","pinned":true}]"#,
+                false,
+            ),
+            (r#"[{"sourceURL":"","pinned":false}]"#, true),
+        ] {
+            let script = format!("test \"$2\" = list || exit 99\nprintf '%s\\n' '{inventory}'");
+            let (_dir, gh, calls) = fake_helm(&script);
+            let result = update_github_cli_skills(RunType::Wet, &gh, None);
+            if partial {
+                assert!(
+                    result
+                        .unwrap_err()
+                        .downcast_ref::<crate::error::PartialStep>()
+                        .is_some()
+                );
+            } else {
+                result.unwrap();
+            }
+            assert_eq!(call_count(&calls), 1);
+        }
+    }
+
+    #[test]
+    fn github_cli_skills_inventory_failure_does_not_start_an_update() {
+        let (_dir, gh, calls) = fake_helm("echo 'inventory unavailable' >&2\nexit 23");
+        let error = update_github_cli_skills(RunType::Wet, &gh, None).unwrap_err();
+        match error.downcast_ref::<TopgradeError>().unwrap() {
+            TopgradeError::ProcessFailedWithOutput(_, status, diagnostics) => {
+                assert_eq!(status.code(), Some(23));
+                assert!(diagnostics.contains("inventory unavailable"));
+            }
+            other => panic!("Unexpected error: {other:?}"),
+        }
         assert_eq!(call_count(&calls), 1);
     }
 
@@ -2267,6 +2515,12 @@ pub fn run_freshclam(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator(t!("Update ClamAV Database (FreshClam)"));
 
+    #[cfg(windows)]
+    if ctx.config().clamav_user_config() {
+        let config = freshclam_user_config_arg(env::var_os("LOCALAPPDATA").map(PathBuf::from))?;
+        return ctx.execute(&freshclam).arg(config).status_checked();
+    }
+
     let output = ctx.execute(&freshclam).output()?;
     let output = match output {
         ExecutorOutput::Wet(output) => output,
@@ -2294,6 +2548,77 @@ pub fn run_freshclam(ctx: &ExecutionContext) -> Result<()> {
             )))
         }
     }
+}
+
+#[cfg(any(windows, test))]
+fn freshclam_user_config_arg(local_app_data: Option<PathBuf>) -> Result<OsString> {
+    let local_app_data = local_app_data
+        .filter(|path| path.is_absolute())
+        .ok_or_eyre("ClamAV user configuration requires an absolute LOCALAPPDATA")?;
+    let directory = local_app_data.join("ClamAV");
+    let config = directory.join("freshclam.conf");
+    for (path, is_directory) in [(&directory, true), (&config, false)] {
+        let metadata = fs::symlink_metadata(path).wrap_err("Could not inspect the per-user FreshClam configuration")?;
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt as _;
+            const REPARSE_POINT: u32 = 0x400;
+            if metadata.file_attributes() & REPARSE_POINT != 0 {
+                bail!("The ClamAV directory and FreshClam configuration must not be reparse points");
+            }
+        }
+        let regular = if is_directory {
+            metadata.is_dir()
+        } else {
+            metadata.is_file()
+        };
+        if !regular {
+            bail!("Expected a regular ClamAV directory and FreshClam configuration file");
+        }
+    }
+    let mut arg = OsString::from("--config-file=");
+    arg.push(config);
+    Ok(arg)
+}
+
+#[test]
+fn freshclam_user_config_validates_the_file_and_keeps_spaces_in_one_arg() -> Result<()> {
+    let local_app_data = tempfile::Builder::new().prefix("synthetic local data ").tempdir()?;
+    let path = local_app_data.path().to_path_buf();
+    let directory = path.join("ClamAV");
+    let config = directory.join("freshclam.conf");
+    assert!(freshclam_user_config_arg(None).is_err());
+    assert!(freshclam_user_config_arg(Some(PathBuf::from("relative"))).is_err());
+    assert!(freshclam_user_config_arg(Some(path.clone())).is_err());
+    fs::create_dir_all(&config)?;
+    assert!(freshclam_user_config_arg(Some(path.clone())).is_err());
+    fs::remove_dir(&config)?;
+    fs::write(&config, "# Synthetic test configuration\n")?;
+    let mut expected = OsString::from("--config-file=");
+    expected.push(config);
+    assert_eq!(freshclam_user_config_arg(Some(path))?, expected);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[test]
+fn freshclam_user_config_rejects_linked_directory_and_file() -> Result<()> {
+    use std::os::unix::fs::symlink;
+
+    let home = tempdir()?;
+    let path = home.path();
+    let directory = path.join("ClamAV");
+    let target = path.join("fixture");
+    fs::create_dir(&target)?;
+    fs::write(target.join("freshclam.conf"), "# Synthetic test configuration\n")?;
+    symlink(&target, &directory)?;
+    assert!(freshclam_user_config_arg(Some(path.to_path_buf())).is_err());
+
+    fs::remove_file(&directory)?;
+    fs::create_dir(&directory)?;
+    symlink(target.join("freshclam.conf"), directory.join("freshclam.conf"))?;
+    assert!(freshclam_user_config_arg(Some(path.to_path_buf())).is_err());
+    Ok(())
 }
 
 /// Involve `pio upgrade` to update PlatformIO core.
@@ -2940,6 +3265,8 @@ pub fn run_claude_code(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(&claude).arg("update").status_checked()
 }
 
+mod claude_marketplace;
+
 pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
     #[derive(Deserialize)]
     #[serde(rename_all = "camelCase")]
@@ -2959,10 +3286,6 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("Claude Code Plugins");
 
-    ctx.execute(&claude)
-        .args(["plugin", "marketplace", "update"])
-        .status_checked()?;
-
     let output = ctx
         .execute(&claude)
         .args(["plugin", "marketplace", "list", "--json"])
@@ -2974,12 +3297,23 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
         )
     })?;
     let marketplaces: HashSet<String> = marketplaces.into_iter().map(|m| m.name).collect();
+    claude_marketplace::refresh(ctx, &claude, &marketplaces)?;
 
-    let output = ctx
-        .execute(&claude)
+    // The list was reported cut at 64 KiB when read from a pipe, so it goes through a file:
+    // https://github.com/topgrade-rs/topgrade/pull/2062#issuecomment-4703754240
+    let temp_dir = tempdir().context("Failed to create temp dir for `claude plugin list`")?;
+    let json_path = temp_dir.path().join("plugins.json");
+    let json_file = fs::File::create(&json_path).context("Failed to create temp file for `claude plugin list`")?;
+
+    ctx.execute(&claude)
         .args(["plugin", "list", "--json"])
-        .output_checked_utf8()?;
-    let plugins: Vec<ClaudePlugin> = serde_json::from_str(&output.stdout).wrap_err_with(|| {
+        .stdout(json_file)
+        .output_checked()?;
+
+    let plugins: Vec<ClaudePlugin> = serde_json::from_reader(std::io::BufReader::new(
+        fs::File::open(&json_path).context("Failed to read `claude plugin list --json` output")?,
+    ))
+    .wrap_err_with(|| {
         output_changed_message!(
             "claude plugin list --json",
             "json output is invalid or does not match expected structure"
@@ -3455,11 +3789,19 @@ pub fn run_lucidlink(ctx: &ExecutionContext) -> Result<()> {
     sudo.execute(ctx, &lucidlink)?.arg("update").status_checked()
 }
 
+#[cfg(any(target_os = "windows", target_os = "macos"))]
 pub fn run_tailscale(ctx: &ExecutionContext) -> Result<()> {
     let tailscale = require("tailscale")?;
+
+    if tailscale.starts_with("/opt/homebrew/") {
+        return Err(SkipStep("Tailscale is installed via homebrew".to_string()).into());
+    }
 
     print_separator("Tailscale");
 
     let sudo = ctx.require_sudo()?;
-    sudo.execute(ctx, &tailscale)?.arg("update").status_checked()
+    sudo.execute(ctx, &tailscale)?
+        .arg("update")
+        .arg_if(ctx.config().yes(Step::Tailscale), "--yes")
+        .status_checked()
 }

@@ -7,6 +7,34 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- *(macos-headsync)* Update official Homebrew LLVM in its installed stable series before dependent formulae, and update the separately installed LLVM preview from upstream main by default.
+- *(vim)* Add opt-in `vim.show_output` for successful Vim/Neovim plugin upgrade output, following upstream [#2415](https://github.com/topgrade-rs/topgrade/pull/2415).
+
+### Fixed
+- *(cli)* Keep explicit `--only` runs scoped to their selected steps and skip global pre/post hooks.
+- *(macos-headsync)* Adapt llama.cpp UI fetches to the old and current source layouts; transact ggml/llama.cpp provider upgrades, activate exact full-revision kegs, verify executable links, and restore the prior matched pair on failure.
+- *(tourbox)* Verify the installed signed application against the authenticated installer payload, preserve separate release and bundle versions, and avoid reinstalling identical content.
+- *(windows)* Preserve nested Scoop PowerShell failures and verify unresolved packages after updates, respecting held packages and dry runs.
+- *(winget)* Verify remaining candidates separately for each implicit source instead of treating a zero aggregate exit status as complete coverage.
+- *(wsl)* On an HTTP 403/429 rejection, allow the exact Microsoft.WSL stable package from WinGet as a verified fallback; preserve the prerelease channel and unrelated errors.
+- *(github-cli-skills)* Report untracked skills and native warnings as incomplete, preserve native failures, and leave other installers' metadata and ownership unchanged.
+
+## [17.16.0](https://github.com/topgrade-rs/topgrade/compare/v17.15.0...v17.16.0) - 2026-11-09
+
+### Added
+- *(linux)* add Omarchy support ([#2494](https://github.com/topgrade-rs/topgrade/pull/2494))
+- *(microsoft_store)* add support for the `store` CLI ([#2497](https://github.com/topgrade-rs/topgrade/pull/2497))
+- *(pre_sudo)* run pre_sudo before self-update ([#2492](https://github.com/topgrade-rs/topgrade/pull/2492))
+- *(tailscale)* pass --yes when assume_yes is set ([#2489](https://github.com/topgrade-rs/topgrade/pull/2489))
+
+### Fixed
+- *(sdkman)* source the init script instead of relying on .bashrc ([#2482](https://github.com/topgrade-rs/topgrade/pull/2482))
+- *(tailscale)* don't update when installed via homebrew ([#2504](https://github.com/topgrade-rs/topgrade/pull/2504))
+- *(tailscale)* gate Tailscale step to Windows and macOS ([#2500](https://github.com/topgrade-rs/topgrade/pull/2500))
+- *(waydroid)* skip when Waydroid is not initialized ([#2484](https://github.com/topgrade-rs/topgrade/pull/2484))
+- *(claude-code)* don't fail with EOF on long output ([#2062](https://github.com/topgrade-rs/topgrade/pull/2062))
+
 ## [17.15.0](https://github.com/topgrade-rs/topgrade/compare/v17.14.1...v17.15.0) - 2026-11-03
 
 ### Added

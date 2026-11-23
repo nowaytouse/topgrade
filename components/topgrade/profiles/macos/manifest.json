@@ -2,6 +2,20 @@
   "version": 1,
   "files": [
     {
+      "source": "bin/topgrade-project-indexes.py",
+      "destination": ".local/bin/topgrade-project-indexes.py",
+      "sha256": "943b2373c8633fad41cb491006c320d7bce082daa190cf8a344a797696ed1184",
+      "mode": 448,
+      "adoptSha256": null
+    },
+    {
+      "source": "config/topgrade.d/96-project-indexes.toml",
+      "destination": ".config/topgrade.d/96-project-indexes.toml",
+      "sha256": "8c1b44180c72e81423dd6ab14ab69e8b4ebcb1adc7e0a025a74ac6324f471090",
+      "mode": 384,
+      "adoptSha256": null
+    },
+    {
       "source": "bin/brew-headsync-upgrade",
       "destination": ".local/bin/brew-headsync-upgrade",
       "sha256": "c5230c5189cf1ae7d07af78278491986223e0c8113f65b83711415bac9f02e75",
@@ -60,7 +74,7 @@
     {
       "source": "bin/topgrade-gcloud-verified",
       "destination": ".local/bin/topgrade-gcloud-verified",
-      "sha256": "37c0b0e084430c106b23164b9438550299d5fa96735ff2f61aee8e8fc8e057b9",
+      "sha256": "a74b06ffe65bcb311a36dfc8644b39f58f6fdb8c78de38a29a6dff53d158aba6",
       "mode": 493,
       "adoptSha256": "37c0b0e084430c106b23164b9438550299d5fa96735ff2f61aee8e8fc8e057b9"
     },
@@ -81,9 +95,9 @@
     {
       "source": "bin/topgrade-rustup-headsync",
       "destination": ".local/bin/topgrade-rustup-headsync",
-      "sha256": "0d6d18642ee48225c9eccf1e89d4da96672535beb0f4b76a80069f538557dc73",
+      "sha256": "264be488184e992257d05995551e1e0114ca0334b86e84ae4ae86716e41c6a5f",
       "mode": 448,
-      "adoptSha256": "80187478567b1625e1be033feee1c9278118e3b2c8f5afad785ff52fa0b24bec"
+      "adoptSha256": "400cee00234e0b99edd84a508271e8628bec819d4b11880991efb1e85ae70ea5"
     },
     {
       "source": "bin/topgrade-select-xcode-beta",
@@ -123,7 +137,7 @@
     {
       "source": "bin/update-preview-extras",
       "destination": ".local/bin/update-preview-extras",
-      "sha256": "00f155e85068950647bacd2c433a7ccb02d0c11a560c1a7cdc8a0168c5e14c9f",
+      "sha256": "4232a3e3caef1ad3463740d6494bbeb4ebf002a62199b584df51161419e4a265",
       "mode": 493,
       "adoptSha256": "e27b460400caadb23c22f971ee5edea4ac3f73cfe7870c4c228c3b3ac1cfaff4"
     },
@@ -158,14 +172,14 @@
     {
       "source": "bin/update-xcode-beta",
       "destination": ".local/bin/update-xcode-beta",
-      "sha256": "00706c2ee6f07699cc4418d30f13993cc32f89c26f03a820440e6f962f226800",
+      "sha256": "c43a23b46842273952f764aadf816db2d3aad58e4175fe75df8c67a510a807bc",
       "mode": 493,
       "adoptSha256": "34728fe08efbd145e203b16c1c6b0396cb5104e75de04d308bdef67985a0a1f8"
     },
     {
       "source": "libexec/preview-apps/update-preview-apps.py",
       "destination": ".local/libexec/preview-apps/update-preview-apps.py",
-      "sha256": "cfbada38b02d35de79763ed6722a46086a55e8bb1483e7416d8291e233891e21",
+      "sha256": "ecaecbc1eac3c14a5009860e53c51cc1945e5523b136e3835efda1b4085cad44",
       "mode": 493,
       "adoptSha256": "3c3ca0be6f31e5a442f4403e0c255e2f65f37cf723a2771bfaeb79857213a2ef"
     },
@@ -214,7 +228,7 @@
     {
       "source": "config/topgrade.toml",
       "destination": ".config/topgrade.toml",
-      "sha256": "b3ea9e9bea173e4fc1fd4258a6c84aa5b746c2cd686bb6864e721a997c4d496c",
+      "sha256": "a65fb376440460950340c1198dc3f00a38df4ad4719c64b4e1adb6f73356e045",
       "mode": 384,
       "adoptSha256": "27bdb0f36bd9172ac626e2f96ca19051e6327206e6e13fd734513262608d58ba"
     },

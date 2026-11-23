@@ -1,8 +1,10 @@
 //! Bounded capture of both pipes. No shell, downloaded script or inherited stdin.
 use anyhow::{Context, Result, ensure};
+#[cfg(any(windows, target_os = "macos"))]
+use std::path::Path;
 use std::{
     io::Read,
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Stdio},
     sync::{
         Arc,
@@ -301,18 +303,17 @@ fn capture(mut reader: impl Read) -> Result<Vec<u8>> {
     Ok(bytes)
 }
 fn decode(bytes: Vec<u8>) -> String {
-    if bytes.starts_with(&[0xff, 0xfe]) || (bytes.len() > 3 && bytes[1] == 0 && bytes[3] == 0) {
-        String::from_utf16_lossy(
-            &bytes
-                .as_chunks::<2>()
-                .0
-                .iter()
-                .map(|b| u16::from_le_bytes([b[0], b[1]]))
-                .filter(|&n| n != 0xfeff)
-                .collect::<Vec<_>>(),
-        )
+    const UTF16_LE_BOM: &[u8] = &[0xff, 0xfe];
+    if bytes.starts_with(UTF16_LE_BOM) || (bytes.len() > 3 && bytes[1] == 0 && bytes[3] == 0) {
+        let bytes = bytes.trim_prefix(UTF16_LE_BOM);
+        let (words, trailing) = bytes.as_chunks::<2>();
+        char::decode_utf16(words.iter().copied().map(u16::from_le_bytes))
+            .map(|character| character.unwrap_or(char::REPLACEMENT_CHARACTER))
+            .chain((!trailing.is_empty()).then_some(char::REPLACEMENT_CHARACTER))
+            .collect()
     } else {
-        String::from_utf8_lossy(&bytes).into_owned()
+        String::from_utf8(bytes)
+            .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
     }
 }
 pub(crate) fn run_bounded(
@@ -357,7 +358,7 @@ pub(crate) fn run_inventory(
 ) -> Result<Output> {
     run_configured(invocation, cancel, timeout, configure_inventory)
 }
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_toolchain(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
@@ -411,7 +412,7 @@ pub(crate) fn run_mise(
             .env("NO_COLOR", "1");
     })
 }
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_python_tools(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
@@ -494,6 +495,7 @@ pub(crate) fn run_git_tools(
     })
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_git_config(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
@@ -546,7 +548,7 @@ fn configure_python_inventory(command: &mut Command) {
     configure_python_tools(command);
     command.env("UV_OFFLINE", "1");
 }
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(any(windows, target_os = "macos"))]
 pub(crate) fn run_python_inventory(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
@@ -571,9 +573,9 @@ fn configure_inventory(command: &mut Command) {
         .env("UV_OFFLINE", "1")
         .env("UV_PYTHON_DOWNLOADS", "never");
 }
-fn run_configured(
+pub(crate) fn run_configured(
     invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
+    cancel: &AtomicBool,
     timeout: Duration,
     configure: impl FnOnce(&mut Command),
 ) -> Result<Output> {
@@ -953,7 +955,11 @@ mod tests {
                 .get_envs()
                 .map(|(k, v)| {
                     (
-                        k.to_string_lossy().into_owned(),
+                        if cfg!(windows) {
+                            k.to_string_lossy().to_ascii_uppercase()
+                        } else {
+                            k.to_string_lossy().into_owned()
+                        },
                         v.map(|v| v.to_string_lossy().into_owned()),
                     )
                 })
@@ -963,7 +969,13 @@ mod tests {
                 values["CARGO_HTTP_PROXY"].as_deref(),
                 Some(profile.proxy_url.as_str())
             );
-            assert_eq!(values["http_proxy"], values["HTTPS_PROXY"]);
+            // Windows command environments merge differently cased names.
+            let http_key = if cfg!(windows) {
+                "HTTP_PROXY"
+            } else {
+                "http_proxy"
+            };
+            assert_eq!(values[http_key], values["HTTPS_PROXY"]);
             assert_eq!(
                 values["NO_PROXY"].as_deref(),
                 Some(if mode == ProxyMode::Direct { "*" } else { "" })
@@ -1266,6 +1278,23 @@ mod tests {
             ),
             "State : Enabled"
         );
+    }
+
+    #[test]
+    fn utf16_decode_strips_only_the_initial_bom_and_reports_incomplete_units() {
+        let mut bytes: Vec<_> = [0xfeff, b'A' as u16, 0xfeff, 0xd800, b'B' as u16]
+            .into_iter()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        bytes.push(0x42);
+
+        assert_eq!(decode(bytes), "A\u{feff}\u{fffd}B\u{fffd}");
+    }
+
+    #[test]
+    fn utf8_decode_handles_valid_text_and_malformed_bytes() {
+        assert_eq!(decode("部署完成".as_bytes().to_vec()), "部署完成");
+        assert_eq!(decode(b"status: \xff".to_vec()), "status: \u{fffd}");
     }
 
     #[test]
