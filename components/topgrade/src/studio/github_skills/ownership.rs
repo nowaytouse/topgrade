@@ -231,10 +231,13 @@ fn cursor_equivalent(native: &Path, shared: &Path, name: &str) -> Result<bool> {
         && name_matches(native, name)?)
 }
 
+pub(in crate::studio) const GROK_LEAN_CTX_HOST: &str = ".grok/skills/lean-ctx";
+
 pub(in crate::studio) const LEAN_CTX_HOSTS: &[&str] = &[
     ".cursor/skills/lean-ctx",
     ".copilot/skills/lean-ctx",
     ".config/opencode/skills/lean-ctx",
+    GROK_LEAN_CTX_HOST,
 ];
 
 pub(in crate::studio) fn lean_ctx_mirror_path(home: &Path, path: &Path) -> bool {

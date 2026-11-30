@@ -1,6 +1,8 @@
 //! Adopt only verified legacy host copies. Later NPX updates switch all hosts by updating the owner once.
 use super::*;
-use crate::studio::github_skills::ownership::{LEAN_CTX_HOSTS, lean_ctx_link, lean_ctx_owner, name_matches};
+use crate::studio::github_skills::ownership::{
+    GROK_LEAN_CTX_HOST, LEAN_CTX_HOSTS, lean_ctx_link, lean_ctx_owner, name_matches,
+};
 
 const OWNER: &str = ".agents/skills/lean-ctx";
 
@@ -82,6 +84,17 @@ fn verify_tree(root: &Path, expected: &str) -> Result<cursor::Tree> {
     Ok(files)
 }
 
+fn verify_grok_projection(owner: &cursor::Tree, host: &Path) -> Result<cursor::Tree> {
+    let skill = Path::new("SKILL.md");
+    let expected = owner.get(skill).context("Verified LeanCTX owner lacks SKILL.md")?;
+    let actual = cursor::tree(host)?;
+    ensure!(
+        actual.len() == 1 && actual.get(skill) == Some(expected),
+        "Grok LeanCTX skill is not an exact single-file projection of its canonical owner"
+    );
+    Ok(actual)
+}
+
 fn hosts(home: &Path) -> Result<Vec<PathBuf>> {
     let mut hosts = Vec::new();
     for relative in LEAN_CTX_HOSTS {
@@ -104,7 +117,7 @@ pub(super) fn audit(home: &Path, entry: &Value) -> Result<Vec<PathBuf>> {
         let expected = locked_hash(entry).context("Unverified or pinned LeanCTX owner in the global skill lock")?;
         let owner = directory(home, Path::new(OWNER), false)?;
         ensure!(name_matches(&owner, "lean-ctx")?, "Invalid LeanCTX owner identity");
-        verify_tree(&owner, expected)?;
+        let owner_files = verify_tree(&owner, expected)?;
         for host in &hosts {
             if fs::symlink_metadata(host)?.is_symlink() {
                 ensure!(
@@ -112,6 +125,8 @@ pub(super) fn audit(home: &Path, entry: &Value) -> Result<Vec<PathBuf>> {
                     "Unexpected LeanCTX host link: {}",
                     host.display()
                 );
+            } else if host == &home.join(GROK_LEAN_CTX_HOST) {
+                verify_grok_projection(&owner_files, host)?;
             } else {
                 verify_tree(host, expected)?;
             }
@@ -128,7 +143,12 @@ pub(super) fn prepare(home: &Path, entry: &Value) -> Result<Vec<PathBuf>> {
         if fs::symlink_metadata(host)?.is_symlink() {
             continue;
         }
-        let before = verify_tree(host, locked_hash(entry).context("Missing LeanCTX tree ID")?)?;
+        let before = if host == &home.join(GROK_LEAN_CTX_HOST) {
+            let owner_files = verify_tree(&owner, locked_hash(entry).context("Missing LeanCTX tree ID")?)?;
+            verify_grok_projection(&owner_files, host)?
+        } else {
+            verify_tree(host, locked_hash(entry).context("Missing LeanCTX tree ID")?)?
+        };
         let root = directory(home, Path::new(".local/state/topgrade-skill-lock"), true)?;
         let archive = tempfile::Builder::new().prefix("lean-ctx-host-").tempdir_in(&root)?;
         let backup = archive.path().join("lean-ctx");
@@ -214,16 +234,40 @@ mod tests {
         let root = home.join(".local/state/topgrade-skill-lock");
         for relative in LEAN_CTX_HOSTS {
             let host = home.join(relative);
-            content(&host, "one")?;
-            fs::write(host.join("SKILL.md.bak"), relative)?;
-            fs::write(host.join("SKILL.md.v4-migration.lock"), [])?;
+            if *relative == GROK_LEAN_CTX_HOST {
+                fs::create_dir_all(host.parent().context("Missing Grok skills parent")?)?;
+                fs::create_dir(&host)?;
+                fs::write(host.join("SKILL.md"), "---\nname: lean-ctx\n---\none\n")?;
+            } else {
+                content(&host, "one")?;
+                fs::write(host.join("SKILL.md.bak"), relative)?;
+                fs::write(host.join("SKILL.md.v4-migration.lock"), [])?;
+            }
         }
         let hosts = prepare(&home, &entry(OLD))?;
-        assert_eq!(hosts.len(), 3);
-        let backups: std::collections::BTreeSet<_> = fs::read_dir(&root)?
-            .map(|dir| fs::read_to_string(dir?.path().join("lean-ctx/SKILL.md.bak")))
-            .collect::<io::Result<_>>()?;
-        assert_eq!(backups, LEAN_CTX_HOSTS.iter().map(|s| s.to_string()).collect());
+        assert_eq!(hosts.len(), 4);
+        let mut backups = std::collections::BTreeSet::new();
+        let mut archived = 0;
+        for dir in fs::read_dir(&root)? {
+            let skill = dir?.path().join("lean-ctx");
+            let files = cursor::tree(&skill)?;
+            if files.contains_key(Path::new("SKILL.md.bak")) {
+                backups.insert(fs::read_to_string(skill.join("SKILL.md.bak"))?);
+            } else {
+                assert_eq!(files.len(), 1);
+                assert!(files.contains_key(Path::new("SKILL.md")));
+            }
+            archived += 1;
+        }
+        assert_eq!(archived, 4);
+        assert_eq!(
+            backups,
+            LEAN_CTX_HOSTS
+                .iter()
+                .filter(|host| **host != GROK_LEAN_CTX_HOST)
+                .map(|host| host.to_string())
+                .collect()
+        );
         let candidate = home.join("new-owner");
         content(&candidate, "two")?;
         cursor::exchange(&owner, &candidate)?;
@@ -233,7 +277,7 @@ mod tests {
         }
         assert!(verify(&home, &entry(OLD), &hosts).is_err());
         assert_eq!(prepare(&home, &entry(NEW))?, hosts);
-        assert_eq!(fs::read_dir(&root)?.count(), 3);
+        assert_eq!(fs::read_dir(&root)?.count(), 4);
         fs::remove_file(&hosts[0])?;
         assert!(verify(&home, &entry(NEW), &hosts).is_err());
         Ok(())
@@ -275,6 +319,43 @@ mod tests {
         assert!(audit(&home, &entry(OLD))?.contains(&last));
         fs::write(owner.join("SKILL.md.v4-migration.lock"), "busy")?;
         assert!(audit(&home, &entry(OLD)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_single_file_projection_is_adopted_only_when_it_matches_the_owner() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let owner = home.join(OWNER);
+        content(&owner, "one")?;
+        let host = home.join(GROK_LEAN_CTX_HOST);
+        fs::create_dir_all(host.parent().context("Missing Grok skills parent")?)?;
+        fs::create_dir(&host)?;
+        fs::write(host.join("SKILL.md"), "---\nname: lean-ctx\n---\none\n")?;
+
+        assert_eq!(prepare(&home, &entry(OLD))?, vec![host.clone()]);
+        assert!(lean_ctx_link(&owner, &host)?);
+        let root = home.join(".local/state/topgrade-skill-lock");
+        let archive = fs::read_dir(root)?
+            .next()
+            .context("Missing Grok backup")??
+            .path()
+            .join("lean-ctx");
+        assert_eq!(
+            fs::read_to_string(archive.join("SKILL.md"))?,
+            "---\nname: lean-ctx\n---\none\n"
+        );
+
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let owner = home.join(OWNER);
+        content(&owner, "one")?;
+        let host = home.join(GROK_LEAN_CTX_HOST);
+        fs::create_dir_all(host.parent().context("Missing Grok skills parent")?)?;
+        fs::create_dir(&host)?;
+        fs::write(host.join("SKILL.md"), "user-edited\n")?;
+        assert!(prepare(&home, &entry(OLD)).is_err());
+        assert_eq!(fs::read_to_string(host.join("SKILL.md"))?, "user-edited\n");
         Ok(())
     }
 }
