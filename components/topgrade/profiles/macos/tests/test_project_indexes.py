@@ -13,6 +13,15 @@ SCRIPT = Path(__file__).resolve().parents[1] / "bin/topgrade-project-indexes.py"
 
 
 class ProjectIndexTests(unittest.TestCase):
+    def test_source_selection_bounds_cover_fluxdown_without_dropping_limits(self):
+        api = runpy.run_path(str(SCRIPT))
+        within_bounds = api["source_selection_within_bounds"]
+        self.assertTrue(within_bounds([(b"oid", 38_762_782, "FluxDown.rs")]))
+        self.assertTrue(within_bounds([(b"oid", 64 * 1024 * 1024, "large.rs")]))
+        self.assertFalse(within_bounds([(b"oid", 64 * 1024 * 1024 + 1, "large.rs")]))
+        self.assertFalse(within_bounds([]))
+        self.assertFalse(within_bounds([(b"oid", 0, f"{i}.rs") for i in range(6001)]))
+
     def test_stale_receipts_and_invalid_metadata_leave_the_active_directory(self):
         api = runpy.run_path(str(SCRIPT))
         with tempfile.TemporaryDirectory() as folder:

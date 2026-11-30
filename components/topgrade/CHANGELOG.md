@@ -16,6 +16,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - *(vim)* Add opt-in `vim.show_output` for successful Vim/Neovim plugin upgrade output, following upstream [#2415](https://github.com/topgrade-rs/topgrade/pull/2415).
 
 ### Fixed
+- *(github-cli-skills)* Run the global Skills updater before mirror ownership checks to avoid validating stale Cursor mirrors.
+- *(macos-project-indexes)* Allow up to 64 MiB of committed source while keeping file-count bounds; report repository-local indexing errors with their details.
+- *(macos-headsync)* Keep JPEG XL consumer repair scoped to rebuilt consumers so unrelated Homebrew linkage failures do not roll back a valid repair; retain the separate global linkage audit.
 - *(cli)* Keep explicit `--only` runs scoped to their selected steps and skip global pre/post hooks.
 - *(macos-headsync)* Adapt llama.cpp UI fetches to the old and current source layouts; transact ggml/llama.cpp provider upgrades, activate exact full-revision kegs, verify executable links, and restore the prior matched pair on failure.
 - *(tourbox)* Verify the installed signed application against the authenticated installer payload, preserve separate release and bundle versions, and avoid reinstalling identical content.

@@ -35,6 +35,12 @@ TREE_ROW = re.compile(r"((?:│   |    )*)[├└]── ([A-Za-z0-9_.+-]+)(/?) 
 SERENA_FILES = ("document_symbols.pkl", "raw_document_symbols.pkl")
 SCHEMA = 3
 MAX_RECEIPT_BYTES = 2 * 1024 * 1024
+MAX_SOURCE_FILES = 6000
+MAX_SOURCE_BYTES = 64 * 1024 * 1024
+
+
+def source_selection_within_bounds(rows):
+    return bool(rows) and len(rows) <= MAX_SOURCE_FILES and sum(size for _, size, _ in rows) <= MAX_SOURCE_BYTES
 
 
 def run(args, cwd, env, *, input_bytes=None):
@@ -75,7 +81,7 @@ def snapshot(repo, revision, stage, env):
             raise RuntimeError("Source paths collide on a case-insensitive filesystem")
         names.add(name.casefold())
         rows.append((oid, size, name))
-    if not rows or len(rows) > 6000 or sum(size for _, size, _ in rows) > 32 * 1024 * 1024:
+    if not source_selection_within_bounds(rows):
         raise RuntimeError("Committed source selection is empty or exceeds its bound")
 
     objects = io.BytesIO(run(
@@ -167,7 +173,7 @@ def decode_receipt(data):
                        for v in tools.values())):
             return None
         count, excluded = receipt["source_files"], receipt["excluded_by_security"]
-        if type(count) is not int or type(excluded) is not int or count <= 0 or excluded < 0 or count + excluded > 6000:
+        if type(count) is not int or type(excluded) is not int or count <= 0 or excluded < 0 or count + excluded > MAX_SOURCE_FILES:
             return None
         lines = receipt["token_tree"].splitlines()
         if not lines or not re.fullmatch(r"─+", lines[0]):
@@ -413,9 +419,8 @@ def main():
                 raise RuntimeError("Invalid checkout name")
             refresh(repo.resolve(strict=True), state / repo.name,
                     quarantine_empty_serena=args.quarantine_empty_serena_cache)
-        except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
-            print(f"{repo.name}: index failed ({type(exc).__name__})" +
-                  (f": {exc}" if isinstance(exc, RuntimeError) else ""), flush=True)
+        except (OSError, RuntimeError, UnicodeError, ValueError, subprocess.SubprocessError) as exc:
+            print(f"{repo.name}: index failed ({type(exc).__name__}): {exc}", flush=True)
             failures += 1
     return int(bool(failures))
 

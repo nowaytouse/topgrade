@@ -135,7 +135,7 @@ class Fixture < JpegXlTransaction
   end
 
   def repair_fixture?
-    %i[repair repair_failed repair_restart repair_still_broken].include?(@scenario)
+    %i[repair repair_failed repair_restart repair_still_broken repair_unrelated_linkage].include?(@scenario)
   end
 
   def dependency_order(consumers)
@@ -206,12 +206,13 @@ class Fixture < JpegXlTransaction
 
   def reset_linkage_cache(_rows); end
 
-  def smoke(_jpeg, _consumers)
-    verify_linkage if repair_fixture?
-  end
+  def smoke(_jpeg, _consumers); end
 
   def capture(*)
     return "Missing libraries:\n  test.dylib\n" if @scenario == :zero_status_broken
+    if @scenario == :repair_unrelated_linkage
+      return "Broken dependencies:\n  unrelated.dylib\n"
+    end
     if repair_fixture? && direct_links(opt("consumer")).any? { |link| !File.file?(link) }
       return "Broken dependencies:\n  missing JPEG XL library\n"
     end
@@ -467,6 +468,18 @@ with_fixture(:repair) do |fixture, state|
   check(fixture.versions("jpeg-xl") == [Fixture::OLD], "repair changed provider rack")
   check((fixture.opt("consumer")/"stamp").read == "replacement", "repair did not commit the consumer")
   check(!fixture.present?(state/"jpeg-xl-active.json"), "successful repair left a journal")
+end
+
+with_fixture(:repair_unrelated_linkage) do |fixture, state|
+  fixture.repair(Fixture::JXL, [Fixture::CONSUMER])
+  check((fixture.opt("consumer")/"stamp").read == "replacement", "scoped repair rolled back a verified consumer")
+  check(!fixture.present?(state/"jpeg-xl-active.json"), "scoped repair left a journal")
+  begin
+    fixture.verify_linkage
+    raise "global linkage audit ignored an unrelated broken dependency"
+  rescue RuntimeError => error
+    check(error.message == "Homebrew reported broken linkage", error.message)
+  end
 end
 
 [:repair_failed, :repair_still_broken, :repair_restart].each do |scenario|

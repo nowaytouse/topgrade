@@ -765,7 +765,6 @@ class JpegXlTransaction
           header.byteslice(16, 8).unpack("NN") == [16, 16]
       end
     end
-    verify_linkage
   end
 
   def remove_committed_backup

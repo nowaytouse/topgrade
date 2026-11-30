@@ -2809,6 +2809,9 @@ after = "after"
     fn test_steps_default_order_without_first_or_last() {
         let steps: Vec<Step> = config().steps().unwrap().collect();
         assert_eq!(steps, crate::step::default_steps());
+        let skills = steps.iter().position(|step| *step == Step::Skills).unwrap();
+        let github_skills = steps.iter().position(|step| *step == Step::GithubCliSkills).unwrap();
+        assert!(skills < github_skills);
     }
 
     #[test]
