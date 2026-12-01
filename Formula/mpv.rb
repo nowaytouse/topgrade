@@ -17,6 +17,8 @@ class Mpv < Formula
   depends_on "libarchive"
   depends_on "libass"
   depends_on "libbluray"
+  depends_on "libdvdnav"
+  depends_on "libdvdread"
   depends_on "libplacebo"
   depends_on "little-cms2"
   depends_on "luajit"
