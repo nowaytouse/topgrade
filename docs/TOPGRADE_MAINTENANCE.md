@@ -68,7 +68,7 @@ Studio 使用绝对路径启动独立的 Topgrade。审核绑定二进制、受�
 | Homebrew HEAD-sync | Rust 跟进滚动 LLVM，保护现存的 Homebrew ABI 兼容依赖，并核验配对完整 SHA 和事务恢复 | 终端入口 |
 | SQLite CLI、Python 3.15 SQLite | Rust 共享源码版本与更新锁，保留事务和运行时验证 | 终端入口 |
 | Gradle Nightly | Rust 核对下载和安全解包，验证运行时后切换启动器 | 终端入口 |
-| Krita Next、BetterDisplay、TourBox Beta、Xcode Beta 安装 | Rust 核对来源、包身份和安装回读，保留备份或厂商安装机制 | 终端入口 |
+| Krita Next、BetterDisplay、TourBox Beta、Xcode Beta 安装 | Rust 核对来源、包身份和安装回读；Krita 通过校验后清理本次暂存，其他应用沿用各自安装机制 | 终端入口 |
 | 项目滚动依赖 | Rust 识别项目和依赖面，写入变更前备份与历史，执行受管工具并验证结果 | 终端入口 |
 | NPX、设计包和 Cursor 覆盖检查 | Rust 管理归属、镜像、锁和可恢复激活，使用已固定版本的 NPX 更新工具 | 终端入口 |
 | npm 捆绑依赖安全 | Rust 验证两份包目录、公告范围及交换事务 | 终端入口 |
@@ -77,7 +77,7 @@ Studio 使用绝对路径启动独立的 Topgrade。审核绑定二进制、受�
 
 NPX 清理已确认退役的 `discovering-gcp-data-assets`。核对旧锁记录、本地内容、官方 `main` 中原目录已移除及后继 `discover-assets` 存在后，删除原技能、受管链接及对应锁条目。清理中断后可重试，其他来源与手动副本保留。macOS 受管配置将全局技能更新注册为常规 `Skills` 步骤，可用 `topgrade -y --only skills` 单独运行。来源更新延期时会列入汇总；安装或完整性核验出错时该步骤报失败，其他独立步骤仍会执行。 [官方添加记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/5422f53e4333fe7f6f382be9689a1369dd8198fe) · [官方退役记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/68924f89e78bc79c04c730eaba1dc8539529865f)
 
-Krita Next 跟随 KDE 官方 `master/macos-universal` 滚动渠道。目录中最新发布的合格构建可以跨版本系列更新，Qt 5、Krita Plus 和稳定版使用独立渠道。同一应用版本的新 Git 提交仍会更新；同 Git SHA 的包若官方发布时间严格晚于收据中的安装时间，也作为重新打包候选核验，缺少或无效时间不推断为更新。候选与复制后的应用必须同时具有一致的 QtCore、QtGui 完整 `CFBundleVersion`，最低为 6.11.3。只有主、次版本号的元数据不能用于准入。没有较新构建证据且已装 Qt 不符合下限时，报告 `BLOCKED_INCOMPATIBLE_QT` 并返回失败；未来的新兼容候选仍可替换旧 Qt 构建。现有发布者、Git 祖先关系、禁止降级、锁、安装收据与交换恢复校验继续生效；成功安装的收据记录 `channel` 和 `qt_version`。兼容 Python 入口使用同一渠道与 Qt 准入规则。
+Krita Next 跟随 KDE 官方 `master/macos-universal` 滚动渠道。目录中最新发布的合格构建可以跨版本系列更新，Qt 5、Krita Plus 和稳定版使用独立渠道。同一应用版本的新 Git 提交仍会更新；同 Git SHA 的包若官方发布时间严格晚于收据中的安装时间，也作为重新打包候选核验，缺少或无效时间不推断为更新。候选与复制后的应用必须同时具有一致的 QtCore、QtGui 完整 `CFBundleVersion`，最低为 6.11.3。只有主、次版本号的元数据不能用于准入。没有较新构建证据且已装 Qt 不符合下限时，报告 `BLOCKED_INCOMPATIBLE_QT` 并返回失败；未来的新兼容候选仍可替换旧 Qt 构建。现有发布者、Git 祖先关系、禁止降级、锁、安装收据与交换恢复校验继续生效；成功安装的收据记录 `channel` 和 `qt_version`。原生更新器核对应用和收据后删除本次的旧应用。清理中断后，下次运行会按事务记录继续；遇到被替换的目录或应用则保留现场并报错。兼容 Python 入口使用同一渠道与 Qt 准入规则。
 
 GitHub CLI 对 Gemini 中已核对的旧版 `discovering-gcp-data-assets` 单独迁移。先验证官方 `discover-assets` 候选，再切换并归档旧文件。有待更新的 GitHub 技能时，先用独立临时目录复现已安装版本，再核验并原子替换候选。替换后保留上一份目录。共享 NPX 锁逐字节保留。存在本地修改或无法复现旧版的技能报告延期。
 

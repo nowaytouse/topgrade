@@ -43,7 +43,7 @@ profile_steps = [
 
 | Step | Managed installation and checks |
 | --- | --- |
-| Krita Next | Official KDE CI x64 build, signed installer, build revision, closed application and preference backup. Retains the verified installer on the staging drive. |
+| Krita Next | Official KDE CI x64 build, signed installer, build revision, closed application and preference backup. Removes verified preference backups after a successful update; preserves them on verification failure. Retains the verified installer on the staging drive. |
 | PowerToys preview | Official per-user x64 release, preview policy, release checksum, Microsoft signature and module preferences. |
 | Scoop rolling | Existing, unheld versions-bucket Node nightly and Bun canary, package checksums, downgrade guard and runtime readback. |
 | Nushell plugins | Registers the five plugins bundled with Scoop Nushell and reads the registry back. |

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Krita 更新在核对新版本和收据后移除本次事务的冗余副本。macOS 清理中断时可续做；Windows 核对安装版本及偏好文件后清理本次偏好备份。GitHub Skills 在核对共享锁及新旧目录后清理本次更新的旧副本。
+
 - 桌面应用更名为 Topgrade。macOS 和 Windows 默认打开更新中心，可查看本机软件包与更新历史；CLI、已有偏好与 JSON 档案继续沿用。项目源码索引支持带空格的品牌目录名。
 
 - Grok 的 LeanCTX 只保留 SKILL.md 且权限可能为 0600；把它当作 NPX 主安装的单文件投影。

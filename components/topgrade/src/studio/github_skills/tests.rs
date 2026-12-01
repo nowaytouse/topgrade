@@ -164,8 +164,7 @@ fn staged_update_preserves_shared_lock_and_locally_edited_skills() {
                 0o700
             );
             let state = super::super::state_dir(&fixture.home).unwrap();
-            let backup = fs::read_dir(state).unwrap().next().unwrap().unwrap().path();
-            assert_eq!(fs::read_to_string(backup.join("0-demo/SKILL.md")).unwrap(), pristine);
+            assert!(fs::read_dir(state).unwrap().next().is_none());
             assert_eq!(staged, 2);
         }
         assert_eq!(fs::read(lock_path).unwrap(), before);

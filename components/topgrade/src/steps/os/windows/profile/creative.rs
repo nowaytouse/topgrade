@@ -175,18 +175,73 @@ pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
         build_matches(&after, &build),
         "Installed Krita differs from selected KDE build"
     );
-    for (path, hash) in prefs {
+    for (path, hash) in &prefs {
         ensure!(
-            sha(&path)? == hash,
+            sha(path)? == *hash,
             "Krita preferences changed; backup at {}",
             backup.display()
         );
     }
+    retire_krita_backup(&backup, &prefs)?;
     report["after"] = json!(after);
     report["installer_retained"] = json!(setup);
     report["changed"] = json!(true);
     report["status"] = json!("Updated");
     Ok(report)
+}
+
+fn retire_krita_backup(backup: &Path, prefs: &[(PathBuf, String)]) -> Result<()> {
+    plain(backup)?;
+    ensure!(
+        fs::symlink_metadata(backup)?.file_type().is_dir(),
+        "Backup directory changed at {}",
+        backup.display()
+    );
+    let entries = fs::read_dir(backup)?.collect::<std::io::Result<Vec<_>>>()?;
+    ensure!(
+        entries.len() == prefs.len(),
+        "Unexpected content in backup at {}",
+        backup.display()
+    );
+    for entry in &entries {
+        let path = entry.path();
+        plain(&path)?;
+        let expected = prefs
+            .iter()
+            .find(|(original, _)| original.file_name() == path.file_name());
+        let (_, hash) = expected.ok_or_else(|| eyre!("Unexpected content in backup at {}", backup.display()))?;
+        ensure!(
+            entry.file_type()?.is_file() && sha(&path)? == *hash,
+            "Backup changed at {}",
+            path.display()
+        );
+    }
+    for entry in entries {
+        fs::remove_file(entry.path())?;
+    }
+    fs::remove_dir(backup)?;
+    Ok(())
+}
+
+#[test]
+fn krita_backup_retirement_preserves_unexpected_content() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let backup = dir.path().join("backup");
+    fs::create_dir(&backup)?;
+    let copy = backup.join("kritarc");
+    fs::write(&copy, b"original")?;
+    let prefs = vec![(PathBuf::from("kritarc"), sha(&copy)?)];
+    fs::write(backup.join("extra"), b"keep")?;
+    assert!(retire_krita_backup(&backup, &prefs).is_err());
+    assert!(copy.exists());
+    fs::remove_file(backup.join("extra"))?;
+    fs::write(&copy, b"changed")?;
+    assert!(retire_krita_backup(&backup, &prefs).is_err());
+    assert!(copy.exists());
+    fs::write(&copy, b"original")?;
+    retire_krita_backup(&backup, &prefs)?;
+    assert!(!backup.exists());
+    Ok(())
 }
 
 fn numbers(s: &str) -> Result<[u32; 4]> {
