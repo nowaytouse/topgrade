@@ -20,14 +20,19 @@ fn probe(executable: &Path, args: &[&str]) -> Result<Output> {
         .wrap_err_with(|| format!("Run {}", executable.display()))
 }
 
+fn linkage_prefix(output: &Output, prefix: &str) -> bool {
+    [&output.stdout, &output.stderr].into_iter().any(|stream| {
+        String::from_utf8_lossy(stream)
+            .lines()
+            .any(|line| line.trim_start().starts_with(prefix))
+    })
+}
+
 pub(super) fn linkage_failed(output: &Output) -> bool {
+    if linkage_prefix(output, "Missing libraries:") || linkage_prefix(output, "Broken dependencies:") {
+        return true;
+    }
     !output.status.success()
-        || [&output.stdout, &output.stderr].into_iter().any(|stream| {
-            String::from_utf8_lossy(stream).lines().any(|line| {
-                let line = line.trim_start();
-                line.starts_with("Missing libraries:") || line.starts_with("Broken dependencies:")
-            })
-        })
 }
 
 pub(super) fn run_linkage() -> Result<()> {
@@ -53,11 +58,15 @@ fn linkage_details(text: &str) -> String {
 }
 
 pub(super) fn verify_linkage(output: Output) -> Result<()> {
+    let stdout = linkage_details(&String::from_utf8_lossy(&output.stdout));
+    let stderr = linkage_details(&String::from_utf8_lossy(&output.stderr));
     if linkage_failed(&output) {
-        print!("{}", linkage_details(&String::from_utf8_lossy(&output.stdout)));
-        eprint!("{}", linkage_details(&String::from_utf8_lossy(&output.stderr)));
+        print!("{stdout}");
+        eprint!("{stderr}");
         bail!("Homebrew linkage audit failed ({})", output.status);
     }
+    print!("{stdout}");
+    eprint!("{stderr}");
     println!("PASS: No missing or broken Homebrew libraries");
     Ok(())
 }
@@ -264,6 +273,10 @@ mod tests {
         assert!(linkage_failed(&output));
         output.stderr.clear();
         output.status = ExitStatus::from_raw(1 << 8);
+        assert!(linkage_failed(&output));
+        output.stdout = b"==> Checking mpv linkage\nUndeclared dependencies with linkage:\n  libdvdnav\n".to_vec();
+        assert!(linkage_failed(&output));
+        output.stderr = b"   Missing libraries:\n".to_vec();
         assert!(linkage_failed(&output));
     }
 

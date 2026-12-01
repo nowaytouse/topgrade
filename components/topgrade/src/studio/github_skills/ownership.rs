@@ -282,7 +282,14 @@ pub(in crate::studio) fn lean_ctx_mirror(canonical: &Path, mirror: &Path) -> Res
         );
         Ok(files)
     };
-    Ok(reviewed(canonical)? == reviewed(mirror)? && name_matches(canonical, "lean-ctx")?)
+    let owner = reviewed(canonical)?;
+    let host = reviewed(mirror)?;
+    if mirror.ends_with(GROK_LEAN_CTX_HOST) {
+        return Ok(host.len() == 1
+            && owner.get(Path::new("SKILL.md")) == host.get(Path::new("SKILL.md"))
+            && name_matches(canonical, "lean-ctx")?);
+    }
+    Ok(owner == host && name_matches(canonical, "lean-ctx")?)
 }
 
 #[derive(Default)]
@@ -465,6 +472,28 @@ mod tests {
         fs::remove_file(&file)?;
         symlink(installed.join("SKILL.md"), &file)?;
         assert!(reviewed_local(&home, &installed, "user", name).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn grok_host_accepts_skill_md_projection_of_canonical_owner() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let home = fixture.path().canonicalize()?;
+        let canonical = home.join(".agents/skills/lean-ctx");
+        let grok = home.join(GROK_LEAN_CTX_HOST);
+        let cursor = home.join(".cursor/skills/lean-ctx");
+        fs::create_dir_all(canonical.join("scripts"))?;
+        fs::create_dir_all(&grok)?;
+        fs::create_dir_all(&cursor)?;
+        let skill = b"---\nname: lean-ctx\n---\nVerified content\n";
+        fs::write(canonical.join("SKILL.md"), skill)?;
+        fs::write(canonical.join("scripts/install.sh"), b"fixture\n")?;
+        fs::write(grok.join("SKILL.md"), skill)?;
+        fs::write(cursor.join("SKILL.md"), skill)?;
+        assert!(lean_ctx_mirror(&canonical, &grok)?);
+        assert!(!lean_ctx_mirror(&canonical, &cursor)?);
+        fs::write(grok.join("SKILL.md"), b"---\nname: lean-ctx\n---\ndrift\n")?;
+        assert!(!lean_ctx_mirror(&canonical, &grok)?);
         Ok(())
     }
 }

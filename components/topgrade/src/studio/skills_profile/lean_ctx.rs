@@ -88,8 +88,9 @@ fn verify_grok_projection(owner: &cursor::Tree, host: &Path) -> Result<cursor::T
     let skill = Path::new("SKILL.md");
     let expected = owner.get(skill).context("Verified LeanCTX owner lacks SKILL.md")?;
     let actual = cursor::tree(host)?;
+    // Grok materializes SKILL.md with a tighter mode than the NPX owner (0600 vs 0644).
     ensure!(
-        actual.len() == 1 && actual.get(skill) == Some(expected),
+        actual.len() == 1 && actual.get(skill).is_some_and(|entry| entry.hash == expected.hash),
         "Grok LeanCTX skill is not an exact single-file projection of its canonical owner"
     );
     Ok(actual)
@@ -332,6 +333,7 @@ mod tests {
         fs::create_dir_all(host.parent().context("Missing Grok skills parent")?)?;
         fs::create_dir(&host)?;
         fs::write(host.join("SKILL.md"), "---\nname: lean-ctx\n---\none\n")?;
+        fs::set_permissions(host.join("SKILL.md"), fs::Permissions::from_mode(0o600))?;
 
         assert_eq!(prepare(&home, &entry(OLD))?, vec![host.clone()]);
         assert!(lean_ctx_link(&owner, &host)?);

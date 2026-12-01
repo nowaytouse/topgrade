@@ -576,6 +576,25 @@ fn coverage_requires_exact_lean_ctx_mirror_and_owner() -> Result<()> {
         fs::write(mirror.join("SKILL.md.v4-migration.lock"), "Unexpected")?;
         assert!(npx_lean_ctx_mirror(&home, &row, &entry).is_err());
     }
+    fs::create_dir_all(canonical.join("scripts"))?;
+    fs::write(canonical.join("scripts/install.sh"), b"fixture\n")?;
+    let grok = directory(
+        &home,
+        Path::new(crate::studio::github_skills::ownership::GROK_LEAN_CTX_HOST),
+        true,
+    )?;
+    let row = Row {
+        skill_name: "lean-ctx".to_owned(),
+        source_url: None,
+        path: grok.clone(),
+        pinned: false,
+        scope: None,
+    };
+    fs::write(grok.join("SKILL.md"), skill)?;
+    fs::set_permissions(grok.join("SKILL.md"), fs::Permissions::from_mode(0o600))?;
+    assert!(npx_lean_ctx_mirror(&home, &row, &entry)?);
+    fs::write(grok.join("extra.md"), b"not a projection\n")?;
+    assert!(!npx_lean_ctx_mirror(&home, &row, &entry)?);
     Ok(())
 }
 
