@@ -41,7 +41,7 @@ def main():
     binary = root / "target" / args.profile / executable_name
     if not binary.is_file():
         parser.error("Build topgrade-gui for the selected profile before packaging.")
-    output = root / "dist"
+    output = root / "target" / "dist"
     output.mkdir(exist_ok=True)
     destination = output / (display_name + " " + version + ".app")
     if occupied(destination):

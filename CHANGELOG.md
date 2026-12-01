@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 本地 macOS 预览包和打包暂存目录现在位于工作区的 `target/dist/`。
+
 - LLVM updates now retire unused historical kegs after verification and retry deferred cleanup on current-version checks.
 
 - Krita 更新在核对新版本和收据后移除本次事务的冗余副本。macOS 清理中断时可续做；Windows 核对安装版本及偏好文件后清理本次偏好备份。GitHub Skills 在核对共享锁及新旧目录后清理本次更新的旧副本。
