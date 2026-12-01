@@ -1,4 +1,4 @@
-use color_eyre::eyre::{ContextCompat, Result, ensure};
+use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -134,7 +134,9 @@ fn package_team(report: &str) -> Result<String> {
 }
 
 fn extract_archive(file: impl Read + Seek, root: &Path) -> Result<PathBuf> {
-    let mut archive = ZipArchive::new(file)?;
+    let mut archive = ZipArchive::new(file).wrap_err(
+        "Downloaded TourBox package has no readable ZIP directory; installation stopped before opening the installer",
+    )?;
     ensure!(
         !archive.is_empty() && archive.len() <= 4096,
         "Invalid TourBox ZIP entry count"
