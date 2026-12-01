@@ -1,6 +1,8 @@
 """Exercise private project indexes with committed synthetic fixtures."""
 
 import json
+import os
+import sys
 from pathlib import Path
 import runpy
 import subprocess
@@ -13,6 +15,26 @@ SCRIPT = Path(__file__).resolve().parents[1] / "bin/topgrade-project-indexes.py"
 
 
 class ProjectIndexTests(unittest.TestCase):
+    def test_cli_accepts_brand_names_and_rejects_hidden_or_ambiguous_names(self):
+        main = runpy.run_path(str(SCRIPT))["main"]
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            repo = root / "Bookmark Cleaner"
+            repo.mkdir()
+            previous = os.umask(0o077)
+            self.addCleanup(os.umask, previous)
+            with patch.dict(os.environ, {"XDG_STATE_HOME": folder}), \
+                 patch.dict(main.__globals__, {"refresh": Mock()}):
+                refresh = main.__globals__["refresh"]
+                with patch.object(sys, "argv", [str(SCRIPT), str(repo)]):
+                    self.assertEqual(main(), 0)
+                refresh.assert_called_once_with(repo.resolve(), root / "project-indexes" / repo.name,
+                                                quarantine_empty_serena=False)
+                for name in [".hidden", "trailing ", " leading", "tab\tname"]:
+                    with patch.object(sys, "argv", [str(SCRIPT), str(root / name)]):
+                        self.assertEqual(main(), 1)
+                self.assertEqual(refresh.call_count, 1)
+
     def test_source_selection_bounds_cover_fluxdown_without_dropping_limits(self):
         api = runpy.run_path(str(SCRIPT))
         within_bounds = api["source_selection_within_bounds"]

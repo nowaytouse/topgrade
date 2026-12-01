@@ -1,4 +1,4 @@
-//! The bounded macOS engine used by DevEnv Studio. It does not load Topgrade configuration.
+//! The maintenance engine shared with the Topgrade desktop app. It does not load Topgrade configuration.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -286,7 +286,7 @@ fn lock(state: &Path) -> Result<File> {
     match file.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
-            bail!("Another Topgrade or DevEnv Studio maintenance operation is running. Try again after it finishes.");
+            bail!("Another Topgrade maintenance operation is running. Try again after it finishes.");
         }
         Err(error) => return Err(error).wrap_err("Could not acquire Studio maintenance lock"),
     }

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 桌面应用更名为 Topgrade。macOS 和 Windows 默认打开更新中心，可查看本机软件包与更新历史；CLI、已有偏好与 JSON 档案继续沿用。项目源码索引支持带空格的品牌目录名。
+
 - Grok 的 LeanCTX 只保留 SKILL.md 且权限可能为 0600；把它当作 NPX 主安装的单文件投影。
 
 - Windows 版内置隔离的 .NET daily SDK 更新与 dotnetup preview 自更新，保留签名、清单、运行版本和渠道恢复检查。原有标准启动命令自动迁移，无需另行部署 PowerShell 脚本。

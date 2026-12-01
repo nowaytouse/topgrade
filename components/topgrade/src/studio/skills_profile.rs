@@ -50,6 +50,22 @@ pub(super) fn coverage() -> Result<()> {
     design::verify(&home)
 }
 
+struct SkillLock(File);
+
+impl SkillLock {
+    fn acquire(file: File) -> io::Result<Self> {
+        file.try_lock()?;
+        Ok(Self(file))
+    }
+}
+
+impl Drop for SkillLock {
+    fn drop(&mut self) {
+        // A concurrent fork can retain another descriptor for the locked file until exec.
+        let _ = self.0.unlock();
+    }
+}
+
 fn directory(home: &Path, relative: &Path, create: bool) -> Result<PathBuf> {
     let mut path = home.to_path_buf();
     for component in relative.components() {

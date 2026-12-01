@@ -415,7 +415,7 @@ def main():
     failures = 0
     for repo in repositories:
         try:
-            if repo.is_symlink() or not re.fullmatch(r"[A-Za-z0-9_.-]+", repo.name) or repo.name.startswith("."):
+            if repo.is_symlink() or not re.fullmatch(r"(?!\.)[A-Za-z0-9_.-]+(?: [A-Za-z0-9_.-]+)*", repo.name):
                 raise RuntimeError("Invalid checkout name")
             refresh(repo.resolve(strict=True), state / repo.name,
                     quarantine_empty_serena=args.quarantine_empty_serena_cache)

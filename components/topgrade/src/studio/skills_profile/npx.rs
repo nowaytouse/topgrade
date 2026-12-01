@@ -100,14 +100,14 @@ fn discovery_paths(home: &Path, record: &Value, reviewed_digest: &str) -> Result
 
 fn remove_discovery(lock_path: &Path, snapshot: &[u8], lock: &mut Value, paths: &[(PathBuf, bool)]) -> Result<()> {
     let file = open_file(lock_path, false, DATA_LIMIT)?;
-    file.try_lock()
-        .wrap_err("Another process is maintaining the shared skill lock")?;
+    let guard = SkillLock::acquire(file).wrap_err("Another process is maintaining the shared skill lock")?;
+    let file = &guard.0;
     let identity = file.metadata()?;
     let current = fs::symlink_metadata(lock_path)?;
     ensure!(
         current.is_file()
             && (current.dev(), current.ino()) == (identity.dev(), identity.ino())
-            && bounded(&file, DATA_LIMIT)? == snapshot,
+            && bounded(file, DATA_LIMIT)? == snapshot,
         "Shared skill lock changed before retiring {RETIRED_DISCOVERY}"
     );
     for (path, is_directory) in paths {
@@ -238,16 +238,16 @@ fn replace_open(file: &mut File, data: &[u8]) -> Result<()> {
 fn normalize(home: &Path, route: &Route) -> Result<()> {
     let path = lock_path(home)?;
     directory(home, Path::new(".agents"), false)?;
-    let mut file = OpenOptions::new()
+    let file = OpenOptions::new()
         .read(true)
         .write(true)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&path)?;
     check_file(&file, &path, false, DATA_LIMIT)?;
-    file.try_lock()
-        .wrap_err("Another process is normalizing the shared skill lock")?;
+    let mut guard = SkillLock::acquire(file).wrap_err("Another process is normalizing the shared skill lock")?;
+    let file = &mut guard.0;
     let identity = file.metadata()?;
-    let original = bounded(&mut file, DATA_LIMIT)?;
+    let original = bounded(&mut *file, DATA_LIMIT)?;
     let lock = super::json(&original)?;
     if !lock_entries(&lock)?
         .iter()
@@ -286,14 +286,14 @@ fn normalize(home: &Path, route: &Route) -> Result<()> {
     ensure!(
         current.is_file()
             && (current.dev(), current.ino()) == (identity.dev(), identity.ino())
-            && bounded(&mut file, DATA_LIMIT)? == original,
+            && bounded(&mut *file, DATA_LIMIT)? == original,
         "Shared skill lock changed before normalization"
     );
     let mut output = serde_json::to_vec_pretty(&candidate)?;
     output.push(b'\n');
     ensure!(output.len() as u64 <= DATA_LIMIT, "Normalized skill lock is too large");
-    if let Err(error) = replace_open(&mut file, &output) {
-        replace_open(&mut file, &original)
+    if let Err(error) = replace_open(file, &output) {
+        replace_open(file, &original)
             .wrap_err_with(|| format!("Normalization failed ({error:#}); restore from {}", archive.display()))?;
         return Err(error);
     }
@@ -705,6 +705,18 @@ mod tests {
         assert!(!accepted("Updated 1 skill(s)\nError: source failed", true));
         assert!(!accepted("DEVENV_DEFERRED fake", false));
         assert!(!accepted("", false));
+    }
+
+    #[test]
+    fn releasing_skill_lock_allows_reopening_with_an_inherited_descriptor() -> Result<()> {
+        let temp = tempfile::NamedTempFile::new()?;
+        let guard = SkillLock::acquire(temp.reopen()?)?;
+        let inherited = guard.0.try_clone()?;
+        assert!(SkillLock::acquire(temp.reopen()?).is_err());
+        drop(guard);
+        let _next = SkillLock::acquire(temp.reopen()?)?;
+        drop(inherited);
+        Ok(())
     }
 
     #[test]

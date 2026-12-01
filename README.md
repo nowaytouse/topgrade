@@ -1,4 +1,4 @@
-# DevEnv Studio
+# Topgrade
 
 简体中文 · [English](README.en.md)
 
@@ -10,7 +10,7 @@
 
 ## 旧项目整合与退役
 
-DevEnv Studio 现在是唯一维护入口。`LTSC_Tools_Backup` 的配置、映射、部署器、平台适配、原值记录和有界命令执行已进入同一 Rust 工作区，GUI 的**扩展部署**直接通过本应用的任务、取消和共享变更锁运行这些能力，不再启动独立旧程序。
+Topgrade 现在是唯一维护入口。`LTSC_Tools_Backup` 的配置、映射、部署器、平台适配、原值记录和有界命令执行已进入同一 Rust 工作区，GUI 的**扩展部署**直接通过本应用的任务、取消和共享变更锁运行这些能力，不再启动独立旧程序。
 
 扩展部署保留旧包矩阵、Scoop、Git/PowerShell、VS Code/Cursor 设置与扩展、Ollama、Windows 网络/TCP、TRIM/存储及电源/系统配置。所有领域与软件项目初始关闭；按提供程序筛选、搜索和逐项选择后，实际审核及执行只接收所选项目。Store 应用也必须明确选择，不再随附加软件隐含安装。完整 Profile 仍可高级编辑，编辑后清空项目选择与确认。macOS 可审阅，真实执行仍限受支持 Windows。
 
@@ -20,9 +20,9 @@ DevEnv Studio 现在是唯一维护入口。`LTSC_Tools_Backup` 的配置、映�
 
 ## 名称与兼容性
 
-应用默认进入环境配置，导航分为跨平台环境、Windows 配置、执行记录与应用设置。
+macOS 与 Windows 上，Topgrade 图形界面默认进入更新中心，导航分为跨平台环境、Windows 配置、执行记录与应用设置。
 
-项目现名 **DevEnv Studio**，仓库为 [nowaytouse/devenv-studio](https://github.com/nowaytouse/devenv-studio)，主命令为 `devenv-studio`。旧命令 `ltsc-studio` 继续调用同一实现；源码工作目录不需要移动。
+项目现名 **Topgrade**，仓库为 [nowaytouse/devenv-studio](https://github.com/nowaytouse/devenv-studio)，终端滚动更新命令为 `topgrade`，桌面入口为 `topgrade-gui`。`devenv-studio` 和 `ltsc-studio` 保留现有命令接口。
 
 偏好、网络方案与恢复历史继续读取原有 `LTSC Studio` 应用数据目录，bundle identity `io.github.nowaytouse.ltsc-studio`、档案格式和认证标识保持稳定。它们是兼容性契约，保留旧名称不影响界面使用新品牌。
 
@@ -166,7 +166,7 @@ macOS与Windows均有本机开发清单采集入口，Mac可明确执行Homebrew
 cargo run -p devenv-studio
 ```
 
-本地打包需要 Python 3.11 或更新版本。需要应用包时，在完成构建后运行 `python3 scripts/package_macos.py --profile debug`。它首先生成 `DevEnv Studio 0.10.0.app`；同名产物已存在时，使用 `DevEnv Studio 0.10.0-preview-<UTC>.app` 保存新的预览，保留旧包。这个时间标签用于区分构建，不递增发布版本；源码提交标识用于追溯实际代码，签名和公证另行处理。
+本地打包需要 Python 3.11 或更新版本。需要应用包时，在完成构建后运行 `python3 scripts/package_macos.py --profile debug`。它首先生成 `Topgrade 0.10.0.app`；同名产物已存在时，使用 `Topgrade 0.10.0-preview-<UTC>.app` 保存新的预览，保留旧包。这个时间标签用于区分构建，不递增发布版本；源码提交标识用于追溯实际代码，签名和公证另行处理。
 
 开发截图使用 `cargo run -p devenv-studio -- --screenshot preview.png`。此入口用内置清单和默认界面数据渲染，屏蔽交互，只在指定的新路径保存 PNG。用户偏好、网络配置、工具探测和恢复记录都不会进入截图会话。
 

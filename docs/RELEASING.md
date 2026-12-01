@@ -1,12 +1,12 @@
 # 版本与发布
 
-DevEnv Studio 覆盖 macOS 与 Windows 开发环境备份、配置、网络方案和重部署；Windows LTSC 系统设置是其中一个独立区域。项目与主命令使用 `devenv-studio`，仓库为 [nowaytouse/devenv-studio](https://github.com/nowaytouse/devenv-studio)。
+Topgrade 覆盖 macOS 与 Windows 开发环境备份、配置、网络方案和重部署；Windows LTSC 系统设置是其中一个独立区域。桌面入口使用 `topgrade-gui`，自动化入口保留 `devenv-studio`，仓库为 [nowaytouse/devenv-studio](https://github.com/nowaytouse/devenv-studio)。
 
 ## 当前开发基线
 
 包版本保留 **0.10.0**。更名和后续改进先记录在 CHANGELOG.md 的 **Unreleased**，不把每轮对话、功能提交、依赖更新或本地预览构建当成一次发布。历史 0.1.0–0.10.0 记录、已有标签和旧产物保留，不回退版本或重写历史。
 
-版本号描述一个发布检查点；源码提交标识区分同一开发基线上的不同构建。未发布的本地构建不能仅凭 `0.10.0` 宣称与旧包完全相同，也不能被称为新的正式发行。macOS 打包首先生成 `DevEnv Studio 0.10.0.app`；同名产物存在时改用 `DevEnv Studio 0.10.0-preview-<UTC>.app`，保留已有包。时间标签区分本地预览构建，不改变包版本，也不表示新发布。
+版本号描述一个发布检查点；源码提交标识区分同一开发基线上的不同构建。未发布的本地构建不能仅凭 `0.10.0` 宣称与旧包完全相同，也不能被称为新的正式发行。macOS 打包首先生成 `Topgrade 0.10.0.app`；同名产物存在时改用 `Topgrade 0.10.0-preview-<UTC>.app`，保留已有包。时间标签区分本地预览构建，不改变包版本，也不表示新发布。
 
 ## 何时选择下一个版本
 

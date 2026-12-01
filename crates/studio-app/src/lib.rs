@@ -13,7 +13,7 @@ use anyhow::{Context, Result, bail};
 use std::{collections::BTreeSet, path::PathBuf, process::ExitCode};
 use studio_core::{Profile, Target, load_catalog};
 
-const HELP: &str = concat!("DevEnv Studio ", env!("CARGO_PKG_VERSION"), "\nNative desktop: devenv-studio
+const HELP: &str = concat!("Topgrade ", env!("CARGO_PKG_VERSION"), "\nNative desktop: topgrade-gui
 List reviewed settings and presets: devenv-studio catalog
 List software/features/maintenance: devenv-studio tasks
 List reviewed AC power choices: devenv-studio power
@@ -179,11 +179,11 @@ fn execute(args: &[String]) -> Result<()> {
     match command.as_str() {
         "--help" | "-h" if args.len() == 1 => println!("{HELP}"),
         "--version" | "-V" if args.len() == 1 => {
-            println!("DevEnv Studio {}", env!("CARGO_PKG_VERSION"))
+            println!("Topgrade {}", env!("CARGO_PKG_VERSION"))
         }
         "catalog" if args.len() == 1 => {
             let catalog = load_catalog()?;
-            println!("DevEnv Studio catalog {}\n", catalog.revision);
+            println!("Topgrade catalog {}\n", catalog.revision);
             for action in catalog.actions {
                 println!("{}\t{}\t{}", action.id, action.category, action.title);
             }
@@ -199,7 +199,7 @@ fn execute(args: &[String]) -> Result<()> {
         }
         "tasks" if args.len() == 1 => {
             let catalog = studio_deployment::catalog()?;
-            println!("DevEnv Studio deployment {}\n", catalog.revision);
+            println!("Topgrade deployment {}\n", catalog.revision);
             for task in catalog.tasks {
                 println!(
                     "{}\t{}\t{}\t{}",
@@ -375,7 +375,7 @@ pub fn run() -> ExitCode {
     match execute(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("DevEnv Studio: {error:#}");
+            eprintln!("Topgrade: {error:#}");
             ExitCode::FAILURE
         }
     }

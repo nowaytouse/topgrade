@@ -1,4 +1,4 @@
-# DevEnv Studio — design record
+# Topgrade — design record
 
 ## Unreleased — responsive inventory analysis and verified file-open ABIs
 
@@ -54,9 +54,9 @@ The owner's LTSC_Tools_Backup GUI at a8523abbe08147b4d5de8746f26d99d056057ab0 su
 
 Application tools stay in a fixed navigation footer while workspace pages scroll independently. Windows selection controls only occupy Windows-related workspaces. The environment landing page groups inventory, Rust and Homebrew work into separate surfaces, with secondary detail expandable; confirmation, scope, result and failure states continue to use the existing backend state. Settings retain explicit saving, safe cancellation of unsaved previews and corrupt-file protection. No new dependency, schema or mutation pathway is introduced by these layout changes.
 
-## Unreleased — DevEnv Studio identity and release cadence
+## Unreleased — desktop identity and release cadence
 
-DevEnv Studio is the current macOS/Windows development-environment product name, with `devenv-studio` as its canonical package/command and nowaytouse/devenv-studio as its repository. The old `ltsc-studio` command remains a wrapper around the same implementation. Product branding is separate from compatibility identity: the existing LTSC Studio data directory, io.github.nowaytouse.ltsc-studio bundle identity, profile schemas, task IDs and authenticated history stay stable. This preserves existing preferences, network profiles and recovery keys without moving user data.
+Topgrade is the desktop product for macOS and Windows. Use `topgrade-gui` to open the update center, `topgrade` to update from a terminal, and `devenv-studio` for existing automation. The repository is nowaytouse/devenv-studio. The old `ltsc-studio` command remains a wrapper around the same implementation. Product branding is separate from compatibility identity: the existing LTSC Studio data directory, io.github.nowaytouse.ltsc-studio bundle identity, profile schemas, task IDs and authenticated history stay stable. This preserves existing preferences, network profiles and recovery keys without moving user data.
 
 The package baseline stays at 0.10.0. Changes accumulate under Unreleased rather than incrementing with each conversation or feature commit. A reviewed release checkpoint determines the next semantic pre-1.0 milestone or patch; local builds are distinguished by their source commit. Tags, release publishing and historical version records are not rewritten by a rename. See RELEASING.md for the policy. The numbered sections below remain historical design records.
 

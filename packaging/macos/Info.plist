@@ -1,10 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0"><dict>
-<key>CFBundleName</key><string>DevEnv Studio</string>
-<key>CFBundleDisplayName</key><string>DevEnv Studio</string>
+<key>CFBundleName</key><string>Topgrade</string>
+<key>CFBundleDisplayName</key><string>Topgrade</string>
 <key>CFBundleIdentifier</key><string>io.github.nowaytouse.ltsc-studio</string>
-<key>CFBundleExecutable</key><string>devenv-studio</string>
+<key>CFBundleExecutable</key><string>topgrade-gui</string>
 <key>CFBundlePackageType</key><string>APPL</string>
 <key>CFBundleShortVersionString</key><string>0.10.0</string>
 <key>CFBundleVersion</key><string>10</string>

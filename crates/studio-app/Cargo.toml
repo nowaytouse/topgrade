@@ -15,6 +15,10 @@ name = "devenv-studio"
 path = "src/main.rs"
 
 [[bin]]
+name = "topgrade-gui"
+path = "src/desktop.rs"
+
+[[bin]]
 name = "ltsc-studio"
 path = "src/legacy.rs"
 
