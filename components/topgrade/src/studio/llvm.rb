@@ -189,7 +189,7 @@ def llvm_snapshot(step)
     end
     current.merge!(formula_sha256: llvm_formula_digest(stable), version:, rust_opt:, bottle: bottle.url, tag: bottle.tag.to_s)
     detail = "Official Homebrew LLVM #{installed} → #{version} (#{bottle.tag} bottle). " \
-             "Verify Homebrew Rust and retain the previous LLVM keg."
+             "Verify Homebrew Rust before retiring unused LLVM kegs."
     [stable, current, detail]
   else
     head = Formulary.factory(LLVM_HEAD_FORMULA, :head)
@@ -260,6 +260,43 @@ def llvm_write_journal(path, snapshot)
   File.open(File.dirname(path), &:fsync)
 end
 
+# Run only after activation is committed, while the installer still owns the locks.
+def llvm_prune(formula, stable, active)
+  raise "LLVM activation changed before cleanup" unless llvm_unchanged(active)
+  links = [HOMEBREW_PREFIX/"opt", HOMEBREW_PREFIX/"var/homebrew/linked", HOMEBREW_PREFIX/"var/homebrew/pinned"]
+  candidates = formula.eligible_kegs_for_cleanup(quiet: true).filter_map do |keg|
+    path = Pathname(keg.to_s)
+    next unless path.dirname == formula.rack && path.to_s != active[:target]
+    next unless stable ? LLVM_STABLE_VERSION.match?(path.basename.to_s) : /\AHEAD-[0-9a-f]+\z/.match?(path.basename.to_s)
+    next if links.any? { |dir| dir.directory? && dir.children.any? { |link| link.symlink? && link.exist? && link.realpath == path } }
+
+    llvm_path(path, :directory?)
+    receipt = llvm_receipt(path, stable ? "homebrew/core" : "nyamiiko/tools", stable ? "stable" : "head")
+    next unless stable || (LLVM_SHA.match?(receipt[:revision].to_s) && receipt[:revision].start_with?(path.basename.to_s.delete_prefix("HEAD-")))
+    [path, path.stat.ino, receipt]
+  end
+  return if candidates.empty?
+
+  open_files = llvm_capture("/usr/sbin/lsof", "-nP", "-Fn").lines.map(&:chomp)
+  candidates.each do |path, inode, receipt|
+    next if open_files.any? { |line| line == "n#{path}" || line.start_with?("n#{path}/") }
+    # Installed binaries, build metadata and symlinks can reference an exact Cellar path.
+    other = HOMEBREW_CELLAR.children.select(&:directory?).flat_map(&:children).select { |p| p.directory? && p != path }
+    unless other.empty?
+      _, errors, status = Open3.capture3((HOMEBREW_PREFIX/"bin/rg").to_s, "--quiet", "--text", "--hidden",
+                                        "--no-ignore", "--fixed-strings", "--", "/#{formula.rack.basename}/#{path.basename}/", *other.map(&:to_s))
+      next if status.success?
+      raise "LLVM reference scan failed: #{errors}" unless status.exitstatus == 1 && errors.empty?
+      refs = llvm_capture("/usr/bin/find", *other.map(&:to_s), "-type", "l", "-print0")
+      next if refs.split("\0").any? { |link| File.exist?(link) && File.realpath(link).start_with?("#{path}/") }
+    end
+    raise "LLVM changed during cleanup" unless llvm_unchanged(active) && llvm_path(path, :directory?) && path.stat.ino == inode &&
+      llvm_receipt(path, stable ? "homebrew/core" : "nyamiiko/tools", stable ? "stable" : "head") == receipt
+    FileUtils.remove_entry_secure(path.to_s)
+    puts "Removed inactive LLVM keg #{path}"
+  end
+end
+
 def llvm_run(formula, snapshot, journal)
   stable = snapshot[:step] == "llvm_stable"
   active = stable ? snapshot[:opt] : snapshot[:head_opt]
@@ -271,6 +308,13 @@ def llvm_run(formula, snapshot, journal)
       llvm_capture(File.join(active[:target], "bin/llvm-config"), "--version")
     end
     puts "LLVM is already current at #{version}."
+    installer = StudioLlvmInstaller.new(formula)
+    installer.hold_locks
+    begin
+      llvm_prune(formula, stable, active)
+    ensure
+      installer.release_locks
+    end
     return
   end
 
@@ -361,6 +405,8 @@ def llvm_run(formula, snapshot, journal)
       warn "Restored the previous LLVM links. See #{journal}."
     end
     raise
+  else
+    llvm_prune(formula, stable, candidate)
   ensure
     installer.release_locks
   end

@@ -78,11 +78,34 @@ Dir.mktmpdir do |temporary|
   installer.link(keg)
   raise "Unexpected opt link" unless File.readlink(opt) == keg.to_s
 
+  rg = HOMEBREW_PREFIX/"bin/rg"
   prefix = directory/"brew"
   Object.send(:remove_const, :HOMEBREW_PREFIX)
   Object.const_set(:HOMEBREW_PREFIX, prefix)
   Object.send(:remove_const, :HOMEBREW_CELLAR)
   Object.const_set(:HOMEBREW_CELLAR, prefix/"Cellar")
+  rack = HOMEBREW_CELLAR/"llvm-head"
+  new_keg, stale, referenced, aliased = %w[abcdef0 1234567 abc1234 9876543].map do |rev|
+    path = rack/"HEAD-#{rev}"
+    FileUtils.mkdir_p(path)
+    File.write(path/"INSTALL_RECEIPT.json", JSON.generate(source: {tap: "nyamiiko/tools", spec: "head", scm_revision: rev.ljust(40,"0")}))
+    path
+  end
+  FileUtils.mkdir_p(prefix/"opt")
+  FileUtils.mkdir_p(prefix/"bin")
+  File.symlink(rg, prefix/"bin/rg")
+  File.symlink(new_keg, prefix/"opt/llvm-head")
+  File.symlink(aliased, prefix/"opt/fixture-alias")
+  File.binwrite(new_keg/"consumer", "\x00#{referenced}/lib/tool")
+  formula = Struct.new(:rack, :candidates) do
+    def eligible_kegs_for_cleanup(quiet:) = candidates.select(&:exist?)
+  end.new(rack, [new_keg, stale, referenced, aliased])
+  active = llvm_link(prefix/"opt/llvm-head", rack)
+  llvm_prune(formula, false, active)
+  raise "Incorrect LLVM cleanup" unless !stale.exist? && [new_keg, referenced, aliased].all?(&:directory?)
+  File.unlink(new_keg/"consumer")
+  llvm_prune(formula, false, active)
+  raise "Deferred keg was not retired" if referenced.exist?
   raise "Empty prefix should permit LLVM HEAD alone" unless llvm_compatibility_unchanged?({})
   FileUtils.mkdir_p(prefix/"opt")
   File.symlink(prefix/"missing-keg", prefix/"opt/llvm")
