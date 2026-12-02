@@ -120,7 +120,10 @@ impl Status {
     }
 
     fn deferred(self) -> bool {
-        matches!(self, Self::PendingReview | Self::Skipped | Self::UpstreamMissing)
+        matches!(
+            self,
+            Self::PendingReview | Self::Discovered | Self::Skipped | Self::UpstreamMissing
+        )
     }
 
     fn label(self) -> &'static str {
@@ -477,6 +480,12 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_needing_review_counts_as_deferred_and_allows_other_surfaces_to_run() {
+        assert!(Status::Discovered.deferred());
+        assert!(!Status::Discovered.failed());
+    }
 
     #[test]
     fn swift_manifest_must_confirm_an_empty_dependency_graph() {
