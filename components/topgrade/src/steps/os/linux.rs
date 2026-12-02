@@ -178,6 +178,12 @@ impl Distribution {
             return Ok(Distribution::Bedrock);
         }
 
+        // Omarchy on Arm keeps Arch Linux ARM's os-release (`ID=archarm`),
+        // so check for an Omarchy install before reading os-release.
+        if PathBuf::from("/usr/share/omarchy").exists() {
+            return Ok(Distribution::Omarchy);
+        }
+
         if PathBuf::from(OS_RELEASE_PATH).exists() {
             let os_release = Ini::load_from_file(OS_RELEASE_PATH)?;
 
@@ -1192,6 +1198,21 @@ pub fn run_auto_cpufreq(ctx: &ExecutionContext) -> Result<()> {
     sudo.execute(ctx, &auto_cpu_freq)?.arg("--update").status_checked()
 }
 
+pub fn run_cpak(ctx: &ExecutionContext) -> Result<()> {
+    let cpak = require("cpak")?;
+    print_separator("cpak");
+
+    ctx.execute(&cpak).arg("self-update").status_checked()?;
+    ctx.execute(&cpak)
+        .arg("update")
+        .arg_if(ctx.config().yes(Step::Cpak), "--non-interactive")
+        .status_checked()?;
+    if ctx.config().cleanup() {
+        ctx.execute(&cpak).args(["gc", "--apply"]).status_checked()?;
+    }
+    Ok(())
+}
+
 pub fn run_gearlever(ctx: &ExecutionContext) -> Result<()> {
     let native = require("gearlever").is_ok();
 
@@ -1201,21 +1222,26 @@ pub fn run_gearlever(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator(if native { "Gear Lever" } else { "Gear Lever (Flatpak)" });
 
-    let mut list_updates = if native {
-        ctx.execute(require("gearlever")?).always()
-    } else {
-        let flatpak = require("flatpak")?;
-        let mut cmd = ctx.execute(&flatpak).always();
-        cmd.args(["run", "it.mijorus.gearlever"]);
-        cmd
-    };
-    list_updates.arg("--list-updates");
+    // Checking for updates first avoids Gear Lever's update prompt when there is nothing to
+    // update. In a dry run, skip the check so that the update command is printed instead of
+    // running Gear Lever.
+    if !ctx.run_type().dry() {
+        let mut list_updates = if native {
+            ctx.execute(require("gearlever")?)
+        } else {
+            let flatpak = require("flatpak")?;
+            let mut cmd = ctx.execute(&flatpak);
+            cmd.args(["run", "it.mijorus.gearlever"]);
+            cmd
+        };
+        list_updates.arg("--list-updates");
 
-    let list_output = list_updates.output_checked_utf8()?;
-    if list_output.stdout.trim() == "No updates available" {
-        std::io::stdout().write_all(list_output.stdout.as_bytes())?;
-        std::io::stderr().write_all(list_output.stderr.as_bytes())?;
-        return Ok(());
+        let list_output = list_updates.output_checked_utf8()?;
+        if list_output.stdout.trim() == "No updates available" {
+            std::io::stdout().write_all(list_output.stdout.as_bytes())?;
+            std::io::stderr().write_all(list_output.stderr.as_bytes())?;
+            return Ok(());
+        }
     }
 
     let mut cmd = if native {
