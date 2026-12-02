@@ -434,10 +434,13 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
         }
     }
     println!("Rolling Project Dependencies evidence: {}", run.display());
-    ensure!(
-        verified && !crate::ctrlc::interrupted(),
-        "One or more rolling dependency updates did not complete"
-    );
+    if !verified || crate::ctrlc::interrupted() {
+        return Err(crate::error::NoAutomaticRetry(format!(
+            "Rolling dependency updates did not complete. Review the first run at {} before retrying.",
+            run.display()
+        ))
+        .into());
+    }
     if !deferred.is_empty() {
         let total: usize = deferred.iter().map(|(_, count)| count).sum();
         let projects = deferred

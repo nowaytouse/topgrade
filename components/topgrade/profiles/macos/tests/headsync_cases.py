@@ -155,7 +155,7 @@ elif args[:1] == ["outdated"]:
   print("\n".join(found))
  if found: sys.exit(1)
 elif args[:1] == ["uses"]:
- if args[-1].endswith("/jpeg-xl"): print(os.environ.get("TEST_JXL_USERS", ""))
+ if args[-1].split("/")[-1] == "jpeg-xl": print(os.environ.get("TEST_JXL_USERS", ""))
  elif args[-1] == "ggml": print(os.environ.get("TEST_GGML_USERS", ""))
  elif args[-1] == "llama.cpp": print(os.environ.get("TEST_LLAMA_USERS", ""))
  else: print("topgrade\natuin")
@@ -815,7 +815,11 @@ def remaining_llvm_pin_is_suspended_for_upgrades(f):
 
 
 def remaining_upgrade_failure_restores_exact_llvm_pin(f):
-    result = f.run(TEST_OUTDATED="z3", TEST_REQUIRE_UNPIN_FOR_REMAINING="1", TEST_FAIL="bulk")
+    result = f.run(TEST_INSTALLED="llvm\nz3\njpeg-xl\nvips", TEST_JXL_USERS="vips",
+                   TEST_OUTDATED="z3", TEST_REQUIRE_UNPIN_FOR_REMAINING="1", TEST_FAIL="bulk")
+    events = f.events()
+    bulk = events.index("brew upgrade --formula --fetch-HEAD z3")
+    assert any(" repair " in event and event.endswith("jpeg-xl vips") for event in events[bulk + 1:]), events
     assert result.returncode != 0 and "injected upgrade failure" in result.stdout, result.stdout
     pin = f.root / "var/homebrew/pinned/llvm"
     assert pin.is_symlink() and pin.resolve() == (f.root / "opt/llvm").resolve(), f.events()

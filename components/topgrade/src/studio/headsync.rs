@@ -760,14 +760,20 @@ impl Headsync {
                 outdated = self.outdated(&pending)?;
             }
         }
-        if !outdated.is_empty() {
-            self.upgrade_remaining(&outdated, has_compatibility_llvm)?;
-            self.repair_pair_consumers(txn)?;
-        }
-        if let Some(provider) = provider {
-            // Bottled consumers can reintroduce stale ABI links without an outdated provider.
-            self.abi_transaction("repair", JPEG_JOURNAL, &self.jpeg_group(provider)?)
-                .wrap_err("JPEG XL dependent linkage repair failed")?;
+        let repair_consumers = || {
+            if !outdated.is_empty() {
+                self.repair_pair_consumers(txn)?;
+            }
+            if let Some(provider) = provider {
+                self.abi_transaction("repair", JPEG_JOURNAL, &self.jpeg_group(provider)?)
+                    .wrap_err("JPEG XL dependent linkage repair failed")?;
+            }
+            Ok(())
+        };
+        if outdated.is_empty() {
+            repair_consumers()?;
+        } else {
+            self.upgrade_remaining(&outdated, has_compatibility_llvm, repair_consumers)?;
         }
         if requested.is_empty() {
             println!("No remaining outdated formulae");
@@ -876,7 +882,12 @@ impl Headsync {
             .wrap_err("invalid Homebrew outdated result")
     }
 
-    fn upgrade_remaining(&self, outdated: &[String], has_compatibility_llvm: bool) -> Result<()> {
+    fn upgrade_remaining(
+        &self,
+        outdated: &[String],
+        has_compatibility_llvm: bool,
+        repair: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let dependents = names(
             &command_text(self.brew(&["uses", "--installed", "--include-build", "--formula", "rust"]))
                 .wrap_err("unable to identify installed Homebrew Rust dependents")?,
@@ -911,6 +922,7 @@ impl Headsync {
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
+        let mut attempted = false;
         let operation = (|| -> Result<()> {
             println!("\n== Check remaining formula upgrade requirements ==");
             let output = self
@@ -932,18 +944,33 @@ impl Headsync {
                 !includes_llvm_dependency_plan(&plan),
                 "Remaining formula upgrade would modify LLVM; its installed keg is not part of a protected transaction"
             );
+            attempted = true;
             status(self.brew(&["upgrade", "--formula", "--fetch-HEAD"]).args(outdated))
         })();
         let restored = suspended.map_or(Ok(()), llvm_pin::Suspension::restore);
-        match (operation, restored) {
-            (Ok(()), Ok(())) => {}
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
-            (Err(operation), Err(recovery)) => {
-                bail!("{operation:#}; LLVM pin restoration after remaining formulae failed: {recovery:#}");
+        let recovery = restored.and_then(|()| {
+            if attempted {
+                interrupted()?;
+                self.pins()?;
+                // Brew may have installed a bottled consumer before another formula failed.
+                repair()?;
             }
+            Ok(())
+        });
+        let result = match (operation, recovery) {
+            (Err(operation), Err(recovery)) => Err(color_eyre::eyre::eyre!(
+                "{operation:#}; post-upgrade recovery failed: {recovery:#}"
+            )),
+            (operation, recovery) => operation.and(recovery),
+        };
+        if attempted {
+            result.wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew upgrade or recovery failed after writes were possible; review its output before retrying"
+                    .into(),
+            ))
+        } else {
+            result
         }
-        self.pins()?;
-        Ok(())
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {

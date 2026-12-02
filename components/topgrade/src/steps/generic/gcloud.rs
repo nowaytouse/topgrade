@@ -10,6 +10,7 @@ use color_eyre::eyre::{Result, WrapErr};
 use std::{thread, time::Duration};
 
 const GCLOUD_WORKAROUND: &str = "WARNING: Known issue encountered updating Python modules.";
+const GOOGLE_ALTERNATE_MANIFEST: &str = "https://dl-ssl.google.com/dl/cloudsdk/channels/rapid/components-2.json";
 const START: &str = "Beginning update. This process may take several minutes.";
 
 fn manifest_transport_failure(output: &str) -> bool {
@@ -51,9 +52,17 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
     }
     print_separator("gcloud");
     let mut delays = [2, 8].into_iter();
+    let mut alternate = false;
     loop {
-        let ExecutorOutput::Wet(output) = mode
-            .execute(gcloud)
+        let mut command = mode.execute(gcloud);
+        if alternate {
+            eprintln!("Retrying the rapid-channel manifest through dl-ssl.google.com");
+            command.env(
+                "CLOUDSDK_COMPONENT_MANAGER_ORIGINAL_SNAPSHOT_URL",
+                GOOGLE_ALTERNATE_MANIFEST,
+            );
+        }
+        let ExecutorOutput::Wet(output) = command
             .args(["components", "update", "--quiet"])
             .output()
             .wrap_err(NoAutomaticRetry("Could not capture the gcloud component update".into()))?
@@ -90,6 +99,7 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
             )).into());
         };
         eprintln!("Official gcloud manifest connection failed before updates began. Retrying in {seconds}s.");
+        alternate = delays.len() == 0;
         wait(Duration::from_secs(seconds));
     }
 }
@@ -133,7 +143,7 @@ mod tests {
         let manifest = "ERROR: gcloud crashed (SSLError): HTTPSConnectionPool(host='dl.google.com', port=443): Max retries exceeded with url: /dl/cloudsdk/channels/rapid/components-2.json (SSLEOFError: UNEXPECTED_EOF_WHILE_READING)";
         let executable = directory.path().join("gcloud");
         fs::write(&executable, format!(
-            "#!/bin/sh\necho call >> \"$0.calls\"\n[ \"$(wc -l < \"$0.calls\")\" -ge 3 ] && exit 0\necho '{START}'\ncat >&2 <<'ERROR'\n{manifest}\nERROR\nexit 1\n"
+            "#!/bin/sh\necho call >> \"$0.calls\"\n[ \"$(wc -l < \"$0.calls\")\" -ge 3 ] && [ \"$CLOUDSDK_COMPONENT_MANAGER_ORIGINAL_SNAPSHOT_URL\" = '{GOOGLE_ALTERNATE_MANIFEST}' ] && exit 0\necho '{START}'\ncat >&2 <<'ERROR'\n{manifest}\nERROR\nexit 1\n"
         )).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
         update_at(RunType::Wet, &executable, |_| {}).unwrap();

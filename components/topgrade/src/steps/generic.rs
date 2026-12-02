@@ -3295,7 +3295,12 @@ pub fn run_claude_code(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("Claude Code");
 
-    ctx.execute(&claude).arg("update").status_checked()
+    ctx.execute(&claude)
+        .arg("update")
+        .status_checked()
+        .wrap_err(crate::error::NoAutomaticRetry(
+            "Claude's native updater failed; see its diagnostic above".into(),
+        ))
 }
 
 mod claude_marketplace;

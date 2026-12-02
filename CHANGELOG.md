@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 滚动依赖失败后保留首轮结果和证据。Homebrew 批量升级中途失败时，在恢复 LLVM pin 后检查并修复已升级消费者的链接。Claude 原生更新失败后避免重复运行；gcloud 的官方清单连接中断时，最后一次尝试使用 Google 的备用下载域名。
+
 - 本地 macOS 预览包和打包暂存目录现在位于工作区的 `target/dist/`。
 
 - LLVM updates now retire unused historical kegs after verification and retry deferred cleanup on current-version checks.
