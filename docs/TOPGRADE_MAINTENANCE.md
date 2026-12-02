@@ -117,6 +117,8 @@ Studio 更新中心和 Topgrade 引擎共同使用 `studio-maintenance-protocol`
 
 发现官方新版本后，在隔离工作树导入并审核组件源码、共用 Cargo 锁文件及本机 profile，然后在同一 Studio 提交更新上游 pin。合入 Studio 跟踪分支后，常规滚动更新器会从新的项目 HEAD 构建。
 
+不要直接用 Topgrade 官方独立构建替换 Studio 引擎。Studio 的 Windows profile 配置包含 `dotnet_daily`、`dotnetup_preview` 和 `profile_steps` 等扩展；独立构建不识别这些字段，会报错并继续以默认配置运行，导致配置的步骤未生效。升级官方源码时，应先将其合入 Studio 组件，再从同一 Studio 工作区构建和部署；切换前用 `topgrade --only dotnet_daily --dry-run` 验证本机配置可解析。
+
 需要每日自动检查时，可自行启用只读 LaunchAgent。请从你信任且长期保留的 Studio 二进制生成文件，将示例中的两条绝对路径换成本机实际位置：
 
 ```sh
