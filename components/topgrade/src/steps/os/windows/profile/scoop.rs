@@ -30,6 +30,18 @@ fn advance(app: &str, old: &str, new: &str, hash_changed: bool) -> Result<bool> 
         b >= a
     })
 }
+fn bun_revision_matches(runtime: &str, installed: &str) -> bool {
+    let Some((version, revision)) = installed.split_once('+') else {
+        return false;
+    };
+    runtime.trim().split_once('+').is_some_and(|(actual, commit)| {
+        actual == version
+            && revision.len() >= 7
+            && commit.bytes().all(|b| b.is_ascii_hexdigit())
+            && commit.starts_with(revision)
+    })
+}
+
 fn strings(v: &Value) -> Result<Vec<&str>> {
     if let Some(s) = v.as_str() {
         return Ok(vec![s]);
@@ -102,6 +114,13 @@ pub(super) fn rolling(mode: RunType, check: bool) -> Result<Value> {
             ("bun.exe", "--revision")
         };
         let runtime = output(mode.execute(current.join(exe)).arg(arg))?;
+        if app == "bun-canary" {
+            let installed = if pending && !check { new } else { old };
+            ensure!(
+                bun_revision_matches(&runtime, installed),
+                "Bun executable revision {runtime} differs from installed Scoop manifest {installed}"
+            );
+        }
         println!("{app}: {runtime} (catalog {new})");
         items.push(json!({"app":app,"before":old,"catalog":new,"update_available":pending,"changed":pending && !check,"runtime":runtime}));
     }
@@ -156,6 +175,14 @@ pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bun_checks_the_running_revision_even_when_the_catalog_version_is_unchanged() {
+        let manifest = "1.4.6-canary.1+c5aff20c4";
+        assert!(bun_revision_matches("1.4.6-canary.1+c5aff20c4aa", manifest));
+        assert!(!bun_revision_matches("1.4.6-canary.1+f3ed10fa7", manifest));
+        assert!(!bun_revision_matches("1.4.6-canary.2+c5aff20c4", manifest));
+    }
+
     #[test]
     fn rolling_versions_respect_each_channel() {
         let a = "28.0.0-nightly20261109abcd";

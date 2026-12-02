@@ -70,7 +70,9 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
             .status_checked()
     };
     dispatch(&["update"])?;
-    dispatch(&["update", "*"])?;
+    dispatch(&["update", "*"]).wrap_err(crate::error::NoAutomaticRetry(
+        "Scoop package update failed; inspect the first failure before retrying the batch".into(),
+    ))?;
     if !ctx.run_type().dry() {
         let status = powershell
             .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
