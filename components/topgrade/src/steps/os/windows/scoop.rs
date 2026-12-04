@@ -52,6 +52,12 @@ $rows = @($items | ForEach-Object {
 ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress
 }";
 
+pub(super) fn dispatch(ctx: &ExecutionContext, script: &Path, args: &[&str]) -> Result<()> {
+    ctx.require_powershell()?
+        .build_command(ctx, &literal_command(DISPATCH, script, args)?, false)?
+        .status_checked()
+}
+
 pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
     let scoop = require("scoop")?;
     let script = scoop.with_extension("ps1");
@@ -64,11 +70,7 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
     let powershell = ctx.require_powershell()?;
     print_separator("Scoop");
 
-    let dispatch = |args: &[&str]| {
-        powershell
-            .build_command(ctx, &literal_command(DISPATCH, &script, args)?, false)?
-            .status_checked()
-    };
+    let dispatch = |args: &[&str]| dispatch(ctx, &script, args);
     dispatch(&["update"])?;
     crate::error::run_package_batch(
         || dispatch(&["update", "*"]),

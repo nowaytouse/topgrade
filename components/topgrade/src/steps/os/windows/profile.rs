@@ -74,7 +74,7 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
             Path::new(LOG).join("PythonLauncher-latest.json"),
         ),
         Step::WindowsScoopRolling => (
-            scoop::rolling(mode, check),
+            scoop::rolling(ctx, check),
             Path::new(LOG).join("ScoopRolling-latest.json"),
         ),
         Step::WindowsNushellPlugins => (

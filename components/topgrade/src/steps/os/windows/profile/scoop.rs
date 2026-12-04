@@ -1,5 +1,5 @@
 use super::{field, output, read_json, scoop_root};
-use crate::{command::CommandExt, execution_context::RunType};
+use crate::execution_context::{ExecutionContext, RunType};
 use color_eyre::eyre::{Result, ensure, eyre};
 use regex::Regex;
 use serde_json::{Value, json};
@@ -76,7 +76,8 @@ fn hashes(manifest: &Value, app: &str) -> Result<Vec<String>> {
     }
     Ok(hashes.into_iter().map(str::to_ascii_lowercase).collect())
 }
-pub(super) fn rolling(mode: RunType, check: bool) -> Result<Value> {
+pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
+    let mode = ctx.run_type();
     let root = scoop_root()?;
     let mut items = Vec::new();
     for app in ["nodejs-nightly", "bun-canary"] {
@@ -97,11 +98,7 @@ pub(super) fn rolling(mode: RunType, check: bool) -> Result<Value> {
         let wanted = hashes(&catalog, app)?;
         let pending = advance(app, old, new, hashes(&before, app)? != wanted)?;
         if pending && !check {
-            mode.execute(root.join("apps/pwsh-beta/current/pwsh.exe"))
-                .args(["-NoProfile", "-File"])
-                .arg(root.join("shims/scoop.ps1"))
-                .args(["update", "--force", app])
-                .status_checked()?;
+            super::super::scoop::dispatch(ctx, &root.join("shims/scoop.ps1"), &["update", "--force", app])?;
             let actual = read_json(&manifest)?;
             ensure!(
                 actual["version"] == new && hashes(&actual, app)? == wanted,
