@@ -104,6 +104,10 @@ elif len(args) == 4 and args[:2] == ["studio-llvm-worker", "automatic"]:
   done = journal.with_suffix(".json.done")
   done.write_text(__import__("json").dumps({"verified":str(keg)})); done.chmod(0o600)
  else: assert step == "llvm_stable"
+elif args[:3] == ["fetch", "--formula", "--HEAD"]:
+ assert (root/"var/homebrew/pinned/llvm").is_symlink()
+ if os.environ.get("TEST_HEAD_FETCH_FAIL"): sys.exit(45)
+ (root/"prefetched-heads").write_text("\n".join(args[3:]))
 elif args[:1] == ["upgrade"]:
  if os.environ.get("HOMEBREW_NO_INSTALL_CLEANUP") != "1":
   print("missing cleanup protection", file=sys.stderr); sys.exit(31)
@@ -881,6 +885,25 @@ def cargo_linkage_before_llvm(f, pinned=False):
     f.assert_restored()
 
 
+def active_head_fetch_precedes_bulk_plan(f, fail=False):
+    for short, version in (("exiftool", "HEAD-deadbee_1"), ("gh", "1.0")):
+        keg = f.root / "Cellar" / short / version
+        keg.mkdir(parents=True)
+        (f.root / "opt" / short).symlink_to(keg)
+    result = f.run(TEST_INSTALLED="llvm\nexiftool\ngh", TEST_OUTDATED="exiftool\ngh",
+                   TEST_HEAD_FETCH_FAIL="1" if fail else "")
+    events = f.events()
+    fetch = events.index("brew fetch --formula --HEAD exiftool")
+    plan = "brew upgrade --dry-run --formula --fetch-HEAD exiftool gh"
+    if fail:
+        assert result.returncode and plan not in events, result.stdout
+        assert "brew upgrade --formula --fetch-HEAD exiftool gh" not in events
+    else:
+        assert result.returncode == 0 and fetch < events.index(plan), result.stdout
+        assert (f.root / "prefetched-heads").read_text() == "exiftool"
+    f.assert_restored()
+
+
 def llvm_update_lock_guard(f, kind):
     lock = f.root / "var/homebrew/locks/update"
     protected = f.root / "existing-lock"
@@ -1296,6 +1319,8 @@ if native:
         ("stable LLVM runs before its consumers and preview runs after", llvm_channels_run_in_order),
         ("Cargo's libgit2 bottle is updated before LLVM and JPEG XL", cargo_linkage_before_llvm),
         ("an explicitly pinned libgit2 remains untouched when Cargo is broken", lambda f: cargo_linkage_before_llvm(f, True)),
+        ("only active HEAD sources are fetched before the bulk plan", active_head_fetch_precedes_bulk_plan),
+        ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
         ("held Homebrew update lock prevents LLVM writes", lambda f: llvm_update_lock_guard(f, "held")),
         ("symlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "symlink")),
         ("hardlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "hardlink")),

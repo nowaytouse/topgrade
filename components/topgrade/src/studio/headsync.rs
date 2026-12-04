@@ -312,6 +312,7 @@ impl Headsync {
                 let pending = self.outdated(&[libgit2])?;
                 if !pending.is_empty() {
                     println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
+                    self.fetch_active_heads(&command_path(self.brew(&["--prefix"]))?, &pending)?;
                     self.preflight_remaining(&pending)?;
                     status(
                         self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
@@ -928,6 +929,32 @@ impl Headsync {
             .wrap_err("invalid Homebrew outdated result")
     }
 
+    fn fetch_active_heads(&self, prefix: &Path, outdated: &[String]) -> Result<()> {
+        // A stable release bump can mark a HEAD keg outdated before Brew refreshes its
+        // cached checkout. Plan in a fresh Brew process after fetching the selected HEADs.
+        let mut heads = Vec::new();
+        for formula in outdated {
+            match fs::read_link(prefix.join("opt").join(basename(formula))) {
+                Ok(target)
+                    if target
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|v| v.starts_with("HEAD-")) =>
+                {
+                    heads.push(formula);
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).wrap_err_with(|| format!("Inspect active Homebrew keg for {formula}")),
+            }
+        }
+        if !heads.is_empty() {
+            status(self.brew(&["fetch", "--formula", "--HEAD"]).args(heads))
+                .wrap_err("Fetch active HEAD sources before planning formula upgrades")?;
+        }
+        Ok(())
+    }
+
     fn upgrade_remaining(
         &self,
         outdated: &[String],
@@ -967,6 +994,7 @@ impl Headsync {
         // durably and restored on every exit path (including an interrupted
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
+        self.fetch_active_heads(&prefix, outdated)?;
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
         let mut attempted = false;
         let operation = (|| -> Result<()> {
