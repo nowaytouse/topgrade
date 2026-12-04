@@ -48,6 +48,25 @@ Dir.mktmpdir do |temporary|
   llvm_prepare_head_cache(cache, revision)
   raise "Wrong cache content" unless File.read(cache/"example.txt") == "synthetic source\n"
   raise "Wrong cache commit" unless llvm_capture(git, "-C", cache.to_s, "rev-parse", "HEAD") == revision
+  short = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--short=7", revision)
+  formula = Struct.new(:version, :selected) do
+    def update_head_version = version.update_commit(selected)
+    def pkg_version = version
+  end.new(Version.new("HEAD"), short)
+  llvm_verify_head_candidate(formula, cache, revision)
+  formula.selected = "deadbeef"
+  begin
+    llvm_verify_head_candidate(formula, cache, revision)
+    raise "Keg from a different HEAD was accepted"
+  rescue RuntimeError => error
+    raise unless error.message.include?("expected HEAD-#{short}")
+  end
+  begin
+    llvm_verify_head_candidate(formula, cache, "0" * 40)
+    raise "Unreviewed source was accepted"
+  rescue RuntimeError => error
+    raise unless error.message.start_with?("LLVM main changed during fetch")
+  end
   shallow = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--is-shallow-repository")
   filter = llvm_capture(git, "-C", cache.to_s, "config", "remote.origin.partialclonefilter")
   raise "Expected a non-shallow partial clone" unless shallow == "false" && filter == "blob:none"

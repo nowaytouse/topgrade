@@ -82,11 +82,12 @@ elif len(args) == 4 and args[:2] == ["studio-llvm-worker", "automatic"]:
  assert os.environ["HOMEBREW_NO_AUTO_UPDATE"] == "1"
  if step == "llvm_head":
   assert pathlib.Path(os.environ["HOMEBREW_CACHE"]).is_relative_to(root/"home")
+  assert os.environ.get("HOMEBREW_NO_GITHUB_API") == "1"
   if mode := os.environ.get("TEST_LLVM_HEAD_FAIL"):
    journal.write_text("{}"); journal.chmod(0o600)
    if mode == "recovered":
     done = journal.with_suffix(".json.done")
-    done.write_text('{"restored":true}'); done.chmod(0o600)
+    done.write_text('{"restored":true,"error":"synthetic LLVM build failure"}'); done.chmod(0o600)
    print("synthetic LLVM preview interruption", file=sys.stderr); sys.exit(49)
  elif os.environ.get("TEST_LLVM_STABLE_FAIL") == "1":
   print("synthetic stable LLVM failure", file=sys.stderr); sys.exit(48)
@@ -935,12 +936,12 @@ def llvm_preview_failure_keeps_completed_formula_updates(f, restored=True):
     assert events.count("brew upgrade --formula --fetch-HEAD llama.cpp") == 1, events
     if restored:
         assert "Homebrew still reports outdated formulae: z3" in result.stdout, result.stdout
-        assert "LLVM preview update did not complete; restoration check passed" in result.stdout, result.stdout
+        assert "LLVM preview update did not complete; previous links restored: synthetic LLVM build failure" in result.stdout, result.stdout
         assert "HEAD sync transaction: OK" in result.stdout, result.stdout
         assert not list(f.state.glob("llvm_*-before.json*"))
     else:
         assert "LLVM restoration was incomplete" in result.stdout, result.stdout
-        assert "restoration check passed" not in result.stdout, result.stdout
+        assert "previous links restored" not in result.stdout, result.stdout
         assert (f.state / "llvm_head-before.json").exists()
     f.assert_restored()
 

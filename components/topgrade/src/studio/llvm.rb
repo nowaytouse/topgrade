@@ -130,6 +130,18 @@ def llvm_prepare_head_cache(cache, revision)
   end
 end
 
+def llvm_verify_head_candidate(formula, cache, revision)
+  git = "/usr/bin/git"
+  fetched = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--verify", "HEAD")
+  raise "LLVM main changed during fetch. Review the new revision first." unless fetched == revision
+
+  short = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--short=#{GitDownloadStrategy::MINIMUM_COMMIT_HASH_LENGTH}", fetched)
+  formula.update_head_version
+  unless formula.version.commit == short
+    raise "Homebrew selected #{formula.pkg_version} for the fetched LLVM commit #{fetched}; expected HEAD-#{short}"
+  end
+end
+
 def llvm_compatibility_present?
   [HOMEBREW_CELLAR/"llvm", HOMEBREW_PREFIX/"opt/llvm", HOMEBREW_PREFIX/"var/homebrew/pinned/llvm",
    HOMEBREW_PREFIX/"var/homebrew/pinned/.llvm.topgrade-headsync-suspended"].any? do |path|
@@ -348,12 +360,7 @@ def llvm_run(formula, snapshot, journal)
     cache = formula.head.downloader.cached_location unless stable
     llvm_prepare_head_cache(cache, version) unless stable
     installer.fetch
-    unless stable
-      fetched = llvm_capture("/usr/bin/git", "-C", cache.to_s, "rev-parse", "--verify", "HEAD")
-      raise "LLVM main changed during fetch. Review the new revision first." unless fetched == version
-
-      formula.update_head_version
-    end
+    llvm_verify_head_candidate(formula, cache, version) unless stable
     raise "LLVM candidate already exists at #{formula.prefix}; retaining it" if File.exist?(formula.prefix)
     candidate_path = formula.prefix.to_s
     raise "LLVM formula changed during fetch" unless llvm_formula_digest(formula) == snapshot[:formula_sha256]
@@ -401,8 +408,8 @@ def llvm_run(formula, snapshot, journal)
       unless failures.empty?
         raise "#{error.message}\nLLVM restoration incomplete. Previous links saved at #{journal}. #{failures.join("; ")}"
       end
-      llvm_write_journal(journal + ".done", {restored: true})
-      warn "Restored the previous LLVM links. See #{journal}."
+      llvm_write_journal(journal + ".done", {restored: true, error: error.message.lines.first.to_s.strip[0, 512]})
+      warn "Restored the previous LLVM links."
     end
     raise
   else

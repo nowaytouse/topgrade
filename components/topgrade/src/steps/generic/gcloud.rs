@@ -13,7 +13,12 @@ const GCLOUD_WORKAROUND: &str = "WARNING: Known issue encountered updating Pytho
 const GOOGLE_ALTERNATE_MANIFEST: &str = "https://dl-ssl.google.com/dl/cloudsdk/channels/rapid/components-2.json";
 const START: &str = "Beginning update. This process may take several minutes.";
 
-fn manifest_transport_failure(output: &str) -> bool {
+fn manifest_transport_failure(output: &str, alternate: bool) -> bool {
+    let host = if alternate {
+        "dl-ssl.google.com"
+    } else {
+        "dl.google.com"
+    };
     let mut starts = 0;
     let mut errors = 0;
     for line in output.lines() {
@@ -27,7 +32,7 @@ fn manifest_transport_failure(output: &str) -> bool {
             _ => {
                 let reason = ["SSLError", "ConnectionError"].iter().any(|kind| {
                     line.starts_with(&format!(
-                        "ERROR: gcloud crashed ({kind}): HTTPSConnectionPool(host='dl.google.com', port=443): Max retries exceeded with url: /dl/cloudsdk/channels/rapid/components-2.json "
+                        "ERROR: gcloud crashed ({kind}): HTTPSConnectionPool(host='{host}', port=443): Max retries exceeded with url: /dl/cloudsdk/channels/rapid/components-2.json "
                     ))
                 });
                 let known_failure = (line.contains("SSLEOFError") && line.contains("UNEXPECTED_EOF_WHILE_READING"))
@@ -90,16 +95,16 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
         if output.status.success() {
             return Ok(());
         }
-        if !manifest_transport_failure(&format!("{stdout}\n{stderr}")) {
+        if !manifest_transport_failure(&format!("{stdout}\n{stderr}"), alternate) {
             return Err(NoAutomaticRetry(format!("gcloud component update failed ({})", output.status)).into());
         }
         let Some(seconds) = delays.next() else {
             return Err(NoAutomaticRetry(format!(
-                "gcloud could not fetch the official manifest after three attempts ({}). Check this process's proxy settings and connectivity to dl.google.com.", output.status
+                "gcloud could not fetch the official manifest after three attempts ({}). Check connectivity to dl.google.com and dl-ssl.google.com.", output.status
             )).into());
         };
         eprintln!("Official gcloud manifest connection failed before updates began. Retrying in {seconds}s.");
-        alternate = delays.len() == 0;
+        alternate = !alternate;
         wait(Duration::from_secs(seconds));
     }
 }
@@ -143,10 +148,12 @@ mod tests {
         let manifest = "ERROR: gcloud crashed (SSLError): HTTPSConnectionPool(host='dl.google.com', port=443): Max retries exceeded with url: /dl/cloudsdk/channels/rapid/components-2.json (SSLEOFError: UNEXPECTED_EOF_WHILE_READING)";
         let executable = directory.path().join("gcloud");
         fs::write(&executable, format!(
-            "#!/bin/sh\necho call >> \"$0.calls\"\n[ \"$(wc -l < \"$0.calls\")\" -ge 3 ] && [ \"$CLOUDSDK_COMPONENT_MANAGER_ORIGINAL_SNAPSHOT_URL\" = '{GOOGLE_ALTERNATE_MANIFEST}' ] && exit 0\necho '{START}'\ncat >&2 <<'ERROR'\n{manifest}\nERROR\nexit 1\n"
+            "#!/bin/sh\necho call >> \"$0.calls\"\n[ \"$CLOUDSDK_COMPONENT_MANAGER_ORIGINAL_SNAPSHOT_URL\" = '{GOOGLE_ALTERNATE_MANIFEST}' ] && exit 0\necho '{START}'\ncat >&2 <<'ERROR'\n{manifest}\nERROR\nexit 1\n"
         )).unwrap();
         fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
-        update_at(RunType::Wet, &executable, |_| {}).unwrap();
+        let mut delays = Vec::new();
+        update_at(RunType::Wet, &executable, |d| delays.push(d.as_secs())).unwrap();
+        assert_eq!(delays, [2]);
         for (stderr, status, expected_calls) in [
             (manifest, 1, 3),
             (GCLOUD_WORKAROUND, 0, 1),
@@ -160,7 +167,18 @@ mod tests {
             let counter = executable.with_extension("calls");
             fs::write(&counter, "").unwrap();
             let script = format!(
-                "#!/bin/sh\necho call >> \"$0.calls\"\necho '{START}'\ncat >&2 <<'ERROR'\n{stderr}\nERROR\nexit {status}\n"
+                r#"#!/bin/sh
+echo call >> "$0.calls"
+echo '{START}'
+host=dl.google.com
+if [ "$CLOUDSDK_COMPONENT_MANAGER_ORIGINAL_SNAPSHOT_URL" = '{GOOGLE_ALTERNATE_MANIFEST}' ]; then
+    host=dl-ssl.google.com
+fi
+sed "s/dl\.google\.com/$host/g" >&2 <<'ERROR'
+{stderr}
+ERROR
+exit {status}
+"#
             );
             fs::write(&executable, script).unwrap();
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o700)).unwrap();
@@ -190,13 +208,19 @@ mod tests {
     #[test]
     fn gcloud_retries_only_the_official_pre_operation_envelope() {
         let error = "ERROR: gcloud crashed (SSLError): HTTPSConnectionPool(host='dl.google.com', port=443): Max retries exceeded with url: /dl/cloudsdk/channels/rapid/components-2.json (SSLEOFError: UNEXPECTED_EOF_WHILE_READING)";
-        assert!(manifest_transport_failure(&format!("{START}\n{error}\n")));
-        assert!(!manifest_transport_failure(&format!(
-            "{START}\n{error}\nInstalling component"
-        )));
-        assert!(!manifest_transport_failure(&format!(
-            "{START}\n{}",
-            error.replace("dl.google.com", "example.test")
-        )));
+        let report = format!("{START}\n{error}\n");
+        assert!(manifest_transport_failure(&report, false));
+        assert!(manifest_transport_failure(
+            &report.replace("dl.google.com", "dl-ssl.google.com"),
+            true
+        ));
+        assert!(!manifest_transport_failure(
+            &format!("{report}Installing component"),
+            false
+        ));
+        assert!(!manifest_transport_failure(
+            &report.replace("dl.google.com", "example.test"),
+            false
+        ));
     }
 }

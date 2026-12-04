@@ -139,11 +139,12 @@ fn attach_head_cache(command: &mut Command, home: &Path) -> Result<()> {
         return Err(error.into());
     }
     check_dir(&cache, true)?;
-    command.env("HOMEBREW_CACHE", cache);
+    // The installer and its offline build child must name the keg from the same Git checkout.
+    command.env("HOMEBREW_CACHE", cache).env("HOMEBREW_NO_GITHUB_API", "1");
     Ok(())
 }
 
-pub(super) fn automatic_journal(state: &Path, step: Step) -> Result<std::path::PathBuf> {
+pub(super) fn automatic_journal(state: &Path, step: Step) -> Result<(std::path::PathBuf, Option<String>)> {
     let journal = state.join(format!("{}-before.json", step.id()));
     let done = journal.with_extension("json.done");
     let pending = exists(&journal)?;
@@ -156,15 +157,21 @@ pub(super) fn automatic_journal(state: &Path, step: Step) -> Result<std::path::P
     if completed {
         let mut file = open_file(&done, true, super::MAX_JSON)?;
         let receipt: serde_json::Value = serde_json::from_slice(&super::read_json_bytes(&mut file)?)?;
-        ensure!(
-            receipt.get("restored").and_then(serde_json::Value::as_bool) == Some(true)
-                || receipt
-                    .get("verified")
-                    .and_then(serde_json::Value::as_str)
-                    .is_some_and(|path| Path::new(path).is_absolute()),
-            "Invalid LLVM completion receipt: {}",
-            done.display()
-        );
+        let outcome = if receipt.get("restored").and_then(serde_json::Value::as_bool) == Some(true) {
+            let reason = receipt.get("error").and_then(serde_json::Value::as_str);
+            reason.map_or_else(
+                || "previous links restored".into(),
+                |s| format!("previous links restored: {s}"),
+            )
+        } else if receipt
+            .get("verified")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|path| Path::new(path).is_absolute())
+        {
+            "activation verified before cleanup".into()
+        } else {
+            color_eyre::eyre::bail!("Invalid LLVM completion receipt: {}", done.display());
+        };
         if pending {
             open_file(&journal, true, super::MAX_JSON)?;
             fs::remove_file(&journal)?;
@@ -172,8 +179,9 @@ pub(super) fn automatic_journal(state: &Path, step: Step) -> Result<std::path::P
         }
         fs::remove_file(done)?;
         fs::File::open(state)?.sync_all()?;
+        return Ok((journal, Some(outcome)));
     }
-    Ok(journal)
+    Ok((journal, None))
 }
 
 pub(super) fn automatic(
@@ -185,7 +193,7 @@ pub(super) fn automatic(
     execute: impl FnOnce(&mut Command) -> Result<()>,
 ) -> Result<()> {
     let state = state.canonicalize()?;
-    let journal = automatic_journal(&state, step)?;
+    let (journal, _) = automatic_journal(&state, step)?;
     let worker = worker_script(&state)?;
     let mut command = command("automatic", step, brew, prefix, worker.path(), make)?;
     if step == Step::LlvmHead {
@@ -194,13 +202,11 @@ pub(super) fn automatic(
         attach_head_cache(&mut command, &home)?;
     }
     let result = execute(command.arg(journal));
-    automatic_journal(&state, step)?;
+    let (_, outcome) = automatic_journal(&state, step)?;
     if step == Step::LlvmHead {
         return result.map_err(|error| {
-            PartialStep(format!(
-                "LLVM preview update did not complete; restoration check passed: {error:#}"
-            ))
-            .into()
+            let outcome = outcome.as_deref().unwrap_or("no pending recovery journal");
+            PartialStep(format!("LLVM preview update did not complete; {outcome}: {error:#}")).into()
         });
     }
     result
