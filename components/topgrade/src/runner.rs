@@ -113,7 +113,7 @@ impl<'a> Runner<'a> {
                     break;
                 }
                 Err(e) if e.downcast_ref::<PartialStep>().is_some() => {
-                    self.push_result(key, StepResult::Partial(e.to_string()));
+                    self.push_result(key, StepResult::Partial(format!("{e:#}")));
                     break;
                 }
                 Err(e) if e.downcast_ref::<MissingSudo>().is_some() => {
@@ -201,7 +201,7 @@ impl<'a> Runner<'a> {
         let outcome = match result {
             Ok(()) => self.completed(),
             Err(error) if error.downcast_ref::<DryRun>().is_some() => StepResult::DryRun,
-            Err(error) if error.downcast_ref::<PartialStep>().is_some() => StepResult::Partial(error.to_string()),
+            Err(error) if error.downcast_ref::<PartialStep>().is_some() => StepResult::Partial(format!("{error:#}")),
             Err(error) if error.downcast_ref::<SkipStep>().is_some() => StepResult::Skipped(error.to_string()),
             Err(error) if error.downcast_ref::<MissingSudo>().is_some() => StepResult::SkippedMissingSudo,
             Err(error) => {

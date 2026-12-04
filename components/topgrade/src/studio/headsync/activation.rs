@@ -1,0 +1,319 @@
+use std::{
+    fs,
+    os::unix::fs::PermissionsExt,
+    path::{Component, Path, PathBuf},
+};
+
+use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
+
+use serde::{Deserialize, Serialize};
+
+use super::{
+    super::{MAX_JSON, exists, open_file, read_json_bytes},
+    basename, names,
+};
+
+const PENDING: &str = "formula-links-pending.json";
+
+pub(super) fn prepare(state: &Path, prefix: &Path, batch: &[&str]) -> Result<()> {
+    let linked = batch
+        .iter()
+        .filter_map(|name| LinkedFormula::capture(prefix, name).transpose())
+        .collect::<Result<Vec<_>>>()?;
+    if !linked.is_empty() {
+        let mut file = tempfile::NamedTempFile::new_in(state)?;
+        serde_json::to_writer(file.as_file_mut(), &linked)?;
+        ensure!(
+            file.as_file().metadata()?.len() <= MAX_JSON,
+            "Homebrew activation record exceeds its size limit"
+        );
+        file.as_file().sync_all()?;
+        file.persist_noclobber(state.join(PENDING))?;
+        fs::File::open(state)?.sync_all()?;
+    }
+    Ok(())
+}
+
+pub(super) fn finish(state: &Path, prefix: &Path) -> Result<()> {
+    let path = state.join(PENDING);
+    if !exists(&path)? {
+        return Ok(());
+    }
+    let records: Vec<LinkedFormula> =
+        serde_json::from_slice(&read_json_bytes(&mut open_file(&path, true, MAX_JSON)?)?)?;
+    ensure!(!records.is_empty(), "Empty Homebrew activation record");
+    let mut problems = Vec::new();
+    for record in records {
+        if let Err(error) = record.verify(prefix, true) {
+            problems.push(format!("{}: {error:#}", record.name));
+        }
+    }
+    ensure!(
+        problems.is_empty(),
+        "Homebrew activation is incomplete. Inspect the listed links before retrying. Record: {}\n{}",
+        path.display(),
+        problems.join("\n")
+    );
+    fs::remove_file(&path)?;
+    fs::File::open(state)?.sync_all()?;
+    Ok(())
+}
+
+/// Only verify entry points that Homebrew actually owned before this upgrade.
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LinkedFormula {
+    name: String,
+    version: String,
+    commands: Vec<PathBuf>,
+}
+
+impl LinkedFormula {
+    fn capture(prefix: &Path, name: &str) -> Result<Option<Self>> {
+        let short = basename(name);
+        if !exists(&prefix.join("var/homebrew/linked").join(short))? {
+            return Ok(None); // keg-only and deliberately unlinked installations
+        }
+        let keg = linked_keg(prefix, short)?;
+        let mut commands = Vec::new();
+        for dir in ["bin", "sbin"] {
+            if !keg.join(dir).try_exists()? {
+                continue;
+            }
+            for entry in fs::read_dir(keg.join(dir))? {
+                let path = Path::new(dir).join(entry?.file_name());
+                let public = prefix.join(&path);
+                let installed = keg.join(&path);
+                if executable(&installed)?
+                    && public.is_symlink()
+                    && public.try_exists()?
+                    && public.canonicalize()? == installed.canonicalize()?
+                {
+                    commands.push(path);
+                }
+            }
+        }
+        Ok(Some(Self {
+            name: name.to_owned(),
+            version: version(&keg)?.to_owned(),
+            commands,
+        }))
+    }
+
+    fn verify(&self, prefix: &Path, repair_missing: bool) -> Result<()> {
+        ensure!(
+            names(&self.name)? == [self.name.as_str()],
+            "Invalid formula in Homebrew activation record"
+        );
+        let keg = linked_keg(prefix, basename(&self.name))?;
+        let current = version(&keg)?;
+        ensure!(
+            current.starts_with("HEAD-") == self.version.starts_with("HEAD-"),
+            "{} changed its installed HEAD/stable channel",
+            self.name
+        );
+        for path in &self.commands {
+            let mut parts = path.components();
+            ensure!(
+                matches!(parts.next(), Some(Component::Normal(d)) if d == "bin" || d == "sbin")
+                    && matches!(parts.next(), Some(Component::Normal(_)))
+                    && parts.next().is_none(),
+                "Invalid command path in Homebrew activation record"
+            );
+            let installed = keg.join(path);
+            // An upstream release can retire or rename a command.
+            let public = prefix.join(path);
+            if current == self.version || exists(&installed)? {
+                if repair_missing && !exists(&public)? && executable(&installed)? {
+                    let parent = public.parent().expect("validated command path");
+                    let receipt = keg.join("INSTALL_RECEIPT.json");
+                    let tab: serde_json::Value =
+                        serde_json::from_slice(&read_json_bytes(&mut open_file(&receipt, false, MAX_JSON)?)?)?;
+                    let tap = self.name.rsplit_once('/').map_or("homebrew/core", |(tap, _)| tap);
+                    let spec = if current.starts_with("HEAD-") { "head" } else { "stable" };
+                    ensure!(
+                        tab.pointer("/source/tap").and_then(|v| v.as_str()) == Some(tap)
+                            && tab.pointer("/source/spec").and_then(|v| v.as_str()) == Some(spec)
+                            && parent.canonicalize()? == parent
+                            && installed.canonicalize()?.starts_with(&keg),
+                        "Cannot confirm Homebrew ownership to restore {}",
+                        public.display()
+                    );
+                    // symlink(2) fails if another process has already placed anything here.
+                    std::os::unix::fs::symlink(Path::new("..").join(installed.strip_prefix(prefix)?), &public)
+                        .wrap_err_with(|| format!("Cannot restore {}", public.display()))?;
+                    ensure!(
+                        linked_keg(prefix, basename(&self.name))? == keg,
+                        "{} switched kegs during link recovery",
+                        self.name
+                    );
+                    println!("Restored {} from the verified {} keg", public.display(), self.name);
+                }
+                ensure!(
+                    executable(&installed)?
+                        && public.is_symlink()
+                        && public.try_exists()?
+                        && public.canonicalize()? == installed.canonicalize()?,
+                    "{} no longer exposes {} from its active keg {}",
+                    self.name,
+                    public.display(),
+                    keg.display()
+                );
+            } else if public.is_symlink() {
+                let rack = keg.parent().expect("validated formula rack");
+                ensure!(
+                    public.try_exists()? && !public.canonicalize()?.starts_with(rack),
+                    "Retired command {} still selects a missing or obsolete {} executable",
+                    public.display(),
+                    self.name
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+fn version(keg: &Path) -> Result<&str> {
+    keg.file_name()
+        .and_then(|v| v.to_str())
+        .wrap_err("Missing Homebrew keg version")
+}
+
+fn executable(path: &Path) -> Result<bool> {
+    match fs::metadata(path) {
+        Ok(meta) => Ok(meta.is_file() && meta.permissions().mode() & 0o111 != 0),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(e).wrap_err_with(|| format!("Cannot inspect {}", path.display())),
+    }
+}
+
+fn linked_keg(prefix: &Path, short: &str) -> Result<PathBuf> {
+    let opt = prefix.join("opt").join(short);
+    let linked = prefix.join("var/homebrew/linked").join(short);
+    let keg = opt
+        .canonicalize()
+        .wrap_err_with(|| format!("Cannot resolve {}", opt.display()))?;
+    ensure!(
+        opt.is_symlink()
+            && keg.is_dir()
+            && keg.parent() == Some(prefix.join("Cellar").join(short).as_path())
+            && linked.is_symlink()
+            && linked
+                .canonicalize()
+                .wrap_err_with(|| format!("Cannot resolve {}", linked.display()))?
+                == keg,
+        "{} and {} must select the same {} keg",
+        opt.display(),
+        linked.display(),
+        short
+    );
+    ensure!(
+        keg.join("INSTALL_RECEIPT.json")
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file()),
+        "Missing Homebrew installation receipt in {}",
+        keg.display()
+    );
+    Ok(keg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn activation_survives_interruption_and_respects_user_owned_and_retired_commands() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prefix = root.path().canonicalize()?;
+        let state = prefix.join("state");
+        let old = prefix.join("Cellar/tool/HEAD-aaaaaaa");
+        let new = prefix.join("Cellar/tool/HEAD-bbbbbbb");
+        for parent in [
+            &state,
+            &prefix.join("opt"),
+            &prefix.join("var/homebrew/linked"),
+            &prefix.join("bin"),
+            &old.join("bin"),
+            &new.join("bin"),
+        ] {
+            fs::create_dir_all(parent)?;
+        }
+        for keg in [&old, &new] {
+            fs::write(
+                keg.join("INSTALL_RECEIPT.json"),
+                r#"{"source":{"tap":"homebrew/core","spec":"head"}}"#,
+            )?;
+            fs::write(keg.join("bin/keep"), "command")?;
+            fs::set_permissions(keg.join("bin/keep"), fs::Permissions::from_mode(0o755))?;
+            fs::write(keg.join("bin/custom"), "vendor copy")?;
+        }
+        fs::write(old.join("bin/retired"), "command")?;
+        fs::set_permissions(old.join("bin/retired"), fs::Permissions::from_mode(0o755))?;
+        fs::write(prefix.join("bin/custom"), "my command")?;
+        let opt = prefix.join("opt/tool");
+        let linked = prefix.join("var/homebrew/linked/tool");
+        symlink(&old, &opt)?;
+        prepare(&state, &prefix, &["tool"])?;
+        assert!(!state.join(PENDING).exists(), "intentionally unlinked");
+        symlink(&old, &linked)?;
+        symlink(opt.join("bin/keep"), prefix.join("bin/keep"))?;
+        symlink(old.join("bin/retired"), prefix.join("bin/retired"))?;
+        prepare(&state, &prefix, &["tool"])?;
+        assert!(
+            prepare(&state, &prefix, &["tool"]).is_err(),
+            "never overwrite a pending record"
+        );
+        for link in [opt, linked] {
+            fs::remove_file(&link)?;
+            symlink(&new, link)?;
+        }
+        assert!(finish(&state, &prefix).unwrap_err().to_string().contains("bin/retired"));
+        assert!(state.join(PENDING).exists());
+        fs::remove_file(prefix.join("bin/retired"))?;
+        fs::set_permissions(new.join("bin/keep"), fs::Permissions::from_mode(0o644))?;
+        assert!(finish(&state, &prefix).unwrap_err().to_string().contains("bin/keep"));
+        fs::set_permissions(new.join("bin/keep"), fs::Permissions::from_mode(0o755))?;
+        fs::remove_file(prefix.join("bin/keep"))?;
+        fs::write(
+            new.join("INSTALL_RECEIPT.json"),
+            r#"{"source":{"tap":"other/tools","spec":"head"}}"#,
+        )?;
+        assert!(finish(&state, &prefix).is_err());
+        assert!(!exists(&prefix.join("bin/keep"))?);
+        fs::write(
+            new.join("INSTALL_RECEIPT.json"),
+            r#"{"source":{"tap":"homebrew/core","spec":"head"}}"#,
+        )?;
+        finish(&state, &prefix)?;
+        assert_eq!(prefix.join("bin/keep").canonicalize()?, new.join("bin/keep"));
+        finish(&state, &prefix)?;
+        assert!(!state.join(PENDING).exists());
+        assert_eq!(fs::read_to_string(prefix.join("bin/custom"))?, "my command");
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "reads the explicitly selected local Homebrew linked kegs"]
+    fn local_linked_formulae_round_trip_without_modifying_homebrew() -> Result<()> {
+        let prefix =
+            PathBuf::from(std::env::var_os("TOPGRADE_TEST_BREW_PREFIX").wrap_err("Set TOPGRADE_TEST_BREW_PREFIX")?)
+                .canonicalize()?;
+        let links = fs::read_dir(prefix.join("var/homebrew/linked"))?
+            .map(|entry| {
+                entry?
+                    .file_name()
+                    .into_string()
+                    .map_err(|_| std::io::Error::other("non-UTF8 formula name"))
+            })
+            .collect::<std::io::Result<Vec<String>>>()?;
+        ensure!(!links.is_empty(), "No linked formulae to verify");
+        for name in &links {
+            LinkedFormula::capture(&prefix, name)?
+                .wrap_err("Expected a linked formula")?
+                .verify(&prefix, false)?;
+        }
+        println!("Verified {} linked formulae", links.len());
+        Ok(())
+    }
+}

@@ -123,7 +123,10 @@ elif args[:1] == ["upgrade"]:
  if "--dry-run" in args:
   if os.environ.get("TEST_FAIL_PREFLIGHT") == "1":
    print("Pinned LLVM cannot satisfy llama.cpp",file=sys.stderr); sys.exit(44)
-  if target == "bulk" and os.environ.get("TEST_BULK_PLAN_LLVM") == "1":
+  if target == "bulk" and (dependency := os.environ.get("TEST_BULK_PLAN_DEPENDENCY")):
+   print(f"==> Would upgrade dependency: {dependency} 1 -> 2")
+  if (os.environ.get("TEST_PLAN_DRIFT") and args[-1:] == ["gh"]
+      and (root/"bulk-upgraded").exists()):
    print("==> Would upgrade dependency: llvm 23.1.5 -> 23.1.6")
   if target == "bulk" and os.environ.get("TEST_LLVM_STABLE_UPGRADE") == "1":
    assert (root/"opt/llvm").resolve().name == "23.1.6"
@@ -148,6 +151,10 @@ elif args[:1] == ["upgrade"]:
   upgraded = [arg.rsplit("/", 1)[-1] for arg in args[1:] if not arg.startswith("--")]
   with (root/"bulk-upgraded").open("a") as tracked:
    tracked.writelines(name+"\n" for name in upgraded if name not in still_outdated)
+  if loss := os.environ.get("TEST_LOST_ACTIVATION"):
+   (root/loss).unlink()
+   if os.environ.get("TEST_REPLACE_PUBLIC"): (root/loss).write_text("user-owned")
+   if os.environ.get("TEST_EXIT_AFTER_LINK_LOSS"): sys.exit(34)
 elif args[:1] == ["outdated"]:
  eligible={name.rsplit("/",1)[-1]:name for name in args[1:] if not name.startswith("--")}
  outdated=set(os.environ.get("TEST_OUTDATED", "topgrade").splitlines())
@@ -844,9 +851,9 @@ def remaining_upgrade_failure_restores_exact_llvm_pin(f):
     f.assert_restored()
 
 
-def remaining_llvm_dependency_plan_fails_closed(f):
-    result = f.run(TEST_OUTDATED="z3", TEST_BULK_PLAN_LLVM="1")
-    assert result.returncode != 0 and "would modify LLVM" in result.stdout, result.stdout
+def remaining_llvm_dependency_plan_fails_closed(f, dependency="llvm"):
+    result = f.run(TEST_OUTDATED="z3", TEST_BULK_PLAN_DEPENDENCY=dependency)
+    assert result.returncode != 0 and f"would modify protected formula {dependency}" in result.stdout, result.stdout
     events = f.events()
     assert "brew upgrade --dry-run --formula --fetch-HEAD z3" in events, events
     assert "brew upgrade --formula --fetch-HEAD z3" not in events, events
@@ -910,14 +917,62 @@ def active_head_fetch_precedes_bulk_plan(f, fail=False):
     f.assert_restored()
 
 
-def zsh_head_build_jobs(f):
+def zsh_head_build_jobs(f, drift=False):
     (f.root / "Cellar/zsh/HEAD-deadbee").mkdir(parents=True)
     (f.root / "opt/zsh").symlink_to(f.root / "Cellar/zsh/HEAD-deadbee")
-    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh", TEST_OUTDATED="gh\nzsh", TEST_ZSH_RACE="1")
-    assert result.returncode == 0, result.stdout
+    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh", TEST_OUTDATED="gh\nzsh", TEST_ZSH_RACE="1",
+                   TEST_PLAN_DRIFT="1" if drift else "")
+    assert (result.returncode != 0) == drift, result.stdout
     events = f.events()
-    assert events.index("brew upgrade --dry-run --formula --fetch-HEAD gh zsh") < events.index("brew upgrade --formula --fetch-HEAD zsh")
-    assert "brew upgrade --formula --fetch-HEAD gh" in events, events
+    first = events.index("brew upgrade --formula --fetch-HEAD zsh")
+    assert events.index("brew upgrade --dry-run --formula --fetch-HEAD zsh") < first
+    assert first < events.index("brew upgrade --dry-run --formula --fetch-HEAD gh")
+    assert ("brew upgrade --formula --fetch-HEAD gh" in events) != drift, events
+    assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
+    if drift:
+        assert "would modify protected formula llvm" in result.stdout, result.stdout
+    f.assert_restored()
+
+
+def linked_sample(f):
+    keg = f.root / "Cellar/sample/1.0"
+    (keg / "bin").mkdir(parents=True)
+    (keg / "INSTALL_RECEIPT.json").write_text('{"source":{"tap":"homebrew/core","spec":"stable"}}')
+    (keg / "bin/tool").write_text("example")
+    (keg / "bin/tool").chmod(0o755)
+    (f.root / "opt/sample").symlink_to(keg)
+    (f.root / "var/homebrew/linked/sample").symlink_to(keg)
+    (f.bin / "tool").symlink_to(keg / "bin/tool")
+    return keg
+
+
+def lost_activation(f, loss, failed=False, foreign=False):
+    keg = linked_sample(f)
+    result = f.run(TEST_INSTALLED="llvm\nsample", TEST_OUTDATED="sample", TEST_LOST_ACTIVATION=loss,
+                   TEST_EXIT_AFTER_LINK_LOSS="1" if failed else "", TEST_REPLACE_PUBLIC="1" if foreign else "",
+                   TEST_REQUIRE_NO_REPLAY="1")
+    pending = f.state / "formula-links-pending.json"
+    if loss == "bin/tool" and not foreign:
+        assert (result.returncode != 0) == failed and "Restored " in result.stdout, result.stdout
+        assert (f.bin / "tool").resolve(strict=True) == keg / "bin/tool" and not pending.exists()
+        if failed:
+            assert "34" in result.stdout, result.stdout
+        f.assert_restored()
+        return
+    assert result.returncode != 0 and "sample" in result.stdout and loss in result.stdout, result.stdout
+    if failed:
+        assert "34" in result.stdout, result.stdout
+    assert f.events().count("brew upgrade --formula --fetch-HEAD sample") == 1
+    assert pending.is_file(), result.stdout
+    (f.root / "events").write_text("")
+    retry = f.run(TEST_INSTALLED="llvm\nsample", TEST_OUTDATED="")
+    assert retry.returncode != 0 and "brew update" not in f.events(), retry.stdout
+    if foreign:
+        assert (f.root / loss).read_text() == "user-owned"
+        (f.root / loss).unlink()
+    (f.root / loss).symlink_to(keg if "linked/" in loss else keg / "bin/tool")
+    retry = f.run(TEST_INSTALLED="llvm\nsample", TEST_OUTDATED="")
+    assert retry.returncode == 0 and not pending.exists(), retry.stdout
     f.assert_restored()
 
 
@@ -956,14 +1011,14 @@ def rolling_llvm_without_compatibility_keg(f, missing=False, implicit=False):
     rack.rmdir()
     result = f.run(TEST_PINNED="", TEST_INSTALLED="nyamiiko/tools/llvm-head\nz3",
                    TEST_OUTDATED="z3", TEST_MISSING="rust: llvm" if missing else "",
-                   TEST_BULK_PLAN_LLVM="1" if implicit else "")
+                   TEST_BULK_PLAN_DEPENDENCY="llvm" if implicit else "")
     events = f.events()
     assert not any("automatic llvm_stable " in line for line in events), events
     if missing:
         assert result.returncode != 0 and "rust: llvm" in result.stdout, result.stdout
         assert not any(line.startswith("brew upgrade ") for line in events), events
     elif implicit:
-        assert result.returncode != 0 and "would modify LLVM" in result.stdout, result.stdout
+        assert result.returncode != 0 and "would modify protected formula llvm" in result.stdout, result.stdout
         assert "brew upgrade --formula --fetch-HEAD z3" not in events, events
     else:
         assert result.returncode == 0, result.stdout
@@ -1232,8 +1287,8 @@ def refuses_pinned_pair(f):
     f.assert_restored()
 
 
-def paused_upgrade(f):
-    env = f.env | {"TEST_HEADSYNC_NATIVE_CHILD": "1", "TEST_PAUSE_UPGRADE": "ggml"}
+def paused_upgrade(f, **overrides):
+    env = f.env | {"TEST_HEADSYNC_NATIVE_CHILD": "1", "TEST_PAUSE_UPGRADE": "ggml"} | overrides
     return subprocess.Popen(command, env=env, text=True, stdout=subprocess.PIPE,
                             stderr=subprocess.STDOUT, start_new_session=True)
 
@@ -1263,6 +1318,26 @@ def hard_interruption_recovers(f):
     assert journal.is_dir() and all(sha in p.read_text() for p in f.original)
     result = f.run(TEST_FAIL="update")
     assert result.returncode != 0 and "HEAD-sync transaction recovered" in result.stdout, result.stdout
+    f.assert_restored()
+
+
+def interrupted_formula_activation(f):
+    keg = linked_sample(f)
+    with paused_upgrade(f, TEST_PAUSE_UPGRADE="bulk", TEST_INSTALLED="llvm\nsample", TEST_OUTDATED="sample") as child:
+        try:
+            wait_for_paused_upgrade(f, child)
+            assert (f.state / "formula-links-pending.json").is_file()
+            (f.bin / "tool").unlink()
+        finally:
+            terminate_group(child)
+    (f.root / "events").write_text("")
+    result = f.run(TEST_INSTALLED="llvm\nsample", TEST_OUTDATED="")
+    assert result.returncode == 0 and "Restored " in result.stdout and "bin/tool" in result.stdout, result.stdout
+    assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
+    assert (f.bin / "tool").resolve(strict=True) == keg / "bin/tool"
+    result = f.run(TEST_INSTALLED="llvm\nsample", TEST_OUTDATED="")
+    assert result.returncode == 0 and not (f.state / "formula-links-pending.json").exists(), result.stdout
+    assert "brew upgrade --formula --fetch-HEAD sample" not in f.events()
     f.assert_restored()
 
 
@@ -1333,12 +1408,20 @@ if native:
         ("remaining LLVM pin is suspended while ordinary formulae upgrade", remaining_llvm_pin_is_suspended_for_upgrades),
         ("remaining formula failure restores exact stable LLVM pin", remaining_upgrade_failure_restores_exact_llvm_pin),
         ("remaining formula preflight refuses an unjournaled LLVM upgrade", remaining_llvm_dependency_plan_fails_closed),
+        ("implicit synchronized providers cannot bypass their own transaction", lambda f: remaining_llvm_dependency_plan_fails_closed(f, "llama.cpp")),
+        ("an interrupted ordinary upgrade verifies activation on restart", interrupted_formula_activation),
         ("stable LLVM runs before its consumers and preview runs after", llvm_channels_run_in_order),
         ("Cargo's libgit2 bottle is updated before LLVM and JPEG XL", cargo_linkage_before_llvm),
         ("an explicitly pinned libgit2 remains untouched when Cargo is broken", lambda f: cargo_linkage_before_llvm(f, True)),
         ("only active HEAD sources are fetched before the bulk plan", active_head_fetch_precedes_bulk_plan),
         ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
         ("only Zsh HEAD uses a single make job in mixed formula upgrades", zsh_head_build_jobs),
+        ("an intervening write invalidates the second batch's dry-run", lambda f: zsh_head_build_jobs(f, True)),
+        ("a successful upgrade must retain an exposed command", lambda f: lost_activation(f, "bin/tool")),
+        ("an occupied public path is preserved across retries", lambda f: lost_activation(f, "bin/tool", foreign=True)),
+        ("a failed batch retains the command error and foreign file", lambda f: lost_activation(f, "bin/tool", failed=True, foreign=True)),
+        ("a successful upgrade must retain its previously linked keg", lambda f: lost_activation(f, "var/homebrew/linked/sample")),
+        ("partial package failure reports a lost command as well", lambda f: lost_activation(f, "bin/tool", True)),
         ("held Homebrew update lock prevents LLVM writes", lambda f: llvm_update_lock_guard(f, "held")),
         ("symlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "symlink")),
         ("hardlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "hardlink")),
@@ -1388,4 +1471,6 @@ if native:
         ("parent-only SIGHUP waits for brew and restores both formulae", lambda f: deferred_parent_signal(f, signal.SIGHUP)),
     ]
 results = [case(name, callback) for name, callback in cases]
+if native and results and all(results):
+    print("Native HEAD-sync suite passed")
 raise SystemExit(0 if all(results) else 1)

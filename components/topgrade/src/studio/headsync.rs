@@ -24,6 +24,7 @@ use crate::{
     error::{PartialStep, TopgradeError},
 };
 
+mod activation;
 mod journal;
 mod llvm_pin;
 #[cfg(test)]
@@ -165,6 +166,9 @@ impl Headsync {
         for step in [super::Step::LlvmStable, super::Step::LlvmHead] {
             super::llvm::automatic_journal(&self.state.canonicalize()?, step)?;
         }
+        activation::finish(&self.state, &brew_prefix).wrap_err(crate::error::NoAutomaticRetry(
+            "Verify activation from the previous Homebrew batch before starting another".into(),
+        ))?;
 
         let result = self.upgrade(&txn);
         if result.is_ok() {
@@ -184,7 +188,10 @@ impl Headsync {
                 ))));
             }
         };
-        self.core_clean(txn.core(), "after transaction recovery")?;
+        self.core_clean(txn.core(), "after transaction recovery")
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew finished its update attempt; review the recovered core checkout".into(),
+            ))?;
         println!("homebrew/core: CLEAN\nHEAD sync transaction: OK");
         if !incomplete.is_empty() {
             return Err(PartialStep(incomplete.join(" | ")).into());
@@ -312,13 +319,16 @@ impl Headsync {
                 let pending = self.outdated(&[libgit2])?;
                 if !pending.is_empty() {
                     println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
-                    self.fetch_active_heads(&command_path(self.brew(&["--prefix"]))?, &pending)?;
-                    self.preflight_remaining(&pending)?;
-                    status(
-                        self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
-                            .arg(libgit2)
-                            .env("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1")
-                            .env("HOMEBREW_NO_AUTOREMOVE", "1"),
+                    let prefix = command_path(self.brew(&["--prefix"]))?;
+                    self.fetch_active_heads(&prefix, &pending)?;
+                    self.apply_formula_batch(
+                        &prefix,
+                        &[libgit2],
+                        &[
+                            ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
+                            ("HOMEBREW_NO_AUTOREMOVE", "1"),
+                        ],
+                        || {},
                     )
                     .wrap_err_with(|| format!("Homebrew upgrade of {libgit2} failed"))?;
                     ensure!(
@@ -358,17 +368,12 @@ impl Headsync {
                     output.status.success(),
                     "Synchronized formula preflight failed before either keg was upgraded"
                 );
-                // The provider journal covers ggml and llama.cpp, not LLVM.
-                // Reject an additional LLVM dependency upgrade before starting it.
                 let plan = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                ensure!(
-                    !includes_llvm_dependency_plan(&plan),
-                    "Homebrew preflight would also modify LLVM; the provider transaction cannot safely journal that change"
-                );
+                check_managed_plan(&plan, &PAIR)?;
                 self.abi_transaction("pair-upgrade", PAIR_UPGRADE_JOURNAL, std::slice::from_ref(&revision))
                     .wrap_err("Synchronized provider upgrade or exact-keg link repair failed")
             })();
@@ -747,9 +752,7 @@ impl Headsync {
         let candidates: Vec<&str> = installed
             .iter()
             .filter_map(|formula| {
-                if matches!(basename(formula), "llvm" | "llvm-head" | "topgrade")
-                    || basename(formula).starts_with("llvm@")
-                    || PAIR.contains(&basename(formula))
+                if (managed_formula(basename(formula)) && basename(formula) != "jpeg-xl")
                     || pinned.iter().any(|pin| basename(pin) == basename(formula))
                 {
                     println!("Skipping protected formula: {formula}");
@@ -1001,24 +1004,22 @@ impl Headsync {
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
         let mut attempted = false;
         let operation = (|| -> Result<()> {
-            self.preflight_remaining(outdated)?;
-            attempted = true;
-            // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
-            if let Some(zsh) = zsh_head {
-                println!("Building {zsh} HEAD with one make job");
-                status(
-                    self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
-                        .arg(zsh)
-                        .env("HOMEBREW_MAKE_JOBS", "1"),
-                )?;
-            }
-            let mut others = outdated
+            let others: Vec<_> = outdated
                 .iter()
                 .map(String::as_str)
                 .filter(|f| Some(*f) != zsh_head)
-                .peekable();
-            if others.peek().is_some() {
-                status(self.brew(&["upgrade", "--formula", "--fetch-HEAD"]).args(others))?;
+                .collect();
+            // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
+            if let Some(zsh) = zsh_head {
+                if !others.is_empty() {
+                    // Refuse known hazards in the whole batch before the first write.
+                    self.preflight_remaining(&outdated.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
+                }
+                println!("Building {zsh} HEAD with one make job");
+                self.apply_formula_batch(&prefix, &[zsh], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
+            }
+            if !others.is_empty() {
+                self.apply_formula_batch(&prefix, &others, &[], || attempted = true)?;
             }
             Ok(())
         })();
@@ -1040,11 +1041,34 @@ impl Headsync {
         }
     }
 
-    fn preflight_remaining(&self, outdated: &[String]) -> Result<()> {
+    fn apply_formula_batch(
+        &self,
+        prefix: &Path,
+        batch: &[&str],
+        settings: &[(&str, &str)],
+        on_start: impl FnOnce(),
+    ) -> Result<()> {
+        self.preflight_remaining(batch, settings)?;
+        activation::prepare(&self.state, prefix, batch)?;
+        on_start();
+        let upgrade = status(
+            self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
+                .args(batch)
+                .envs(settings.iter().copied()),
+        );
+        let verify = activation::finish(&self.state, prefix);
+        match (upgrade, verify) {
+            (Err(upgrade), Err(verify)) => bail!("{upgrade:#}; {verify:#}"),
+            (upgrade, verify) => upgrade.and(verify),
+        }
+    }
+
+    fn preflight_remaining(&self, outdated: &[&str], settings: &[(&str, &str)]) -> Result<()> {
         println!("\n== Check remaining formula upgrade requirements ==");
         let output = self
             .brew(&["upgrade", "--dry-run", "--formula", "--fetch-HEAD"])
             .args(outdated)
+            .envs(settings.iter().copied())
             .output_checked_with(|_| Ok(()))?;
         io::stdout().write_all(&output.stdout)?;
         io::stderr().write_all(&output.stderr)?;
@@ -1057,11 +1081,7 @@ impl Headsync {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        ensure!(
-            !includes_llvm_dependency_plan(&plan),
-            "Remaining formula upgrade would modify LLVM; its installed keg is not part of a protected transaction"
-        );
-        Ok(())
+        check_managed_plan(&plan, &[])
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {
@@ -1177,20 +1197,47 @@ fn verify_keg_links(prefix: &Path, formula: &str, keg: &Path) -> Result<()> {
     Ok(())
 }
 
-fn includes_llvm_dependency_plan(plan: &str) -> bool {
-    plan.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '@' && ch != '.' && ch != '-')
-        .any(|token| token.eq_ignore_ascii_case("llvm") || token.starts_with("llvm@"))
+fn managed_formula(name: &str) -> bool {
+    name.eq_ignore_ascii_case("llvm")
+        || name.starts_with("llvm@")
+        || PAIR.contains(&name)
+        || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl")
+}
+
+fn check_managed_plan(plan: &str, allowed: &[&str]) -> Result<()> {
+    for token in plan.split(|ch: char| !ch.is_ascii_alphanumeric() && !"@.+_/-".contains(ch)) {
+        let name = basename(token);
+        if managed_formula(name)
+            && !(allowed.contains(&name) && (token == name || token.strip_prefix("homebrew/core/") == Some(name)))
+        {
+            bail!("Homebrew preflight would modify protected formula {token} outside its managed update");
+        }
+    }
+    Ok(())
 }
 
 #[test]
-fn prevents_unjournaled_llvm_dependency_upgrade() {
-    assert!(includes_llvm_dependency_plan(
-        "==> Would upgrade dependency:\nllvm HEAD-a -> HEAD-b"
-    ));
-    assert!(includes_llvm_dependency_plan("homebrew/core/llvm@22 needs upgrading"));
-    assert!(!includes_llvm_dependency_plan(
-        "ggml HEAD-abc -> HEAD-def\nllama.cpp HEAD-abc -> HEAD-def"
-    ));
+fn plans_respect_the_owner_of_implicit_dependencies() {
+    for protected in [
+        "llvm",
+        "homebrew/core/llvm@22",
+        "example/tools/llvm-head",
+        "jpeg-xl",
+        "topgrade",
+        "ggml",
+        "llama.cpp",
+    ] {
+        assert!(check_managed_plan(&format!("==> Would upgrade dependency:\n{protected} 1 -> 2"), &[]).is_err());
+    }
+    assert!(
+        check_managed_plan(
+            "ggml HEAD-abc -> HEAD-def\nhomebrew/core/llama.cpp HEAD-abc -> HEAD-def",
+            &PAIR
+        )
+        .is_ok()
+    );
+    assert!(check_managed_plan("third/tap/ggml", &PAIR).is_err());
+    assert!(check_managed_plan("llama.cpp-tools --with-ggml jpeg-xl-helper", &[]).is_ok());
 }
 
 fn overlaps(left: &[u8], right: &[u8]) -> bool {

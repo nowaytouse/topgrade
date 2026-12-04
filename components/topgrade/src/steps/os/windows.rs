@@ -54,9 +54,10 @@ pub fn run_winget(ctx: &ExecutionContext) -> Result<()> {
         args.push("--silent");
     }
 
-    command.args(args).status_checked()?;
-
-    winget::verify_after_upgrade(ctx, &winget)
+    crate::error::run_package_batch(
+        || command.args(args).status_checked(),
+        || winget::verify_after_upgrade(ctx, &winget),
+    )
 }
 
 pub fn run_scoop(ctx: &ExecutionContext) -> Result<()> {

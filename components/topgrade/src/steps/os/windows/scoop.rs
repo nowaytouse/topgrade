@@ -70,21 +70,23 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
             .status_checked()
     };
     dispatch(&["update"])?;
-    dispatch(&["update", "*"]).wrap_err(crate::error::NoAutomaticRetry(
-        "Scoop package update failed; inspect the first failure before retrying the batch".into(),
-    ))?;
-    if !ctx.run_type().dry() {
-        let status = powershell
-            .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
-            .output_checked_utf8()?;
-        eprint!("{}", status.stderr);
-        verify_status(&status.stdout)?;
-    }
-    if ctx.config().cleanup() {
-        dispatch(&["cleanup", "*"])?;
-        dispatch(&["cache", "rm", "-a"])?;
-    }
-    Ok(())
+    crate::error::run_package_batch(
+        || dispatch(&["update", "*"]),
+        || {
+            if !ctx.run_type().dry() {
+                let status = powershell
+                    .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
+                    .output_checked_utf8()?;
+                eprint!("{}", status.stderr);
+                verify_status(&status.stdout)?;
+            }
+            if ctx.config().cleanup() {
+                dispatch(&["cleanup", "*"])?;
+                dispatch(&["cache", "rm", "-a"])?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn literal_command(body: &str, script: &Path, args: &[&str]) -> Result<String> {
