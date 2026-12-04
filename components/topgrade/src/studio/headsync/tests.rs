@@ -33,7 +33,12 @@ fn fixture_child() {
         git_config_index: None,
     }
     .run()
-    .unwrap_or_else(|error| panic!("{error:#}"));
+    .unwrap_or_else(|error| {
+        if env::var_os("TEST_REQUIRE_NO_REPLAY").is_some() {
+            assert!(error.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
+        }
+        panic!("{error:#}");
+    });
 }
 
 #[test]
@@ -55,7 +60,7 @@ fn legacy_fixture_parity() {
     let stdout = String::from_utf8_lossy(&output.stdout);
     assert_eq!(
         stdout.lines().filter(|line| line.starts_with("PASS ")).count(),
-        93,
+        95,
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

@@ -208,7 +208,12 @@ class Fixture < JpegXlTransaction
 
   def smoke(_jpeg, _consumers); end
 
-  def capture(*)
+  def capture(*args)
+    if @scenario == :unrelated_outdated
+      formulae = args.drop(3)
+      return "Broken dependencies:\n  missing llhttp library\n" if formulae.empty? || formulae.include?("libgit2")
+      raise "Transaction linkage omitted its provider or consumer" unless ([JXL, CONSUMER] - formulae).empty?
+    end
     return "Missing libraries:\n  test.dylib\n" if @scenario == :zero_status_broken
     if @scenario == :repair_unrelated_linkage
       return "Broken dependencies:\n  unrelated.dylib\n"
@@ -299,7 +304,7 @@ def check(condition, message)
   raise message unless condition
 end
 
-[:success, :same_abi].each do |scenario|
+[:success, :same_abi, :unrelated_outdated].each do |scenario|
   with_fixture(scenario) do |fixture, state|
     fixture.run(Fixture::JXL, [Fixture::CONSUMER])
     check(fixture.versions("jpeg-xl") == [Fixture::NEW], "old JPEG XL was not retired")
@@ -447,13 +452,14 @@ with_fixture(:success) do |fixture, state|
   check(!fixture.present?(journal), "verified retry left a journal")
 end
 
-with_fixture(:zero_status_broken) do |fixture, _state|
+with_fixture(:zero_status_broken) do |fixture, state|
   begin
-    fixture.verify_linkage
+    fixture.run(Fixture::JXL, [Fixture::CONSUMER])
     raise "zero-status linkage diagnostic was ignored"
   rescue RuntimeError => error
     check(error.message == "Homebrew reported broken linkage", error.message)
   end
+  check(fixture.builds.empty? && state.children.empty?, "broken transaction member was allowed to start an upgrade")
 end
 
 with_fixture(:repair) do |fixture, state|
@@ -475,8 +481,8 @@ with_fixture(:repair_unrelated_linkage) do |fixture, state|
   check((fixture.opt("consumer")/"stamp").read == "replacement", "scoped repair rolled back a verified consumer")
   check(!fixture.present?(state/"jpeg-xl-active.json"), "scoped repair left a journal")
   begin
-    fixture.verify_linkage
-    raise "global linkage audit ignored an unrelated broken dependency"
+    fixture.verify_linkage(["libgit2"])
+    raise "linkage audit ignored an unrelated broken dependency in its scope"
   rescue RuntimeError => error
     check(error.message == "Homebrew reported broken linkage", error.message)
   end

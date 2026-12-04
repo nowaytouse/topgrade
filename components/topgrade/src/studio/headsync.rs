@@ -174,10 +174,14 @@ impl Headsync {
             (Ok(incomplete), Ok(())) => incomplete,
             (Err(error), Ok(())) => return Err(error),
             (Ok(_), Err(error)) => {
-                return Err(error.wrap_err("HEAD-sync transaction recovery failed"));
+                return Err(error.wrap_err(crate::error::NoAutomaticRetry(
+                    "HEAD-sync transaction recovery failed".into(),
+                )));
             }
             (Err(operation), Err(recovery)) => {
-                bail!("{operation:#}; HEAD-sync transaction recovery failed: {recovery:#}");
+                return Err(operation.wrap_err(crate::error::NoAutomaticRetry(format!(
+                    "HEAD-sync transaction recovery failed: {recovery:#}"
+                ))));
             }
         };
         self.core_clean(txn.core(), "after transaction recovery")?;
@@ -279,7 +283,49 @@ impl Headsync {
         }
         let catalogs = self.refresh_catalogs(txn.core())?;
         let pins = self.pins()?;
+        self.upgrade_formulae(txn, &installed, &pins, has_compatibility_llvm, catalogs)
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew formula maintenance may have changed installed kegs; inspect the failure before retrying"
+                    .into(),
+            ))
+    }
+
+    fn upgrade_formulae(
+        &self,
+        txn: &journal::Journal,
+        installed: &[String],
+        pins: &[String],
+        has_compatibility_llvm: bool,
+        catalogs: CatalogRefresh,
+    ) -> Result<Vec<String>> {
         if has_compatibility_llvm {
+            // Brewed Cargo loads libgit2 during LLVM verification. Update its consumer bottle
+            // before another formula can replace llhttp with an ABI the old bottle cannot load.
+            if installed
+                .iter()
+                .any(|f| matches!(f.as_str(), "rust" | "homebrew/core/rust"))
+                && let Some(libgit2) = installed
+                    .iter()
+                    .find(|f| matches!(f.as_str(), "libgit2" | "homebrew/core/libgit2"))
+                && !pins.iter().any(|f| basename(f) == "libgit2")
+            {
+                let pending = self.outdated(&[libgit2])?;
+                if !pending.is_empty() {
+                    println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
+                    self.preflight_remaining(&pending)?;
+                    status(
+                        self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
+                            .arg(libgit2)
+                            .env("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1")
+                            .env("HOMEBREW_NO_AUTOREMOVE", "1"),
+                    )
+                    .wrap_err_with(|| format!("Homebrew upgrade of {libgit2} failed"))?;
+                    ensure!(
+                        self.outdated(&[libgit2])?.is_empty(),
+                        "{libgit2} remains outdated after its upgrade"
+                    );
+                }
+            }
             self.update_llvm(super::Step::LlvmStable)?;
         }
         ensure!(
@@ -340,7 +386,7 @@ impl Headsync {
         };
         self.verify_runtime(&active)?;
         self.repair_pair_consumers(txn)?;
-        let residual = self.remaining(txn, &installed, &pins, has_compatibility_llvm)?;
+        let residual = self.remaining(txn, installed, pins, has_compatibility_llvm)?;
         self.verify_runtime(&self.verify_pair(&revision)?)?;
         self.verify_linkage()?;
         ensure!(
@@ -924,26 +970,7 @@ impl Headsync {
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
         let mut attempted = false;
         let operation = (|| -> Result<()> {
-            println!("\n== Check remaining formula upgrade requirements ==");
-            let output = self
-                .brew(&["upgrade", "--dry-run", "--formula", "--fetch-HEAD"])
-                .args(outdated)
-                .output_checked_with(|_| Ok(()))?;
-            io::stdout().write_all(&output.stdout)?;
-            io::stderr().write_all(&output.stderr)?;
-            ensure!(
-                output.status.success(),
-                "Remaining formula preflight failed before modifying installed formulae"
-            );
-            let plan = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            ensure!(
-                !includes_llvm_dependency_plan(&plan),
-                "Remaining formula upgrade would modify LLVM; its installed keg is not part of a protected transaction"
-            );
+            self.preflight_remaining(outdated)?;
             attempted = true;
             status(self.brew(&["upgrade", "--formula", "--fetch-HEAD"]).args(outdated))
         })();
@@ -957,20 +984,36 @@ impl Headsync {
             }
             Ok(())
         });
-        let result = match (operation, recovery) {
+        match (operation, recovery) {
             (Err(operation), Err(recovery)) => Err(color_eyre::eyre::eyre!(
                 "{operation:#}; post-upgrade recovery failed: {recovery:#}"
             )),
             (operation, recovery) => operation.and(recovery),
-        };
-        if attempted {
-            result.wrap_err(crate::error::NoAutomaticRetry(
-                "Homebrew upgrade or recovery failed after writes were possible; review its output before retrying"
-                    .into(),
-            ))
-        } else {
-            result
         }
+    }
+
+    fn preflight_remaining(&self, outdated: &[String]) -> Result<()> {
+        println!("\n== Check remaining formula upgrade requirements ==");
+        let output = self
+            .brew(&["upgrade", "--dry-run", "--formula", "--fetch-HEAD"])
+            .args(outdated)
+            .output_checked_with(|_| Ok(()))?;
+        io::stdout().write_all(&output.stdout)?;
+        io::stderr().write_all(&output.stderr)?;
+        ensure!(
+            output.status.success(),
+            "Remaining formula preflight failed before modifying installed formulae"
+        );
+        let plan = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        ensure!(
+            !includes_llvm_dependency_plan(&plan),
+            "Remaining formula upgrade would modify LLVM; its installed keg is not part of a protected transaction"
+        );
+        Ok(())
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {

@@ -139,8 +139,10 @@ class JpegXlTransaction
     output
   end
 
-  def verify_linkage
-    output = capture(HOMEBREW_BREW_FILE, "linkage", "--test")
+  def verify_linkage(formulae)
+    raise "Empty transaction linkage scope" if formulae.empty?
+
+    output = capture(HOMEBREW_BREW_FILE, "linkage", "--test", *formulae)
     raise "Homebrew reported broken linkage" if output.match?(/^\s*(?:Missing libraries|Broken dependencies):/)
   end
 
@@ -724,7 +726,7 @@ class JpegXlTransaction
       if @record.fetch("repair", false)
         providers.each { |provider| verify_original(rows.fetch(provider)) }
       else
-        verify_linkage
+        verify_linkage(rows.values.map { |row| row.fetch("full") })
       end
       puts "#{transaction_name} transaction rolled back"
     end
@@ -821,7 +823,9 @@ class JpegXlTransaction
     jpeg = rows.first
     consumers = rows.select { |row| row.key?("links") }
     ordered = dependency_order(consumers)
-    verify_linkage
+    # Other formulae can still await their bottle rebuild in the ordinary upgrade batch.
+    formulae = rows.map { |row| row.fetch("full") }
+    verify_linkage(formulae)
     transact(rows, tools) do
       brew("upgrade", jpeg)
       candidate = verify_replacement(jpeg)
@@ -836,7 +840,7 @@ class JpegXlTransaction
 
         archive(prior)
       end
-      verify_linkage
+      verify_linkage(formulae + @record.fetch("touched_tools"))
     end
     puts "JPEG XL and dependent linkage verified; retired keg stored in #{@stage}"
   end
@@ -1087,7 +1091,7 @@ class GgmlLlamaUpgrade < GgmlLlamaRepair
     end
   end
 
-  def verify_linkage
+  def verify_linkage(_formulae)
     # Called by the inherited recovery after both exact originals are restored.
     rows, active = matched_pair(@record.fetch("rows").first.fetch("revision"))
     raise "Recovery selected different provider kegs" unless rows.map { |row| original(row) } ==

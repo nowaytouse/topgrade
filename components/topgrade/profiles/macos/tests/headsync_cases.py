@@ -80,6 +80,9 @@ elif len(args) == 4 and args[:2] == ["studio-llvm-worker", "automatic"]:
  worker = pathlib.Path(os.environ["PATH"].split(os.pathsep,1)[0])
  assert worker.parent == state and (worker/"brew-studio-llvm-worker.rb").is_file()
  assert os.environ["HOMEBREW_NO_AUTO_UPDATE"] == "1"
+ if step == "llvm_stable" and os.environ.get("TEST_CARGO_NEEDS_LIBGIT2"):
+  if not (root/"bulk-upgraded").exists() or "libgit2" not in (root/"bulk-upgraded").read_text().splitlines():
+   print("Homebrew Cargo cannot load llhttp through libgit2", file=sys.stderr); sys.exit(48)
  if step == "llvm_head":
   assert pathlib.Path(os.environ["HOMEBREW_CACHE"]).is_relative_to(root/"home")
   assert os.environ.get("HOMEBREW_NO_GITHUB_API") == "1"
@@ -129,6 +132,9 @@ elif args[:1] == ["upgrade"]:
  if os.environ.get("TEST_FAIL") == target: print("injected upgrade failure",file=sys.stderr); sys.exit(34)
  if target == "llama.cpp": (root/"pair-installed").touch()
  if target == "bulk" and os.environ.get("TEST_HEADSYNC_NATIVE_CHILD"):
+  if args[-1] == "libgit2" and os.environ.get("TEST_CARGO_NEEDS_LIBGIT2"):
+   assert os.environ.get("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK") == "1"
+   assert (root/"var/homebrew/pinned/llvm").is_symlink()
   still_outdated = set(os.environ.get("TEST_BULK_STILL_OUTDATED", "").splitlines())
   upgraded = [arg.rsplit("/", 1)[-1] for arg in args[1:] if not arg.startswith("--")]
   (root/"bulk-upgraded").write_text("\n".join(name for name in upgraded if name not in still_outdated))
@@ -857,6 +863,24 @@ def llvm_channels_run_in_order(f):
     f.assert_restored()
 
 
+def cargo_linkage_before_llvm(f, pinned=False):
+    result = f.run(TEST_INSTALLED="llvm\nrust\nlibgit2\njpeg-xl", TEST_OUTDATED="libgit2\njpeg-xl",
+                   TEST_PINNED="llvm\nlibgit2" if pinned else "llvm", TEST_CARGO_NEEDS_LIBGIT2="1",
+                   TEST_REQUIRE_NO_REPLAY="1")
+    events = f.events()
+    upgrade = "brew upgrade --formula --fetch-HEAD libgit2"
+    stable = next(i for i, line in enumerate(events) if "automatic llvm_stable " in line)
+    if pinned:
+        assert result.returncode and upgrade not in events and "Cargo cannot load" in result.stdout, result.stdout
+        assert "may have changed installed kegs" in result.stdout, result.stdout
+    else:
+        assert result.returncode == 0, result.stdout
+        assert events.count(upgrade) == 1 and events.index(upgrade) < stable, events
+        assert next(i for i, line in enumerate(events) if " run " in line and "jpeg-xl" in line) > stable
+        assert "brew linkage --test" in events, events
+    f.assert_restored()
+
+
 def llvm_update_lock_guard(f, kind):
     lock = f.root / "var/homebrew/locks/update"
     protected = f.root / "existing-lock"
@@ -1270,6 +1294,8 @@ if native:
         ("remaining formula failure restores exact stable LLVM pin", remaining_upgrade_failure_restores_exact_llvm_pin),
         ("remaining formula preflight refuses an unjournaled LLVM upgrade", remaining_llvm_dependency_plan_fails_closed),
         ("stable LLVM runs before its consumers and preview runs after", llvm_channels_run_in_order),
+        ("Cargo's libgit2 bottle is updated before LLVM and JPEG XL", cargo_linkage_before_llvm),
+        ("an explicitly pinned libgit2 remains untouched when Cargo is broken", lambda f: cargo_linkage_before_llvm(f, True)),
         ("held Homebrew update lock prevents LLVM writes", lambda f: llvm_update_lock_guard(f, "held")),
         ("symlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "symlink")),
         ("hardlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "hardlink")),
