@@ -929,7 +929,7 @@ impl Headsync {
             .wrap_err("invalid Homebrew outdated result")
     }
 
-    fn fetch_active_heads(&self, prefix: &Path, outdated: &[String]) -> Result<()> {
+    fn fetch_active_heads<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
         // A stable release bump can mark a HEAD keg outdated before Brew refreshes its
         // cached checkout. Plan in a fresh Brew process after fetching the selected HEADs.
         let mut heads = Vec::new();
@@ -941,7 +941,7 @@ impl Headsync {
                         .and_then(OsStr::to_str)
                         .is_some_and(|v| v.starts_with("HEAD-")) =>
                 {
-                    heads.push(formula);
+                    heads.push(formula.as_str());
                 }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -949,10 +949,10 @@ impl Headsync {
             }
         }
         if !heads.is_empty() {
-            status(self.brew(&["fetch", "--formula", "--HEAD"]).args(heads))
+            status(self.brew(&["fetch", "--formula", "--HEAD"]).args(&heads))
                 .wrap_err("Fetch active HEAD sources before planning formula upgrades")?;
         }
-        Ok(())
+        Ok(heads)
     }
 
     fn upgrade_remaining(
@@ -994,13 +994,33 @@ impl Headsync {
         // durably and restored on every exit path (including an interrupted
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
-        self.fetch_active_heads(&prefix, outdated)?;
+        let zsh_head = self
+            .fetch_active_heads(&prefix, outdated)?
+            .into_iter()
+            .find(|f| matches!(*f, "zsh" | "homebrew/core/zsh"));
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
         let mut attempted = false;
         let operation = (|| -> Result<()> {
             self.preflight_remaining(outdated)?;
             attempted = true;
-            status(self.brew(&["upgrade", "--formula", "--fetch-HEAD"]).args(outdated))
+            // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
+            if let Some(zsh) = zsh_head {
+                println!("Building {zsh} HEAD with one make job");
+                status(
+                    self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
+                        .arg(zsh)
+                        .env("HOMEBREW_MAKE_JOBS", "1"),
+                )?;
+            }
+            let mut others = outdated
+                .iter()
+                .map(String::as_str)
+                .filter(|f| Some(*f) != zsh_head)
+                .peekable();
+            if others.peek().is_some() {
+                status(self.brew(&["upgrade", "--formula", "--fetch-HEAD"]).args(others))?;
+            }
+            Ok(())
         })();
         let restored = suspended.map_or(Ok(()), llvm_pin::Suspension::restore);
         let recovery = restored.and_then(|()| {

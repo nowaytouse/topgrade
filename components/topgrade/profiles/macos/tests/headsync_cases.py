@@ -136,12 +136,18 @@ elif args[:1] == ["upgrade"]:
  if os.environ.get("TEST_FAIL") == target: print("injected upgrade failure",file=sys.stderr); sys.exit(34)
  if target == "llama.cpp": (root/"pair-installed").touch()
  if target == "bulk" and os.environ.get("TEST_HEADSYNC_NATIVE_CHILD"):
+  if os.environ.get("TEST_ZSH_RACE"):
+   if "zsh" in args:
+    assert args[3:] == ["zsh"] and os.environ.get("HOMEBREW_MAKE_JOBS") == "1", "parallel zsh install targets raced"
+   else:
+    assert os.environ.get("HOMEBREW_MAKE_JOBS") != "1", "unrelated formula was serialized"
   if args[-1] == "libgit2" and os.environ.get("TEST_CARGO_NEEDS_LIBGIT2"):
    assert os.environ.get("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK") == "1"
    assert (root/"var/homebrew/pinned/llvm").is_symlink()
   still_outdated = set(os.environ.get("TEST_BULK_STILL_OUTDATED", "").splitlines())
   upgraded = [arg.rsplit("/", 1)[-1] for arg in args[1:] if not arg.startswith("--")]
-  (root/"bulk-upgraded").write_text("\n".join(name for name in upgraded if name not in still_outdated))
+  with (root/"bulk-upgraded").open("a") as tracked:
+   tracked.writelines(name+"\n" for name in upgraded if name not in still_outdated)
 elif args[:1] == ["outdated"]:
  eligible={name.rsplit("/",1)[-1]:name for name in args[1:] if not name.startswith("--")}
  outdated=set(os.environ.get("TEST_OUTDATED", "topgrade").splitlines())
@@ -904,6 +910,17 @@ def active_head_fetch_precedes_bulk_plan(f, fail=False):
     f.assert_restored()
 
 
+def zsh_head_build_jobs(f):
+    (f.root / "Cellar/zsh/HEAD-deadbee").mkdir(parents=True)
+    (f.root / "opt/zsh").symlink_to(f.root / "Cellar/zsh/HEAD-deadbee")
+    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh", TEST_OUTDATED="gh\nzsh", TEST_ZSH_RACE="1")
+    assert result.returncode == 0, result.stdout
+    events = f.events()
+    assert events.index("brew upgrade --dry-run --formula --fetch-HEAD gh zsh") < events.index("brew upgrade --formula --fetch-HEAD zsh")
+    assert "brew upgrade --formula --fetch-HEAD gh" in events, events
+    f.assert_restored()
+
+
 def llvm_update_lock_guard(f, kind):
     lock = f.root / "var/homebrew/locks/update"
     protected = f.root / "existing-lock"
@@ -1321,6 +1338,7 @@ if native:
         ("an explicitly pinned libgit2 remains untouched when Cargo is broken", lambda f: cargo_linkage_before_llvm(f, True)),
         ("only active HEAD sources are fetched before the bulk plan", active_head_fetch_precedes_bulk_plan),
         ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
+        ("only Zsh HEAD uses a single make job in mixed formula upgrades", zsh_head_build_jobs),
         ("held Homebrew update lock prevents LLVM writes", lambda f: llvm_update_lock_guard(f, "held")),
         ("symlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "symlink")),
         ("hardlinked Homebrew update lock is refused", lambda f: llvm_update_lock_guard(f, "hardlink")),

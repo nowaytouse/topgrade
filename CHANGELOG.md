@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Zsh HEAD 使用单个 make 作业，避免两个安装目标同时生成信号表而失败。其他 Homebrew 配方继续使用原有并行度。
+
 - Homebrew 普通升级在预演前先抓取待升级 HEAD 配方的源码，避免 ExifTool 等配方按旧提交规划安装目录、按新提交编译。
 
 - macOS 先更新 Homebrew Cargo 使用的未固定 libgit2，再验证 LLVM。JPEG XL 在事务中检查参与变更的软件包，其他软件包升级后仍执行全局链接审计。进入软件包升级阶段后发生错误时，保留首轮诊断并停止自动重跑整个步骤。
