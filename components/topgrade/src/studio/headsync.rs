@@ -64,6 +64,7 @@ pub(super) fn run() -> Result<()> {
         brew: super::resolve_tool("brew")?,
         state: state.join("brew-headsync"),
         git_config_index: None,
+        rolling_z3_for_llvm: false,
     }
     .run()
 }
@@ -72,6 +73,7 @@ struct Headsync {
     brew: PathBuf,
     state: PathBuf,
     git_config_index: Option<usize>,
+    rolling_z3_for_llvm: bool,
 }
 
 struct CatalogRefresh {
@@ -281,12 +283,31 @@ impl Headsync {
         let has_compatibility_llvm = installed
             .iter()
             .any(|name| matches!(name.as_str(), "llvm" | "homebrew/core/llvm"));
+        let prefix = command_path(self.brew(&["--prefix"]))?;
         ensure!(
-            has_compatibility_llvm == llvm_pin::present(&command_path(self.brew(&["--prefix"]))?)?,
+            has_compatibility_llvm == llvm_pin::present(&prefix)?,
             "Homebrew LLVM inventory disagrees with the compatibility keg, opt link or pin"
         );
         if !has_compatibility_llvm {
             self.verify_no_missing_dependencies()?;
+        }
+        if (has_compatibility_llvm || installed.iter().any(|f| f == "nyamiiko/tools/llvm-head"))
+            && installed
+                .iter()
+                .any(|f| matches!(f.as_str(), "z3" | "homebrew/core/z3"))
+        {
+            self.rolling_z3_for_llvm = match fs::read_link(prefix.join("opt/z3")) {
+                Ok(target) => target
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|v| v.starts_with("HEAD-")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error).wrap_err("Inspect active Z3 keg before LLVM maintenance"),
+            };
+        }
+        if self.rolling_z3_for_llvm {
+            // Recover first: Homebrew Rust itself can need the previous Z3 ABI through LLVM.
+            self.restore_z3_runtime(&prefix)?;
         }
         let catalogs = self.refresh_catalogs(txn.core())?;
         let pins = self.pins()?;
@@ -373,7 +394,7 @@ impl Headsync {
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                check_managed_plan(&plan, &PAIR)?;
+                check_managed_plan(&plan, &PAIR, self.rolling_z3_for_llvm)?;
                 self.abi_transaction("pair-upgrade", PAIR_UPGRADE_JOURNAL, std::slice::from_ref(&revision))
                     .wrap_err("Synchronized provider upgrade or exact-keg link repair failed")
             })();
@@ -428,6 +449,10 @@ impl Headsync {
             }
         }
         Ok(incomplete)
+    }
+
+    fn restore_z3_runtime(&self, prefix: &Path) -> Result<()> {
+        super::llvm::restore_z3_runtime(&self.brew, prefix, &self.state, |exe| Ok(self.command(exe)))
     }
 
     fn update_llvm(&self, step: super::Step) -> Result<()> {
@@ -1001,20 +1026,39 @@ impl Headsync {
             .fetch_active_heads(&prefix, outdated)?
             .into_iter()
             .find(|f| matches!(*f, "zsh" | "homebrew/core/zsh"));
+        let z3 = outdated
+            .iter()
+            .map(String::as_str)
+            .find(|f| self.rolling_z3_for_llvm && basename(f) == "z3");
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
         let mut attempted = false;
         let operation = (|| -> Result<()> {
             let others: Vec<_> = outdated
                 .iter()
                 .map(String::as_str)
-                .filter(|f| Some(*f) != zsh_head)
+                .filter(|f| Some(*f) != zsh_head && Some(*f) != z3)
                 .collect();
+            if outdated.len() > 1 && (z3.is_some() || zsh_head.is_some()) {
+                self.preflight_remaining(&outdated.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
+            }
+            if let Some(z3) = z3 {
+                let result = self.apply_formula_batch(
+                    &prefix,
+                    &[z3],
+                    &[("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1")],
+                    || attempted = true,
+                );
+                if attempted {
+                    let recovery = self.restore_z3_runtime(&prefix);
+                    if let (Err(upgrade), Err(repair)) = (&result, &recovery) {
+                        bail!("{upgrade:#}; LLVM Z3 runtime repair failed: {repair:#}");
+                    }
+                    recovery?;
+                }
+                result?;
+            }
             // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
             if let Some(zsh) = zsh_head {
-                if !others.is_empty() {
-                    // Refuse known hazards in the whole batch before the first write.
-                    self.preflight_remaining(&outdated.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
-                }
                 println!("Building {zsh} HEAD with one make job");
                 self.apply_formula_batch(&prefix, &[zsh], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
             }
@@ -1081,7 +1125,12 @@ impl Headsync {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        check_managed_plan(&plan, &[])
+        let allowed = if outdated.iter().any(|f| matches!(*f, "z3" | "homebrew/core/z3")) {
+            &["z3"][..]
+        } else {
+            &[]
+        };
+        check_managed_plan(&plan, allowed, self.rolling_z3_for_llvm)
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {
@@ -1091,11 +1140,7 @@ impl Headsync {
     }
 
     fn verify_linkage(&self) -> Result<()> {
-        let linkage = self
-            .brew(&["linkage", "--test"])
-            .envs([("LANG", "C"), ("LC_ALL", "C")])
-            .output_checked_with(|_| Ok(()))?;
-        super::diagnostics::verify_linkage(linkage).wrap_err("Linkage check at the end of Homebrew maintenance")
+        super::diagnostics::audit_linkage(self.brew(&[])).wrap_err("Linkage check at the end of Homebrew maintenance")
     }
 
     fn verify_pair(&self, revision: &str) -> Result<Vec<PathBuf>> {
@@ -1204,10 +1249,10 @@ fn managed_formula(name: &str) -> bool {
         || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl")
 }
 
-fn check_managed_plan(plan: &str, allowed: &[&str]) -> Result<()> {
+fn check_managed_plan(plan: &str, allowed: &[&str], rolling_z3_for_llvm: bool) -> Result<()> {
     for token in plan.split(|ch: char| !ch.is_ascii_alphanumeric() && !"@.+_/-".contains(ch)) {
         let name = basename(token);
-        if managed_formula(name)
+        if (managed_formula(name) || (rolling_z3_for_llvm && name == "z3"))
             && !(allowed.contains(&name) && (token == name || token.strip_prefix("homebrew/core/") == Some(name)))
         {
             bail!("Homebrew preflight would modify protected formula {token} outside its managed update");
@@ -1223,21 +1268,23 @@ fn plans_respect_the_owner_of_implicit_dependencies() {
         "homebrew/core/llvm@22",
         "example/tools/llvm-head",
         "jpeg-xl",
+        "z3",
         "topgrade",
         "ggml",
         "llama.cpp",
     ] {
-        assert!(check_managed_plan(&format!("==> Would upgrade dependency:\n{protected} 1 -> 2"), &[]).is_err());
+        assert!(check_managed_plan(&format!("==> Would upgrade dependency:\n{protected} 1 -> 2"), &[], true).is_err());
     }
     assert!(
         check_managed_plan(
             "ggml HEAD-abc -> HEAD-def\nhomebrew/core/llama.cpp HEAD-abc -> HEAD-def",
-            &PAIR
+            &PAIR,
+            true
         )
         .is_ok()
     );
-    assert!(check_managed_plan("third/tap/ggml", &PAIR).is_err());
-    assert!(check_managed_plan("llama.cpp-tools --with-ggml jpeg-xl-helper", &[]).is_ok());
+    assert!(check_managed_plan("third/tap/ggml", &PAIR, true).is_err());
+    assert!(check_managed_plan("llama.cpp-tools --with-ggml jpeg-xl-helper", &[], true).is_ok());
 }
 
 fn overlaps(left: &[u8], right: &[u8]) -> bool {
@@ -1581,6 +1628,7 @@ mod pair_link_tests {
             brew,
             state: prefix.join("state"),
             git_config_index: None,
+            rolling_z3_for_llvm: false,
         };
         fs::write(keg.join("bin/llama-cli"), "current")?;
         fs::write(previous.join("bin/llama-cli"), "previous")?;

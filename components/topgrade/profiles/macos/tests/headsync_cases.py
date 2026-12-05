@@ -72,6 +72,8 @@ elif args == ["list", "--formula", "--pinned"]:
 elif args == ["list", "--formula", "--full-name"]:
  if os.environ.get("TEST_FAIL_LIST") == "installed": print("simulated installed list error",file=sys.stderr); sys.exit(37)
  print(os.environ.get("TEST_INSTALLED", "llvm\ntopgrade\nz3\natuin"))
+elif args == ["studio-llvm-worker", "restore-z3-runtime", "llvm_stable"]:
+ if os.environ.get("TEST_Z3_REPAIR_FAIL") and (root/"bulk-upgraded").exists(): sys.exit(52)
 elif len(args) == 4 and args[:2] == ["studio-llvm-worker", "automatic"]:
  step = args[2]
  state = root/"state/brew-headsync"
@@ -660,6 +662,25 @@ def broken_post_upgrade_linkage_fails(f, outdated="z3"):
     result = f.run(TEST_OUTDATED=outdated, TEST_BATCH_BROKEN="1")
     assert result.returncode != 0 and "Linkage check at the end of Homebrew maintenance" in result.stdout, result.stdout
     assert "synthetic-jxl-library" in result.stdout and "HEAD sync transaction: OK" not in result.stdout, result.stdout
+    f.assert_restored()
+
+
+def rolling_z3_abi_boundary(f, fail=False):
+    z3 = f.root / "Cellar/z3/HEAD-1234567"
+    z3.mkdir(parents=True)
+    (f.root / "opt/z3").symlink_to(z3)
+    result = f.run(TEST_OUTDATED="z3\natuin", TEST_RUST_HEALTH="healthy", TEST_Z3_REPAIR_FAIL="1" if fail else "")
+    events = f.events()
+    checks = [i for i, event in enumerate(events) if "restore-z3-runtime" in event]
+    stable = next(i for i, event in enumerate(events) if "automatic llvm_stable" in event)
+    upgrade = events.index("brew upgrade --formula --fetch-HEAD z3")
+    assert len(checks) == 2 and checks[0] < stable < upgrade < checks[1], events
+    other = "brew upgrade --formula --fetch-HEAD atuin"
+    if fail:
+        assert result.returncode != 0 and other not in events, result.stdout
+    else:
+        assert result.returncode == 0 and checks[1] < events.index(other), result.stdout
+    assert (f.root / "var/homebrew/pinned/llvm").resolve() == (f.root / "opt/llvm").resolve()
     f.assert_restored()
 
 
@@ -1399,6 +1420,8 @@ if native:
         ("JPEG XL repair runs even with no outdated formulas", jpeg_xl_repairs_current_provider),
         ("Interrupted JPEG XL recovery runs before Homebrew refresh", jpeg_xl_recovers_before_brew_refresh),
         ("Pending JPEG XL recovery prevents Homebrew refresh", lambda f: jpeg_xl_recovers_before_brew_refresh(f, True)),
+        ("rolling Z3 restores LLVM before other formulae", rolling_z3_abi_boundary),
+        ("unrecoverable Z3 ABI stops the next batch and restores the pin", lambda f: rolling_z3_abi_boundary(f, True)),
         ("broken linkage after a successful Homebrew command is a failure", broken_post_upgrade_linkage_fails),
         ("broken linkage with zero outdated formulae is still a failure", lambda f: broken_post_upgrade_linkage_fails(f, "")),
         ("pair repair recovers before refresh and brackets ordinary upgrades", pair_consumer_repair_order),

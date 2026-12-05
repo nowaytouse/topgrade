@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Z3 HEAD 单独升级。LLVM 仍需要旧 ABI 时，从已安装的原版 Z3 库恢复对应的动态库并启动 clang 验证，再继续其他配方。两处 Homebrew 链接检查使用同一份本地目录，未声明的动态链接也会明确报错。
+
 - Windows 的 Scoop 滚动运行时更新复用普通 Scoop 步骤的 PowerShell 检测和退出码检查，卸载 pwsh-beta 后仍可更新 Node Nightly 和 Bun Canary。
 
 - Homebrew 拆批安装前会按实际参数重新预演，并在升级结束或中断后的下一轮核对原有命令入口。Scoop 和 WinGet 在包更新后的状态检查失败时会保留诊断，避免自动重跑整个安装批次。

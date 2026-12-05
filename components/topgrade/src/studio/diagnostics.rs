@@ -1,10 +1,10 @@
 //! Native equivalents of the managed linkage audit and tool-version report.
 use super::{account_home, command};
-use crate::{command::CommandExt, utils::which};
+use crate::{command::CommandExt, error::NoAutomaticRetry, utils::which};
 use color_eyre::eyre::{Context, Result, bail, ensure};
 use std::{
     path::{Path, PathBuf},
-    process::Output,
+    process::{Command, Output},
 };
 
 const BREW: &str = "/opt/homebrew/bin/brew";
@@ -29,14 +29,40 @@ fn linkage_prefix(output: &Output, prefix: &str) -> bool {
 }
 
 pub(super) fn linkage_failed(output: &Output) -> bool {
-    if linkage_prefix(output, "Missing libraries:") || linkage_prefix(output, "Broken dependencies:") {
-        return true;
-    }
-    !output.status.success()
+    !output.status.success() || linkage_findings(output)
+}
+
+fn linkage_findings(output: &Output) -> bool {
+    [
+        "Missing libraries:",
+        "Broken dependencies:",
+        "Undeclared dependencies with linkage:",
+        "Unwanted system libraries:",
+        "Conflicting libraries:",
+        "Indirect dependencies with linkage:",
+        "Unexpected linkage for no_linkage dependencies:",
+    ]
+    .iter()
+    .any(|section| linkage_prefix(output, section))
 }
 
 pub(super) fn run_linkage() -> Result<()> {
-    verify_linkage(probe(Path::new(BREW), &["linkage", "--test"])?)
+    let mut brew = command(Path::new(BREW));
+    brew.env("HOME", account_home()?);
+    audit_linkage(brew)
+}
+
+pub(super) fn audit_linkage(mut brew: Command) -> Result<()> {
+    let output = brew
+        .args(["linkage", "--test"])
+        .envs([
+            ("HOMEBREW_NO_INSTALL_FROM_API", "1"),
+            ("HOMEBREW_NO_AUTO_UPDATE", "1"),
+            ("LANG", "C"),
+            ("LC_ALL", "C"),
+        ])
+        .output_checked_with(|_| Ok(()))?;
+    verify_linkage(output)
 }
 
 fn linkage_details(text: &str) -> String {
@@ -63,6 +89,18 @@ pub(super) fn verify_linkage(output: Output) -> Result<()> {
     if linkage_failed(&output) {
         print!("{stdout}");
         eprint!("{stderr}");
+        if linkage_findings(&output) {
+            if linkage_prefix(&output, "Undeclared dependencies with linkage:") {
+                eprintln!(
+                    "For a bottled formula, compare its installed .brew formula with the local catalog: a newer bottle rebuild can keep the same package version."
+                );
+            }
+            return Err(NoAutomaticRetry(format!(
+                "Homebrew linkage audit found unresolved dependencies ({})",
+                output.status
+            ))
+            .into());
+        }
         bail!("Homebrew linkage audit failed ({})", output.status);
     }
     print!("{stdout}");
@@ -276,6 +314,14 @@ mod tests {
         assert!(linkage_failed(&output));
         output.stdout = b"==> Checking mpv linkage\nUndeclared dependencies with linkage:\n  libdvdnav\n".to_vec();
         assert!(linkage_failed(&output));
+        output.status = ExitStatus::from_raw(0);
+        assert!(linkage_failed(&output));
+        assert!(
+            verify_linkage(output.clone())
+                .unwrap_err()
+                .downcast_ref::<NoAutomaticRetry>()
+                .is_some()
+        );
         output.stderr = b"   Missing libraries:\n".to_vec();
         assert!(linkage_failed(&output));
     }

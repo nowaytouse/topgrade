@@ -113,6 +113,52 @@ Dir.mktmpdir do |temporary|
   FileUtils.mkdir_p(prefix/"opt")
   FileUtils.mkdir_p(prefix/"bin")
   File.symlink(rg, prefix/"bin/rg")
+  if Hardware::CPU.arm?
+    old_z3 = HOMEBREW_CELLAR/"z3/HEAD-abc1234"
+    active_z3 = HOMEBREW_CELLAR/"z3/HEAD-def1234"
+    [active_z3, old_z3].each do |z|
+      FileUtils.mkdir_p(z/"lib")
+      File.write(z/"INSTALL_RECEIPT.json", JSON.generate(source: {tap: "homebrew/core", spec: "head"}))
+    end
+    File.symlink(active_z3, prefix/"opt/z3")
+    File.symlink(new_keg, prefix/"opt/llvm-head")
+    FileUtils.mkdir_p([new_keg/"lib", new_keg/"bin"])
+    name = "libz3.1.0.dylib"
+    needed = prefix/"opt/z3/lib"/name
+    library = old_z3/"lib"/name
+    source = directory/"library.c"
+    File.write(source, "int solver(void) { return 0; }")
+    llvm_capture("/usr/bin/clang", "-dynamiclib", source.to_s, "-install_name", needed.to_s, "-o", library.to_s)
+    File.write(source, "extern int solver(void); int use_solver(void) { return solver(); }")
+    consumer = new_keg/"lib/libLLVM.dylib"
+    llvm_capture("/usr/bin/clang", "-dynamiclib", source.to_s, library.to_s, "-o", consumer.to_s)
+    File.write(source, "extern int use_solver(void); int main(void) { return use_solver(); }")
+    llvm_capture("/usr/bin/clang", source.to_s, consumer.to_s, "-o", (new_keg/"bin/clang").to_s)
+    # A similarly named library with a different Mach-O ID cannot fill the old ABI slot.
+    wrong = active_z3/"lib/libz3.2.0.dylib"
+    File.write(source, "int solver(void) { return 0; }")
+    llvm_capture("/usr/bin/clang", "-dynamiclib", source.to_s, "-install_name", (prefix/"opt/z3/lib"/wrong.basename).to_s, "-o", wrong.to_s)
+    File.symlink(wrong.basename, needed)
+    begin
+      llvm_restore_z3_runtime
+      raise "Accepted the wrong ABI"
+    rescue RuntimeError => error
+      raise unless error.message.include?("does not provide")
+    end
+    File.unlink(needed)
+    llvm_restore_z3_runtime
+    raise "Recovery copied or substituted the library" unless File.identical?(needed, library)
+    File.unlink(library)
+    llvm_restore_z3_runtime
+    File.unlink(needed)
+    begin
+      llvm_restore_z3_runtime
+      raise "Accepted a missing ABI"
+    rescue RuntimeError => error
+      raise unless error.message.include?("No retained Homebrew Z3 library")
+    end
+    File.unlink(prefix/"opt/llvm-head")
+  end
   File.symlink(new_keg, prefix/"opt/llvm-head")
   File.symlink(aliased, prefix/"opt/fixture-alias")
   File.binwrite(new_keg/"consumer", "\x00#{referenced}/lib/tool")

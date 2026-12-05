@@ -102,6 +102,25 @@ fn command(
     Ok(command)
 }
 
+pub(super) fn restore_z3_runtime(
+    brew: &Path,
+    prefix: &Path,
+    state: &Path,
+    make: impl FnOnce(&Path) -> Result<Command>,
+) -> Result<()> {
+    let worker = worker_script(state)?;
+    command(
+        "restore-z3-runtime",
+        Step::LlvmStable,
+        brew,
+        prefix,
+        worker.path(),
+        make,
+    )?
+    .status_checked()
+    .wrap_err("Check LLVM runtime after rolling Z3 library changes")
+}
+
 fn reviewed_command(action: &str, step: Step, worker: &Path) -> Result<Command> {
     command(
         action,

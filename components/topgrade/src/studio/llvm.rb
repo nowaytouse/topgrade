@@ -253,10 +253,70 @@ def llvm_restore(link, candidate)
   raise "Could not verify restored link at #{link[:path]}" unless llvm_unchanged(link)
 end
 
+# A rolling Z3 may change its install name before bottled LLVM catches up.
+# Publish only the exact library LLVM still loads, including across brew cleanup.
+def llvm_restore_z3_runtime
+  rack = HOMEBREW_CELLAR/"z3"
+  opt = HOMEBREW_PREFIX/"opt/z3"
+  active = Pathname(llvm_link(opt, rack).fetch(:target))
+  llvm_receipt(active, "homebrew/core", "head")
+  lib = active/"lib"
+  llvm_path(lib, :directory?)
+  %w[llvm llvm-head].each do |name|
+    consumer = HOMEBREW_PREFIX/"opt"/name
+    next unless consumer.exist? || consumer.symlink?
+
+    keg = Pathname(llvm_link(consumer, HOMEBREW_CELLAR/name).fetch(:target))
+    tap, spec = name == "llvm" ? ["homebrew/core", "stable"] : ["nyamiiko/tools", "head"]
+    llvm_receipt(keg, tap, spec)
+    library = (keg/"lib/libLLVM.dylib").realpath
+    clang = (keg/"bin/clang").realpath
+    raise "LLVM runtime escapes its keg" unless library.dirname == keg/"lib" && clang.dirname == keg/"bin"
+
+    requested = llvm_capture("/usr/bin/otool", "-L", llvm_path(library, :file?))
+    requested.lines.each do |line|
+      path = line.strip.split(" (compatibility version ", 2).first
+      next unless path && File.dirname(path) == (opt/"lib").to_s && /\Alibz3(?:\.\d+)+\.dylib\z/.match?(File.basename(path))
+
+      dest = lib/File.basename(path)
+      if dest.exist?
+        real = dest.realpath
+        unless real.dirname == lib && llvm_capture("/usr/bin/otool", "-D", real.to_s).lines.map(&:strip).drop(1) == [path]
+          raise "Existing Z3 library does not provide #{path} from the active keg"
+        end
+        next
+      end
+      raise "Dangling Z3 library link at #{dest}" if dest.symlink?
+
+      sources = rack.children.select do |k|
+        k != active && /\AHEAD-[0-9a-f]+(?:_\d+)?\z/.match?(k.basename.to_s) && (k/"lib"/dest.basename).file?
+      end
+      source = sources.max_by { |k| (k/"INSTALL_RECEIPT.json").mtime }
+      raise "No retained Homebrew Z3 library provides #{path} required by #{name}" unless source
+
+      llvm_path(source, :directory?)
+      llvm_receipt(source, "homebrew/core", "head")
+      real = (source/"lib"/dest.basename).realpath
+      raise "Z3 library escapes its keg" unless real.dirname == source/"lib"
+      llvm_path(real, :file?)
+      unless llvm_capture("/usr/bin/otool", "-D", real.to_s).lines.map(&:strip).drop(1) == [path]
+        raise "Retained Z3 library does not provide #{path}"
+      end
+      llvm_capture("/usr/bin/lipo", real.to_s, "-verify_arch", "arm64")
+      llvm_capture("/usr/bin/codesign", "--verify", real.to_s)
+      File.link(real, dest)
+      File.open(lib, &:fsync)
+      puts "Restored #{dest.basename} for #{name} from verified Z3 #{source.basename}"
+    end
+    llvm_capture(llvm_path(clang, :file?), "--version")
+  end
+end
+
 def llvm_verify_stable(keg, version, rust)
   installed = llvm_capture(File.join(keg, "bin/llvm-config"), "--version")
   raise "Unexpected installed LLVM version #{installed}" unless installed == version.split("_", 2).first
 
+  llvm_capture(File.join(keg, "bin/clang"), "--version")
   raise "Homebrew Rust changed during the LLVM update" unless llvm_unchanged(rust)
 
   llvm_capture(File.join(rust[:target], "bin/rustc"), "--version")
@@ -317,6 +377,7 @@ def llvm_run(formula, snapshot, journal)
     if stable
       llvm_verify_stable(active[:target], version, snapshot.fetch(:rust_opt))
     else
+      llvm_capture(File.join(active[:target], "bin/clang"), "--version")
       llvm_capture(File.join(active[:target], "bin/llvm-config"), "--version")
     end
     puts "LLVM is already current at #{version}."
@@ -388,6 +449,7 @@ def llvm_run(formula, snapshot, journal)
       unless llvm_compatibility_unchanged?(snapshot)
         raise "Homebrew compatibility LLVM changed during the rolling update"
       end
+      llvm_capture(File.join(candidate[:target], "bin/clang"), "--version")
       llvm_capture(File.join(candidate[:target], "bin/llvm-config"), "--version")
     end
     raise "Previous LLVM keg disappeared" unless File.directory?(active[:target])
@@ -426,6 +488,14 @@ unless %w[llvm_stable llvm_head].include?(step)
   abort "Invalid LLVM update channel"
 end
 begin
+  if action == "restore-z3-runtime" && step == "llvm_stable"
+    FormulaLock.new("z3").with_lock do
+      FormulaLock.new("llvm").with_lock do
+        FormulaLock.new("llvm-head").with_lock { llvm_restore_z3_runtime }
+      end
+    end
+    exit
+  end
   formula, snapshot, detail = llvm_snapshot(step)
   digest = Digest::SHA256.hexdigest(JSON.generate(snapshot))
   case action

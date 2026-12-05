@@ -31,6 +31,7 @@ fn fixture_child() {
         brew: root.join("bin/brew"),
         state: root.join("state/brew-headsync"),
         git_config_index: None,
+        rolling_z3_for_llvm: false,
     }
     .run()
     .unwrap_or_else(|error| {
