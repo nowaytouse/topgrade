@@ -107,14 +107,21 @@ fn fixture(scenario: Scenario) -> Result<()> {
         scenario,
         Scenario::ChangedApp | Scenario::ReplacedBundle | Scenario::ReplacedStage
     ) {
-        assert!(recover(&installed, &state, &journal).is_err());
+        assert!(recover_with_probe(&installed, &state, &journal, || Ok(false)).is_err());
         assert!(journal.is_file());
         assert!(staged.is_dir());
         if !matches!(scenario, Scenario::ChangedApp) {
             assert_eq!(fs::read(staged.join("unknown"))?, b"preserve");
         }
     } else {
-        recover(&installed, &state, &journal)?;
+        if matches!(scenario, Scenario::Rollback) {
+            let error = recover_with_probe(&installed, &state, &journal, || Ok(true)).unwrap_err();
+            assert!(error.to_string().contains("Close Krita"));
+            assert!(journal.is_file());
+            assert_eq!(fingerprint(&installed)?, next);
+            assert_eq!(fingerprint(&staged)?, before);
+        }
+        recover_with_probe(&installed, &state, &journal, || Ok(false))?;
         assert!(!journal.exists());
         assert!(!staged.exists());
         assert_eq!(fingerprint(&installed)?, if committed { next } else { before });

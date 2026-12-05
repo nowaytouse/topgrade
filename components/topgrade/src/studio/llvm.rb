@@ -109,8 +109,8 @@ def llvm_upstream
   sha
 end
 
-def llvm_prepare_head_cache(cache, revision)
-  return if File.exist?(cache) || File.symlink?(cache)
+def llvm_prepare_head_cache(cache, revision, rolling: false)
+  return revision if File.exist?(cache) || File.symlink?(cache)
 
   puts "Preparing the LLVM HEAD cache from official main."
   Dir.mktmpdir("llvm-head-", llvm_path(cache.dirname, :directory?)) do |directory|
@@ -120,26 +120,41 @@ def llvm_prepare_head_cache(cache, revision)
     llvm_capture(git, "clone", "--quiet", "--no-checkout", "--filter=blob:none",
                  "--single-branch", "--no-tags", "--no-recurse-submodules", "--branch", "main",
                  "--config", "http.version=HTTP/1.1", "--", LLVM_REMOTE, checkout, env: LLVM_GIT_ENV)
-    fetched = llvm_capture(git, "-C", checkout, "rev-parse", "--verify", "HEAD", env: LLVM_GIT_ENV)
-    raise "LLVM main changed during fetch. Review the new revision first." unless fetched == revision
+    fetched = llvm_confirm_head_revision(checkout, revision, rolling:)
 
     llvm_capture(git, "-C", checkout, "checkout", "--quiet", "--no-recurse-submodules", "main", env: LLVM_GIT_ENV)
     raise "LLVM HEAD cache appeared during fetch" if File.exist?(cache) || File.symlink?(cache)
 
     File.rename(checkout, cache)
+    fetched
   end
 end
 
-def llvm_verify_head_candidate(formula, cache, revision)
+def llvm_confirm_head_revision(cache, revision, rolling:)
   git = "/usr/bin/git"
-  fetched = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--verify", "HEAD")
-  raise "LLVM main changed during fetch. Review the new revision first." unless fetched == revision
+  fetched = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--verify", "HEAD", env: LLVM_GIT_ENV)
+  if fetched != revision
+    change = "LLVM main changed during fetch: planned #{revision}, fetched #{fetched}"
+    raise "#{change}. Review the new revision first." unless rolling
 
-  short = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--short=#{GitDownloadStrategy::MINIMUM_COMMIT_HASH_LENGTH}", fetched)
+    tip = llvm_upstream
+    raise "#{change}, official main is #{tip}." unless fetched == tip
+    unless system(LLVM_GIT_ENV, git, "--no-replace-objects", "-C", cache.to_s, "merge-base", "--is-ancestor", revision, fetched)
+      raise "#{change}. Could not verify a fast-forward from the planned commit."
+    end
+    puts "#{change}. Verified fast-forward to official main."
+  end
+  fetched
+end
+
+def llvm_verify_head_candidate(formula, cache, revision, rolling: false)
+  fetched = llvm_confirm_head_revision(cache, revision, rolling:)
+  short = llvm_capture("/usr/bin/git", "-C", cache.to_s, "rev-parse", "--short=#{GitDownloadStrategy::MINIMUM_COMMIT_HASH_LENGTH}", fetched)
   formula.update_head_version
   unless formula.version.commit == short
     raise "Homebrew selected #{formula.pkg_version} for the fetched LLVM commit #{fetched}; expected HEAD-#{short}"
   end
+  fetched
 end
 
 def llvm_compatibility_present?
@@ -369,7 +384,7 @@ def llvm_prune(formula, stable, active)
   end
 end
 
-def llvm_run(formula, snapshot, journal)
+def llvm_run(formula, snapshot, journal, rolling: false)
   stable = snapshot[:step] == "llvm_stable"
   active = stable ? snapshot[:opt] : snapshot[:head_opt]
   version = stable ? snapshot[:version] : snapshot[:revision]
@@ -419,9 +434,13 @@ def llvm_run(formula, snapshot, journal)
       raise "Candidate LLVM keg already exists at #{formula.prefix}; retaining it"
     end
     cache = formula.head.downloader.cached_location unless stable
-    llvm_prepare_head_cache(cache, version) unless stable
+    prepared = llvm_prepare_head_cache(cache, version, rolling:) unless stable
     installer.fetch
-    llvm_verify_head_candidate(formula, cache, version) unless stable
+    unless stable
+      # Allow only one verified advance across cache creation and Homebrew's fetch.
+      version = llvm_verify_head_candidate(formula, cache, prepared, rolling: rolling && prepared == version)
+      snapshot[:revision] = version
+    end
     raise "LLVM candidate already exists at #{formula.prefix}; retaining it" if File.exist?(formula.prefix)
     candidate_path = formula.prefix.to_s
     raise "LLVM formula changed during fetch" unless llvm_formula_digest(formula) == snapshot[:formula_sha256]
@@ -505,10 +524,17 @@ begin
     abort "LLVM review is stale. Review the current version and source again." unless digest == approved_digest
     llvm_run(formula, snapshot, journal)
   when "automatic"
-    llvm_run(formula, snapshot, approved_digest)
+    llvm_run(formula, snapshot, approved_digest, rolling: step == "llvm_head")
   else
     abort "Invalid LLVM operation"
   end
 rescue StandardError => error
+  if action == "automatic" && step == "llvm_head"
+    begin
+      llvm_write_journal(File.join(__dir__, "failure.json"), error.message.lines.first.to_s.strip[0, 512])
+    rescue SystemCallError => diagnostic_error
+      warn "Could not record LLVM diagnostic: #{diagnostic_error.message}"
+    end
+  end
   abort "LLVM #{step.delete_prefix("llvm_")}: #{error.message}"
 end

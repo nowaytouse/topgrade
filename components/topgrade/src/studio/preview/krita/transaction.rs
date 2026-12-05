@@ -200,6 +200,15 @@ fn retire_stage(root: &Path, staged: &Path, identity: &Cleanup, inactive: &Finge
 }
 
 pub(super) fn recover(app: &Path, state: &Path, journal_path: &Path) -> Result<()> {
+    recover_with_probe(app, state, journal_path, || super::super::running(app, "/krita"))
+}
+
+fn recover_with_probe(
+    app: &Path,
+    state: &Path,
+    journal_path: &Path,
+    running: impl FnOnce() -> Result<bool>,
+) -> Result<()> {
     let Some(mut bytes) = read_private(journal_path, 64 * 1024)? else {
         return Ok(());
     };
@@ -222,10 +231,7 @@ pub(super) fn recover(app: &Path, state: &Path, journal_path: &Path) -> Result<(
         let dir = secure_recovery_stage(root, None)?;
         let staged = fingerprint(&journal.staged)?;
         if journal.recovery(&current, &staged, &digest)? == Recovery::Revert {
-            ensure!(
-                !super::super::running(app, "/krita")?,
-                "Close Krita before recovering an interrupted update"
-            );
+            ensure!(!running()?, "Close Krita before recovering an interrupted update");
             swap(app, &journal.staged)?;
             current = fingerprint(app)?;
             ensure!(current == journal.before, "Krita rollback readback failed");

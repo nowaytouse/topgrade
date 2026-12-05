@@ -89,6 +89,10 @@ elif len(args) == 4 and args[:2] == ["studio-llvm-worker", "automatic"]:
   assert pathlib.Path(os.environ["HOMEBREW_CACHE"]).is_relative_to(root/"home")
   assert os.environ.get("HOMEBREW_NO_GITHUB_API") == "1"
   if mode := os.environ.get("TEST_LLVM_HEAD_FAIL"):
+   if mode == "preflight":
+    reason = worker/"failure.json"
+    reason.write_text('"fetched commit differs from official main"'); reason.chmod(0o600)
+    sys.exit(1)
    journal.write_text("{}"); journal.chmod(0o600)
    if mode == "recovered":
     done = journal.with_suffix(".json.done")
@@ -1086,6 +1090,14 @@ def llvm_preview_failure_keeps_completed_formula_updates(f, restored=True):
     f.assert_restored()
 
 
+def llvm_preflight_diagnostic_reaches_summary(f):
+    result = f.run(TEST_INSTALLED="llvm\nnyamiiko/tools/llvm-head\nz3", TEST_LLVM_HEAD_FAIL="preflight")
+    assert result.returncode != 0, result.stdout
+    assert "no pending recovery journal: fetched commit differs from official main" in result.stdout, result.stdout
+    assert not list(f.state.glob("llvm_*-before.json*")) and not list(f.state.glob(".llvm-update-*"))
+    f.assert_restored()
+
+
 def successful_bulk_upgrade_leaves_outdated_formula(f):
     result = f.run(TEST_OUTDATED="z3\natuin", TEST_RUST_HEALTH="healthy",
                    TEST_BULK_STILL_OUTDATED="z3")
@@ -1454,6 +1466,7 @@ if native:
         ("stable LLVM failure stops dependency upgrades", llvm_stable_failure_stops_before_dependants),
         ("an incomplete LLVM update preserves its journal", incomplete_llvm_update_preserves_journal),
         ("recovered LLVM preview failure retains partial formula results", llvm_preview_failure_keeps_completed_formula_updates),
+        ("LLVM preflight failure reports the worker diagnosis", llvm_preflight_diagnostic_reaches_summary),
         ("LLVM preview failure with incomplete restoration remains hard failure", lambda f: llvm_preview_failure_keeps_completed_formula_updates(f, False)),
         ("bulk upgrade exit 0 with a remaining outdated formula is incomplete", successful_bulk_upgrade_leaves_outdated_formula),
         ("media formulas report current, upgraded and pinned from existing scans", media_formula_statuses_use_existing_scans),

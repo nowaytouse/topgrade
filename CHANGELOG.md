@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 自动更新 LLVM 时，如果下载期间官方 main 前进，会复核远端与提交祖先关系，用同一份已验证源码继续构建。手动审批仍绑定原提交。编译前中止时，摘要显示 LLVM 给出的原因。
+
 - Z3 HEAD 单独升级。LLVM 仍需要旧 ABI 时，从已安装的原版 Z3 库恢复对应的动态库并启动 clang 验证，再继续其他配方。两处 Homebrew 链接检查使用同一份本地目录，未声明的动态链接也会明确报错。
 
 - Windows 的 Scoop 滚动运行时更新复用普通 Scoop 步骤的 PowerShell 检测和退出码检查，卸载 pwsh-beta 后仍可更新 Node Nightly 和 Bun Canary。

@@ -41,7 +41,7 @@ Dir.mktmpdir do |temporary|
     llvm_prepare_head_cache(cache, "0" * 40)
     raise "Stale commit was accepted"
   rescue RuntimeError => error
-    raise unless error.message == "LLVM main changed during fetch. Review the new revision first."
+    raise unless error.message.include?("fetched #{revision}") && error.message.end_with?("Review the new revision first.")
   end
   raise "Stale fetch left staging files" unless Dir.children(directory) == ["fixture"]
 
@@ -71,6 +71,40 @@ Dir.mktmpdir do |temporary|
   filter = llvm_capture(git, "-C", cache.to_s, "config", "remote.origin.partialclonefilter")
   raise "Expected a non-shallow partial clone" unless shallow == "false" && filter == "blob:none"
 
+  File.write(repo/"example.txt", "second official commit\n")
+  llvm_capture(git, "-C", repo.to_s, "-c", "user.name=Synthetic Fixture",
+               "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-am", "Advance main")
+  newer = llvm_upstream
+  begin
+    llvm_verify_head_candidate(formula, cache, newer, rolling: true)
+    raise "Stale cache was accepted"
+  rescue RuntimeError => error
+    raise unless error.message.include?("official main is #{newer}")
+  end
+  Dir.mktmpdir("rolling-", directory) do |staging|
+    fresh = Pathname(staging)/"llvm-head--git"
+    prepared = llvm_prepare_head_cache(fresh, revision, rolling: true)
+    raise "Wrong initial cache revision" unless prepared == newer
+    formula.selected = llvm_capture(git, "-C", fresh.to_s, "rev-parse", "--short=7", "HEAD")
+    actual = llvm_verify_head_candidate(formula, fresh, revision, rolling: true)
+    raise "Journal would record the old revision" unless actual == newer
+    begin
+      llvm_verify_head_candidate(formula, fresh, revision)
+      raise "Manual review silently changed revision"
+    rescue RuntimeError => error
+      raise unless error.message.include?(revision) && error.message.include?(newer)
+    end
+    # Move official main back while the planned commit is still in the cache.
+    llvm_capture(git, "-C", repo.to_s, "branch", "-m", "previous-main")
+    llvm_capture(git, "-C", repo.to_s, "branch", "main", revision)
+    llvm_capture(git, "-C", fresh.to_s, "checkout", "--quiet", "--detach", revision)
+    begin
+      llvm_verify_head_candidate(formula, fresh, newer, rolling: true)
+      raise "Rewind was accepted"
+    rescue RuntimeError => error
+      raise unless error.message.include?("fast-forward")
+    end
+  end
   File.rename(repo, directory/"offline")
   original_inode = cache.stat.ino
   llvm_prepare_head_cache(cache, revision)
@@ -175,6 +209,18 @@ Dir.mktmpdir do |temporary|
   FileUtils.mkdir_p(prefix/"opt")
   File.symlink(prefix/"missing-keg", prefix/"opt/llvm")
   raise "Dangling compatibility link was treated as absence" if llvm_compatibility_unchanged?({})
+
+  def llvm_snapshot(_step) = raise "synthetic preflight failure"
+  ARGV.replace(["automatic", "llvm_head", (directory/"before.json").to_s])
+  begin
+    eval(driver, TOPLEVEL_BINDING, (directory/"brew-studio-llvm-worker.rb").to_s)
+    raise "Worker reported success"
+  rescue SystemExit => error
+    raise if error.success?
+  end
+  reason = directory/"failure.json"
+  raise "Lost worker diagnostic" unless JSON.parse(reason.read) == "synthetic preflight failure"
+  raise "Preflight created a recovery journal" if (directory/"before.json").exist?
 end
 """
         subprocess.run(

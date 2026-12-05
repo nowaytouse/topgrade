@@ -224,6 +224,16 @@ pub(super) fn automatic(
     let (_, outcome) = automatic_journal(&state, step)?;
     if step == Step::LlvmHead {
         return result.map_err(|error| {
+            if outcome.is_none()
+                && let Ok(file) = open_file(&worker.path().join("failure.json"), true, 4096)
+                && let Ok(reason) = serde_json::from_reader::<_, String>(file)
+                && !reason.is_empty()
+            {
+                return PartialStep(format!(
+                    "LLVM preview update did not complete; no pending recovery journal: {reason}"
+                ))
+                .into();
+            }
             let outcome = outcome.as_deref().unwrap_or("no pending recovery journal");
             PartialStep(format!("LLVM preview update did not complete; {outcome}: {error:#}")).into()
         });

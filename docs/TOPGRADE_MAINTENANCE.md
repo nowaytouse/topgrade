@@ -46,7 +46,7 @@ Windows 的 .NET daily SDK 和 dotnetup preview 由内置 Rust 步骤更新。�
 
 Homebrew 的 `llvm` 仅用于兼容已安装配方。Homebrew Rust 可能在动态链接表中写入该配方的绝对路径和精确 LLVM ABI。应先迁移依赖，再让 Homebrew 自己验证并移除旧提供者。兼容依赖仍存在时，只接受已安装 ABI 系列的官方瓶装，验证 LLVM 和 Homebrew Rust 后才切换 pin。构建和审核中途发现配方、版本或链接变化时停止并保留原 keg。
 
-首次构建 LLVM HEAD 时，Studio 使用私有 Git 缓存。首次下载只获取官方 main 的提交历史和当前提交的文件，完整提交匹配后才写入缓存。后续构建会复用缓存，Homebrew 仍会在安装前核验实际取到的完整提交。
+首次构建 LLVM HEAD 时，Studio 使用私有 Git 缓存，核验完整提交后才发布缓存。后续构建复用缓存。自动更新期间官方 main 前进时，Studio 允许调整一次目标：重新查询官方 main，确认下载的提交正是该分支当前指向的提交，且包含计划中的提交，再用它核对 Homebrew 构建目录、写入事务记录并核验安装收据。手动审批始终绑定计划中的提交。复核失败会在安装前停止，并在摘要中说明原因。
 
 普通 `topgrade -y` 默认跟进已安装的滚动 LLVM。有现存 Homebrew 兼容依赖时，HEAD-sync 在升级其余配方前核验并在同 ABI 系列内推进兼容瓶装。兼容 keg、`opt` 和 pin 均已清理且 Homebrew 报告依赖完整时，就只处理滚动 LLVM。配方预检如果要求隐式安装或升级 LLVM，会在写入前停止。更新中断时保留对应事务记录，供检查原 `opt` 和 pin。
 
