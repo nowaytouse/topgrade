@@ -496,6 +496,17 @@ impl Headsync {
             "Cannot safely refresh homebrew/core"
         );
         self.core_clean(core, "after Homebrew catalog refresh")?;
+        // Guarded tap refresh must also advance Homebrew itself: `brew update`
+        // normally updates this checkout, but is unsafe with modified taps.
+        let brew_repo = command_path(self.brew(&["--repo"]))?;
+        match self.refresh_checkout("homebrew/brew", &brew_repo, true) {
+            Ok(true) => {}
+            Ok(false) => refresh.deferred.push("homebrew/brew".into()),
+            Err(error) => {
+                interrupted()?;
+                refresh.errors.push(format!("{error:#}"));
+            }
+        }
         for tap in taps {
             match self.refresh_checkout(&tap.name, &tap.path, true) {
                 Ok(true) => {}

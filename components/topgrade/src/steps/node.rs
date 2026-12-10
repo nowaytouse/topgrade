@@ -4,7 +4,7 @@ use std::os::unix::fs::MetadataExt;
 use std::path::PathBuf;
 
 use crate::HOME_DIR;
-use color_eyre::eyre::Result;
+use color_eyre::eyre::{Context, Result};
 #[cfg(target_os = "linux")]
 use nix::unistd::Uid;
 use rust_i18n::t;
@@ -88,14 +88,16 @@ impl Npm {
 
     fn upgrade(&self, ctx: &ExecutionContext, use_sudo: bool) -> Result<()> {
         let args = ["update", self.global_location_arg(ctx)];
-        if use_sudo {
+        let result = if use_sudo {
             let sudo = ctx.require_sudo()?;
-            sudo.execute(ctx, &self.command)?.args(args).status_checked()?;
+            sudo.execute(ctx, &self.command)?.args(args).status_checked()
         } else {
-            ctx.execute(&self.command).args(args).status_checked()?;
-        }
-
-        Ok(())
+            ctx.execute(&self.command).args(args).status_checked()
+        };
+        result.wrap_err(crate::error::NoAutomaticRetry(format!(
+            "{} update may have changed packages; review the failure before retrying",
+            self.variant
+        )))
     }
 
     #[cfg(target_os = "linux")]

@@ -50,6 +50,8 @@ root=pathlib.Path(os.environ["TEST_ROOT"])
 with (root/"events").open("a") as f: f.write("brew " + " ".join(args) + "\n")
 if args == ["--repo", "homebrew/core"]:
  print(root/"core")
+elif args == ["--repo"]:
+ print(root/"brew-repo")
 elif args == ["tap"]:
  print("homebrew/core\nexample/tools")
  if os.environ.get("TEST_CATALOG_REFRESH") == "1":
@@ -292,7 +294,7 @@ if len(args)>=4 and args[0] == "-C" and args[2] == "status":
  if state == "dirty": print(" M Formula/g/ggml.rb")
 elif len(args)>=3 and args[0] == "-C" and os.environ.get("TEST_CATALOG_REFRESH") == "1":
  repo = pathlib.Path(args[1]).name
- assert repo in ("core", "clean-tap", "local-tap"), args
+ assert repo in ("core", "brew-repo", "clean-tap", "local-tap"), args
  if args[2:] == ["branch", "--show-current"]:
   print("main")
  elif args[2:] == ["for-each-ref", "--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)", "refs/heads/main"]:
@@ -309,13 +311,13 @@ elif len(args)>=3 and args[0] == "-C" and os.environ.get("TEST_CATALOG_REFRESH")
   assert args[4:] in (["b"*40, "a"*40], ["a"*40, "b"*40]), args
   sys.exit(1 if args[4] == "b"*40 else 0)
  elif args[2:] == ["fetch", "--no-tags", "--no-recurse-submodules", "--no-write-fetch-head", "--", "origin", "refs/heads/main:refs/remotes/origin/main"]:
-  assert repo in ("core", "clean-tap"), args
+  assert repo in ("core", "brew-repo", "clean-tap"), args
   assert not (root/"state/brew-headsync/active").exists(), "catalog refresh before journal recovery"
   if os.environ.get("TEST_FAIL") == "fetch-" + repo:
    print("injected catalog fetch failure", file=sys.stderr); sys.exit(46)
   (root/f"{repo}-catalog-fetched").touch()
  elif args[2:] == ["merge", "--ff-only", "--no-autostash", "--no-squash", "--no-overwrite-ignore", "--", "b"*40]:
-  assert repo in ("core", "clean-tap") and (root/f"{repo}-catalog-fetched").exists(), args
+  assert repo in ("core", "brew-repo", "clean-tap") and (root/f"{repo}-catalog-fetched").exists(), args
   if os.environ.get("TEST_FAIL") == "merge-" + repo:
    print("injected catalog merge failure", file=sys.stderr); sys.exit(46)
   (root/f"{repo}-catalog-refreshed").touch()
@@ -486,7 +488,7 @@ def dirty_tap_preserves_checkout(f, mode, failed_refresh="", self_remote=False):
     (f.root / "pair-installed").touch()
     tap = f.root / "tap"
     upstream = f.root / "upstream"
-    for path in (upstream, f.root / "clean-tap", f.root / "local-tap"):
+    for path in (upstream, f.root / "brew-repo", f.root / "clean-tap", f.root / "local-tap"):
         path.mkdir()
     git_env = f.env | {
         "GIT_AUTHOR_NAME": "Fixture", "GIT_AUTHOR_EMAIL": "fixture@example.test",
@@ -583,7 +585,8 @@ def dirty_tap_preserves_checkout(f, mode, failed_refresh="", self_remote=False):
         assert "already installed at the full target revision" in result.stdout, result.stdout
         assert upgrades == ["brew upgrade --formula --fetch-HEAD postgresql@17"], events
         assert (f.root / "core-catalog-refreshed").exists()
-        assert (f.root / "clean-tap-catalog-refreshed").exists() == (not failed_refresh)
+        assert (f.root / "brew-repo-catalog-refreshed").exists() == (failed_refresh != "fetch-brew-repo")
+        assert (f.root / "clean-tap-catalog-refreshed").exists() == (failed_refresh != "merge-clean-tap")
         [initial, verified] = [i for i, line in enumerate(events)
                                if line == "brew outdated --formula --fetch-HEAD --json=v2 postgresql@17"]
         refreshes = [i for i, line in enumerate(events) if line.startswith("git -C ") and
@@ -1480,6 +1483,7 @@ if native:
         ("ignored file is protected when upstream starts tracking it", lambda f: dirty_tap_preserves_checkout(f, "ignored-overlap", self_remote=True)),
         ("clean tap with local commits uses guarded refresh", lambda f: dirty_tap_preserves_checkout(f, "ahead", self_remote=True)),
         ("core catalog fetch failure prevents formula upgrades", lambda f: dirty_tap_preserves_checkout(f, "current", "fetch-core")),
+        ("Homebrew self update failure is reported while other catalogs refresh", lambda f: dirty_tap_preserves_checkout(f, "current", "fetch-brew-repo")),
         ("clean tap merge failure still upgrades from the refreshed core catalog", lambda f: dirty_tap_preserves_checkout(f, "current", "merge-clean-tap")),
         ("existing tap conflict stops before either mutation", lambda f: tap_conflict_stops_before_pair(f, False)),
         ("tap conflict after refresh stops before either keg upgrade", lambda f: tap_conflict_stops_before_pair(f, True)),

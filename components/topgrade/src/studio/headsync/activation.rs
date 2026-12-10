@@ -159,6 +159,11 @@ impl LinkedFormula {
                     public.display(),
                     keg.display()
                 );
+                // The link may have been created during this or an interrupted
+                // recovery. Persist it before the activation record is removed.
+                if repair_missing {
+                    fs::File::open(public.parent().expect("validated command path"))?.sync_all()?;
+                }
             } else if public.is_symlink() {
                 let rack = keg.parent().expect("validated formula rack");
                 ensure!(

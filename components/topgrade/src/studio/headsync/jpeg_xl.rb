@@ -432,6 +432,10 @@ class JpegXlTransaction
   def archive(path)
     folder = @stage/"archive"/path.dirname.basename
     FileUtils.mkdir_p(folder)
+    # Persist both newly created directory entries before moving a keg into
+    # them, so a power loss cannot orphan the archived installation.
+    sync_directory(@stage)
+    sync_directory(folder.dirname)
     destination = folder/"#{path.basename}-#{SecureRandom.hex(6)}"
     path.rename(destination)
     sync_directory(path.dirname)

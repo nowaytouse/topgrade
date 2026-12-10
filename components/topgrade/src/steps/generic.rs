@@ -1229,7 +1229,12 @@ pub fn run_pipx_update(ctx: &ExecutionContext) -> Result<()> {
         command_args.push("--quiet");
     }
 
-    ctx.execute(pipx).args(command_args).status_checked()
+    ctx.execute(pipx)
+        .args(command_args)
+        .status_checked()
+        .wrap_err(crate::error::NoAutomaticRetry(
+            "pipx upgrade may have changed packages; review the failure before retrying".into(),
+        ))
 }
 
 pub fn run_pipxu_update(ctx: &ExecutionContext) -> Result<()> {
