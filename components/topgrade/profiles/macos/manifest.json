@@ -4,7 +4,7 @@
     {
       "source": "bin/topgrade-project-indexes.py",
       "destination": ".local/bin/topgrade-project-indexes.py",
-      "sha256": "b334352d8c4e069e1853abbee803890ca52839ae4d6cfde8bf8a6f6546cfc8b7",
+      "sha256": "55f20d0c002646362f9dc993087f0411d930a1579e02eb3c56311dc8978968f7",
       "mode": 448,
       "adoptSha256": null
     },

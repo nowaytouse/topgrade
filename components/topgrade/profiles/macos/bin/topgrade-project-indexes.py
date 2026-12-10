@@ -1,4 +1,4 @@
-#!/opt/homebrew/bin/python3.15
+#!/usr/bin/env python3.15
 """Refresh private token indexes from committed project sources."""
 
 import argparse
