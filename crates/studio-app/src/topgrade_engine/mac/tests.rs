@@ -64,6 +64,27 @@ fn assert_clean_install(home: &Path) -> Result<()> {
 }
 
 #[test]
+fn cargo_hard_links_are_copied_into_an_independent_verified_binary() -> Result<()> {
+    let fixture = test_home()?;
+    let dir = fixture.path().canonicalize()?;
+    let artifact = dir.join("compiled");
+    let alias = dir.join("artifact-link");
+    let binary = dir.join("topgrade");
+    fs::write(&artifact, b"cargo output")?;
+    fs::set_permissions(&artifact, fs::Permissions::from_mode(0o755))?;
+    fs::hard_link(&artifact, &alias)?;
+    assert!(sha256_file(&artifact).is_err());
+    stage_compiler_output(&artifact, &binary)?;
+    assert_eq!(binary.metadata()?.nlink(), 1);
+    assert_eq!(fs::read(&binary)?, b"cargo output");
+    assert!(stage_compiler_output(&artifact, &binary).is_err());
+    let link = dir.join("symlink");
+    symlink(&artifact, &link)?;
+    assert!(stage_compiler_output(&link, &dir.join("other")).is_err());
+    Ok(())
+}
+
+#[test]
 fn only_the_verified_last_studio_build_crosses_the_history_handover() -> Result<()> {
     let home = test_home()?;
     let stage = tempfile::tempdir()?;

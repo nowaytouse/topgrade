@@ -22,7 +22,7 @@ mod run;
 pub(super) use run::{history, output_excerpt, run};
 
 const PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
-const FILE_LIMIT: u64 = 128 * 1024 * 1024;
+use super::MAX_ENGINE_BYTES;
 const JSON_LIMIT: u64 = 128 * 1024;
 const NO_FOLLOW_NONBLOCK: i32 = 0x100 | 0x4;
 const ASSETS: [&str; 5] = [
@@ -144,7 +144,7 @@ fn hash_output(output: std::process::Output) -> Result<String> {
 }
 
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
-    let (file, before) = open_regular(path, FILE_LIMIT)?;
+    let (file, before) = open_regular(path, MAX_ENGINE_BYTES)?;
     let output = hash_command()
         .stdin(file)
         .output()
@@ -418,7 +418,7 @@ fn inspect_engine(home: &Path, binary: &Path, cancel: &AtomicBool) -> Result<Ver
         directory.is_dir() && directory.uid() == uid && directory.mode() & 0o022 == 0,
         "Invalid Topgrade executable directory"
     );
-    let (file, executable) = open_regular(binary, FILE_LIMIT)?;
+    let (file, executable) = open_regular(binary, MAX_ENGINE_BYTES)?;
     ensure!(
         executable.uid() == uid && executable.mode() & 0o022 == 0 && executable.mode() & 0o111 != 0,
         "Unsafe Topgrade executable"
