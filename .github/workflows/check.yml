@@ -33,17 +33,24 @@ jobs:
         run: cargo test --workspace --locked --no-fail-fast
       - name: Clippy
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Install Python for the macOS profile
+        if: runner.os == 'macOS'
+        id: profile-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+          allow-prereleases: true
       - name: Topgrade profile
         if: runner.os == 'macOS'
         working-directory: components/topgrade
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           PYTHONDONTWRITEBYTECODE: '1'
+          TOPGRADE_FIXTURE_PYTHON: ${{ steps.profile-python.outputs.python-path }}
         run: |
-          python3 ../../packaging/homebrew/scripts/test-autobump.py
+          "$TOPGRADE_FIXTURE_PYTHON" ../../packaging/homebrew/scripts/test-autobump.py
           for formula in ../../Formula/*.rb; do ruby -c "$formula"; done
-          brew install python@3.15
-          "$(brew --prefix python@3.15)/bin/python3.15" -m unittest discover -s profiles/macos/tests
-          TOPGRADE_FIXTURE_PYTHON="$(brew --prefix python@3.15)/bin/python3.15" TOPGRADE_FIXTURE_RUBY="$(brew ruby -e 'print RbConfig.ruby')" cargo test --locked -p topgrade legacy_fixture_parity -- --ignored
+          "$TOPGRADE_FIXTURE_PYTHON" -m unittest discover -s profiles/macos/tests
+          TOPGRADE_FIXTURE_RUBY="$(brew ruby -e 'print RbConfig.ruby')" cargo test --locked -p topgrade legacy_fixture_parity -- --ignored
           HOMEBREW_NO_INSTALL_FROM_API=1 brew ruby ../../scripts/test_jpeg_xl_transaction.rb
           "$(brew ruby -e 'print RbConfig.ruby')" profiles/macos/tests/headsync_pair_test.rb "$PWD/src/studio/headsync/jpeg_xl.rb"
