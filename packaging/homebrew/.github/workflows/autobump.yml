@@ -1,0 +1,103 @@
+# brew tap-new uses this file to generate an autobump workflow for the new tap
+name: brew bump
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/autobump.yml
+      - scripts/autobump.sh
+  schedule:
+    # Every day at 4:5 UTC
+    - cron: 5 4 * * *
+
+concurrency:
+  group: headfixes-autobump-${{ github.repository }}
+  cancel-in-progress: false
+
+permissions: {}
+
+defaults:
+  run:
+    shell: bash -xeuo pipefail {0}
+
+jobs:
+  autobump:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Restore full Homebrew core
+        id: core-cache
+        if: github.ref == 'refs/heads/main'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/homebrew/homebrew-core
+          key: headfixes-core-full-v1-${{ runner.os }}-${{ runner.arch }}
+
+      - name: Set up Homebrew
+        id: set-up-homebrew
+        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # brew bump resolves dependencies from Ruby formulae with the API disabled.
+          core: true
+
+      - name: Check local Homebrew core
+        id: core-check
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+        run: |
+          brew --version
+          CORE_REPO="$(brew --repo homebrew/core)"
+          CORE_ORIGIN="$(git -C "$CORE_REPO" remote get-url origin)"
+          case "$CORE_ORIGIN" in
+            https://github.com/Homebrew/homebrew-core|https://github.com/Homebrew/homebrew-core.git) ;;
+            *) echo '::error::Unexpected Homebrew core origin'; exit 1 ;;
+          esac
+          CORE_SHALLOW="$(git -C "$CORE_REPO" rev-parse --is-shallow-repository)"
+          test "$CORE_SHALLOW" = false
+          CORE_REV="$(git -C "$CORE_REPO" rev-parse HEAD)"
+          CORE_REMOTE_REV="$(git -C "$CORE_REPO" rev-parse origin/HEAD)"
+          test "$CORE_REV" = "$CORE_REMOTE_REV"
+          CORE_STATUS="$(git -C "$CORE_REPO" status --porcelain --untracked-files=all)"
+          test -z "$CORE_STATUS"
+          echo "Verified full Homebrew core: $CORE_REV"
+
+      # Save only the verified public core checkout, before modifying this tap.
+      # setup-homebrew fetches origin on every run before the preflight above.
+      - name: Save verified Homebrew core
+        if: >-
+          github.ref == 'refs/heads/main' && steps.core-cache.outputs.cache-hit != 'true' &&
+          steps.core-cache.outputs.cache-primary-key != ''
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: /home/linuxbrew/.linuxbrew/Homebrew/Library/Taps/homebrew/homebrew-core
+          key: ${{ steps.core-cache.outputs.cache-primary-key }}
+
+      - name: Set up git
+        id: git_setup
+        uses: Homebrew/actions/git-user-config@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
+
+      - name: Test autobump dispatch
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        run: |
+          bash -n scripts/autobump.sh
+          python3 scripts/test-autobump.py
+
+      - name: Bump formulae
+        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
+          HOMEBREW_NO_INSTALL_FROM_API: '1'
+          HOMEBREW_NO_COLOR: '1'
+          HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
+          HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
+          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
+        run: bash scripts/autobump.sh
