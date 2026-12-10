@@ -131,7 +131,6 @@ Dir.mktmpdir do |temporary|
   installer.link(keg)
   raise "Unexpected opt link" unless File.readlink(opt) == keg.to_s
 
-  rg = HOMEBREW_PREFIX/"bin/rg"
   prefix = directory/"brew"
   Object.send(:remove_const, :HOMEBREW_PREFIX)
   Object.const_set(:HOMEBREW_PREFIX, prefix)
@@ -146,7 +145,6 @@ Dir.mktmpdir do |temporary|
   end
   FileUtils.mkdir_p(prefix/"opt")
   FileUtils.mkdir_p(prefix/"bin")
-  File.symlink(rg, prefix/"bin/rg")
   if Hardware::CPU.arm?
     old_z3 = HOMEBREW_CELLAR/"z3/HEAD-abc1234"
     active_z3 = HOMEBREW_CELLAR/"z3/HEAD-def1234"
@@ -195,14 +193,14 @@ Dir.mktmpdir do |temporary|
   end
   File.symlink(new_keg, prefix/"opt/llvm-head")
   File.symlink(aliased, prefix/"opt/fixture-alias")
-  File.binwrite(new_keg/"consumer", "\x00#{referenced}/lib/tool")
+  File.binwrite(new_keg/".consumer", "\x00#{referenced}/lib/tool")
   formula = Struct.new(:rack, :candidates) do
     def eligible_kegs_for_cleanup(quiet:) = candidates.select(&:exist?)
   end.new(rack, [new_keg, stale, referenced, aliased])
   active = llvm_link(prefix/"opt/llvm-head", rack)
   llvm_prune(formula, false, active)
   raise "Incorrect LLVM cleanup" unless !stale.exist? && [new_keg, referenced, aliased].all?(&:directory?)
-  File.unlink(new_keg/"consumer")
+  File.unlink(new_keg/".consumer")
   llvm_prune(formula, false, active)
   raise "Deferred keg was not retired" if referenced.exist?
   raise "Empty prefix should permit LLVM HEAD alone" unless llvm_compatibility_unchanged?({})

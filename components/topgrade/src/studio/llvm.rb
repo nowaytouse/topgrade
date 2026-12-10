@@ -370,8 +370,14 @@ def llvm_prune(formula, stable, active)
     # Installed binaries, build metadata and symlinks can reference an exact Cellar path.
     other = HOMEBREW_CELLAR.children.select(&:directory?).flat_map(&:children).select { |p| p.directory? && p != path }
     unless other.empty?
-      _, errors, status = Open3.capture3((HOMEBREW_PREFIX/"bin/rg").to_s, "--quiet", "--text", "--hidden",
-                                        "--no-ignore", "--fixed-strings", "--", "/#{formula.rack.basename}/#{path.basename}/", *other.map(&:to_s))
+      rg = HOMEBREW_PREFIX/"bin/rg"
+      scanner = if rg.executable?
+        [rg.to_s, "--quiet", "--text", "--hidden", "--no-ignore", "--fixed-strings"]
+      else
+        ["/usr/bin/grep", "-R", "-p", "-q", "-a", "-F", "-D", "skip"]
+      end
+      _, errors, status = Open3.capture3({ "LC_ALL" => "C" }, *scanner, "--",
+                                        "/#{formula.rack.basename}/#{path.basename}/", *other.map(&:to_s))
       next if status.success?
       raise "LLVM reference scan failed: #{errors}" unless status.exitstatus == 1 && errors.empty?
       refs = llvm_capture("/usr/bin/find", *other.map(&:to_s), "-type", "l", "-print0")
