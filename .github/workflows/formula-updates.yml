@@ -1,4 +1,3 @@
-# brew tap-new uses this file to generate an autobump workflow for the new tap
 name: brew bump
 
 on:
@@ -7,8 +6,8 @@ on:
     branches:
       - main
     paths:
-      - .github/workflows/autobump.yml
-      - scripts/autobump.sh
+      - .github/workflows/formula-updates.yml
+      - packaging/homebrew/scripts/autobump.sh
   schedule:
     # Every day at 4:5 UTC
     - cron: 5 4 * * *
@@ -84,14 +83,24 @@ jobs:
         id: git_setup
         uses: Homebrew/actions/git-user-config@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
 
-      - name: Test autobump dispatch
-        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+      - name: Check out the formulae under their installed tap name
+        id: tap
+        env:
+          HOMEBREW_NO_AUTO_UPDATE: '1'
         run: |
-          bash -n scripts/autobump.sh
-          python3 scripts/test-autobump.py
+          brew tap nyamiiko/headfixes "https://github.com/${GITHUB_REPOSITORY}.git"
+          tap_path="$(brew --repository nyamiiko/headfixes)"
+          test "$(git -C "$tap_path" rev-parse HEAD)" = "$GITHUB_SHA"
+          echo "path=$tap_path" >> "$GITHUB_OUTPUT"
+
+      - name: Test autobump dispatch
+        working-directory: ${{ steps.tap.outputs.path }}
+        run: |
+          bash -n packaging/homebrew/scripts/autobump.sh
+          python3 packaging/homebrew/scripts/test-autobump.py
 
       - name: Bump formulae
-        working-directory: ${{ steps.set-up-homebrew.outputs.repository-path }}
+        working-directory: ${{ steps.tap.outputs.path }}
         env:
           HOMEBREW_NO_AUTO_UPDATE: '1'
           HOMEBREW_NO_INSTALL_FROM_API: '1'
@@ -99,5 +108,5 @@ jobs:
           HOMEBREW_GITHUB_API_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           HOMEBREW_GIT_COMMITTER_NAME: ${{ steps.git_setup.outputs.name }}
           HOMEBREW_GIT_COMMITTER_EMAIL: ${{ steps.git_setup.outputs.email }}
-          TAP_NAME: ${{ steps.set-up-homebrew.outputs.tap-name }}
-        run: bash scripts/autobump.sh
+          TAP_NAME: nyamiiko/headfixes
+        run: bash packaging/homebrew/scripts/autobump.sh

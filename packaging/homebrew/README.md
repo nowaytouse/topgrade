@@ -6,12 +6,12 @@ English · [简体中文](README.zh-CN.md)
 
 `brew install nyamiiko/headfixes/<formula>`
 
-Or `brew tap nyamiiko/headfixes` and then `brew install <formula>`.
+Or `brew tap nyamiiko/headfixes https://github.com/nowaytouse/topgrade.git` and then `brew install <formula>`.
 
 Or, in a `brew bundle` `Brewfile`:
 
 ```ruby
-tap "nyamiiko/headfixes"
+tap "nyamiiko/headfixes", "https://github.com/nowaytouse/topgrade.git"
 brew "<formula>"
 ```
 
@@ -30,12 +30,8 @@ A failed check leaves the job red and the next formula can proceed once the tap
 checkout has been verified. A changed checkout stops the job for review.
 HEAD-only formulae follow their upstream branches through `brew upgrade --fetch-HEAD`.
 
-Run `python3 scripts/test-autobump.py` for the synthetic dispatch and failure tests.
+Run `python3 packaging/homebrew/scripts/test-autobump.py` for the synthetic dispatch and failure tests.
 
-## CI and publishing
+## Validation
 
-The [test-bot workflow](.github/workflows/tests-desktop.yml) checks tap syntax on
-macOS 26. Pull requests also test formulae. Check the Actions run for the results
-and any bottle artifacts. The [upstream bump workflow](.github/workflows/autobump.yml)
-opens review PRs. The [bottle publishing workflow](.github/workflows/publish.yml)
-is started manually for a pull request.
+The fork checks formula syntax and the stable-update dispatcher in its [Check workflow](../../.github/workflows/check.yml). The [scheduled update workflow](../../.github/workflows/formula-updates.yml) opens reviewed stable-version PRs. The historical bottle workflows are retained under this directory.

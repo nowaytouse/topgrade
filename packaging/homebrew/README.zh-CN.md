@@ -13,14 +13,14 @@ brew install nyamiiko/headfixes/<formula>
 也可以先添加 tap，再按配方名称安装。
 
 ```sh
-brew tap nyamiiko/headfixes
+brew tap nyamiiko/headfixes https://github.com/nowaytouse/topgrade.git
 brew install <formula>
 ```
 
 如使用 `brew bundle`，可将以下条目写入 `Brewfile`。
 
 ```ruby
-tap "nyamiiko/headfixes"
+tap "nyamiiko/headfixes", "https://github.com/nowaytouse/topgrade.git"
 brew "<formula>"
 ```
 
@@ -32,8 +32,8 @@ brew "<formula>"
 
 仅提供 HEAD 的配方通过 `brew upgrade --fetch-HEAD` 跟进上游分支。
 
-可运行 `python3 scripts/test-autobump.py`，用合成仓库验证分派和失败路径。
+可运行 `python3 packaging/homebrew/scripts/test-autobump.py`，用合成仓库验证分派和失败路径。
 
 ## CI 与发布
 
-[test-bot 工作流](.github/workflows/tests-desktop.yml) 在 macOS 26 上检查 tap 语法，并在 PR 上测试配方。各次检查的结果和生成的 bottle 见对应 Actions 记录。[上游更新工作流](.github/workflows/autobump.yml) 提交待审核的 PR。[bottle 发布工作流](.github/workflows/publish.yml) 按 PR 手动启动。
+[Check 工作流](../../.github/workflows/check.yml) 验证配方语法和更新分派逻辑。[定期更新工作流](../../.github/workflows/formula-updates.yml) 为稳定版更新发起 PR。本目录保留原 bottle 工作流供查阅。
