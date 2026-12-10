@@ -50,7 +50,7 @@ fn fixture_child() {
 )]
 fn legacy_fixture_parity() {
     let python = env::var_os("TOPGRADE_FIXTURE_PYTHON").unwrap_or_else(|| "python3.15".into());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/macos/tests/headsync_cases.py");
+    let path = Path::new("profiles/macos/tests/headsync_cases.py");
     let output = Command::new(python)
         .arg(path)
         .arg("--native")

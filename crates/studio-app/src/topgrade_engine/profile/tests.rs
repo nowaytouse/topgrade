@@ -166,9 +166,7 @@ fn released_profile_lock_is_available_even_if_a_fork_retained_the_descriptor() -
 #[test]
 fn complete_reviewed_profile_applies_and_rolls_back_in_a_fresh_home() -> Result<()> {
     let fixture = Fixture::new()?;
-    let source = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../components/topgrade/profiles/macos")
-        .canonicalize()?;
+    let source = Path::new("../../components/topgrade/profiles/macos").canonicalize()?;
     let install = execute(&source, &fixture.home, &["--apply"])?;
     let count = install["changed"].as_u64().unwrap();
     assert!(count >= 200);

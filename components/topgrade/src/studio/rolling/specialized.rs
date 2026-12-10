@@ -1,6 +1,6 @@
 use std::{collections::BTreeMap, fs::File, io::Write, path::Path, sync::LazyLock, thread, time::Duration};
 
-use color_eyre::eyre::{ContextCompat, Result, ensure};
+use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use regex::Regex;
 
 use super::{Status, files, plan::Specialized, process};
@@ -194,6 +194,7 @@ fn pick_tag<'a>(current: &'a str, tags: impl Iterator<Item = &'a str>) -> &'a st
 #[derive(Clone, Copy)]
 enum RegistryFailure {
     Missing,
+    Unpublished,
     Retryable,
     Other,
 }
@@ -246,6 +247,32 @@ fn crane(
     Ok(Err(RegistryFailure::Retryable))
 }
 
+fn has_image_manifest(document: &serde_json::Value) -> bool {
+    if let Some(entries) = document["manifests"].as_array() {
+        return entries.iter().any(|entry| {
+            matches!(
+                entry["mediaType"].as_str(),
+                Some(
+                    "application/vnd.oci.image.manifest.v1+json"
+                        | "application/vnd.oci.image.index.v1+json"
+                        | "application/vnd.docker.distribution.manifest.v2+json"
+                        | "application/vnd.docker.distribution.manifest.list.v2+json"
+                )
+            ) && entry["digest"].as_str().is_some_and(|s| !s.is_empty())
+                && entry["artifactType"].is_null()
+                && entry["annotations"]["vnd.docker.reference.type"] != "attestation-manifest"
+                && entry["platform"]["architecture"] != "unknown"
+                && entry["platform"]["os"] != "unknown"
+        });
+    }
+    // A single image has no platform list. Scratch-based images may have zero layers.
+    (document["schemaVersion"] == 2
+        && document["artifactType"].is_null()
+        && document["config"]["digest"].is_string()
+        && document["layers"].is_array())
+        || (document["schemaVersion"] == 1 && document["fsLayers"].is_array())
+}
+
 fn resolve_image(
     executable: &Path,
     root: &Path,
@@ -278,7 +305,19 @@ fn resolve_image(
             .is_some_and(|value| super::super::is_hex(value, 64)),
         "Registry returned an invalid SHA-256 manifest digest"
     );
-    Ok(Ok(format!("{selected}@{digest}")))
+    let pinned = format!("{selected}@{digest}");
+    // A registry can publish a new tag with a valid digest before any images are available.
+    // Read by digest so a tag moving between requests cannot validate another index.
+    let manifest = match crane(executable, root, &["manifest", &pinned], anonymous)? {
+        Ok(manifest) => manifest,
+        Err(status) => return Ok(Err(status)),
+    };
+    let document = serde_json::from_str(&manifest).wrap_err_with(|| format!("Invalid manifest for {pinned}"))?;
+    if !has_image_manifest(&document) {
+        eprintln!("Deferring {pinned}: the registry manifest contains no image");
+        return Ok(Err(RegistryFailure::Unpublished));
+    }
+    Ok(Ok(pinned))
 }
 
 fn rewrite_docker(
@@ -358,7 +397,7 @@ fn docker(root: &Path, edge: bool, log: &mut File) -> Result<(Status, Vec<String
         Status::Retryable
     } else if failures
         .iter()
-        .any(|failure| matches!(failure, RegistryFailure::Missing))
+        .any(|failure| matches!(failure, RegistryFailure::Missing | RegistryFailure::Unpublished))
     {
         Status::UpstreamMissing
     } else {
@@ -436,6 +475,46 @@ mod tests {
             "1.91-bookworm"
         );
         assert_eq!(pick_tag("3.0", ["2.9"].into_iter()), "3.0");
+        Ok(())
+    }
+
+    #[test]
+    fn docker_defers_unpublished_images_without_replacing_the_previous_pin() -> Result<()> {
+        use serde_json::json;
+        let image = json!({"mediaType":"application/vnd.oci.image.manifest.v1+json",
+            "digest":"sha256:abc", "platform":{"os":"linux","architecture":"arm64"}});
+        let mut attestation = image.clone();
+        attestation["platform"] = json!({"os":"unknown","architecture":"unknown"});
+        let empty = json!({"schemaVersion":2,"mediaType":"application/vnd.oci.image.index.v1+json","manifests":[]});
+        assert!(!has_image_manifest(&empty));
+        assert!(!has_image_manifest(&json!({"manifests":[attestation]})));
+        assert!(has_image_manifest(&json!({"manifests":[attestation, image]})));
+        assert!(has_image_manifest(
+            &json!({"schemaVersion":2,"config":{"digest":"sha256:abc"},"layers":[]})
+        ));
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let command = root.join("crane");
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let pinned = format!("docker.io/library/ubuntu:27.04@{digest}");
+        std::fs::write(
+            &command,
+            format!(
+                "#!/bin/sh\ncase \"$1 $2\" in\n'ls docker.io/library/ubuntu') echo 27.04;;\n'digest docker.io/library/ubuntu:27.04') echo {digest};;\n'manifest {pinned}') cat manifest.json;;\n*) exit 2;;\nesac\n"
+            ),
+        )?;
+        std::fs::set_permissions(&command, std::fs::Permissions::from_mode(0o700))?;
+        let original = "FROM ubuntu:26.10 AS base\nFROM base\n";
+        let rewrite = || rewrite_docker(original, |r| resolve_image(&command, root, r, true, root));
+        std::fs::write(root.join("manifest.json"), empty.to_string())?;
+        let (result, pending) = rewrite()?;
+        assert_eq!(result, original);
+        assert!(matches!(pending.as_slice(), [RegistryFailure::Unpublished]));
+        std::fs::write(root.join("manifest.json"), json!({"manifests":[image]}).to_string())?;
+        let (result, pending) = rewrite()?;
+        assert_eq!(result, format!("FROM {pinned} AS base\nFROM base\n"));
+        assert!(pending.is_empty());
         Ok(())
     }
 }
