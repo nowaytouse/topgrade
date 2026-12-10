@@ -24,6 +24,7 @@ use crate::{
     error::{PartialStep, TopgradeError},
 };
 
+mod activation;
 mod journal;
 mod llvm_pin;
 #[cfg(test)]
@@ -63,6 +64,7 @@ pub(super) fn run() -> Result<()> {
         brew: super::resolve_tool("brew")?,
         state: state.join("brew-headsync"),
         git_config_index: None,
+        rolling_z3_for_llvm: false,
     }
     .run()
 }
@@ -71,6 +73,7 @@ struct Headsync {
     brew: PathBuf,
     state: PathBuf,
     git_config_index: Option<usize>,
+    rolling_z3_for_llvm: bool,
 }
 
 struct CatalogRefresh {
@@ -165,6 +168,9 @@ impl Headsync {
         for step in [super::Step::LlvmStable, super::Step::LlvmHead] {
             super::llvm::automatic_journal(&self.state.canonicalize()?, step)?;
         }
+        activation::finish(&self.state, &brew_prefix).wrap_err(crate::error::NoAutomaticRetry(
+            "Verify activation from the previous Homebrew batch before starting another".into(),
+        ))?;
 
         let result = self.upgrade(&txn);
         if result.is_ok() {
@@ -174,13 +180,20 @@ impl Headsync {
             (Ok(incomplete), Ok(())) => incomplete,
             (Err(error), Ok(())) => return Err(error),
             (Ok(_), Err(error)) => {
-                return Err(error.wrap_err("HEAD-sync transaction recovery failed"));
+                return Err(error.wrap_err(crate::error::NoAutomaticRetry(
+                    "HEAD-sync transaction recovery failed".into(),
+                )));
             }
             (Err(operation), Err(recovery)) => {
-                bail!("{operation:#}; HEAD-sync transaction recovery failed: {recovery:#}");
+                return Err(operation.wrap_err(crate::error::NoAutomaticRetry(format!(
+                    "HEAD-sync transaction recovery failed: {recovery:#}"
+                ))));
             }
         };
-        self.core_clean(txn.core(), "after transaction recovery")?;
+        self.core_clean(txn.core(), "after transaction recovery")
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew finished its update attempt; review the recovered core checkout".into(),
+            ))?;
         println!("homebrew/core: CLEAN\nHEAD sync transaction: OK");
         if !incomplete.is_empty() {
             return Err(PartialStep(incomplete.join(" | ")).into());
@@ -270,16 +283,81 @@ impl Headsync {
         let has_compatibility_llvm = installed
             .iter()
             .any(|name| matches!(name.as_str(), "llvm" | "homebrew/core/llvm"));
+        let prefix = command_path(self.brew(&["--prefix"]))?;
         ensure!(
-            has_compatibility_llvm == llvm_pin::present(&command_path(self.brew(&["--prefix"]))?)?,
+            has_compatibility_llvm == llvm_pin::present(&prefix)?,
             "Homebrew LLVM inventory disagrees with the compatibility keg, opt link or pin"
         );
         if !has_compatibility_llvm {
             self.verify_no_missing_dependencies()?;
         }
+        if (has_compatibility_llvm || installed.iter().any(|f| f == "nyamiiko/tools/llvm-head"))
+            && installed
+                .iter()
+                .any(|f| matches!(f.as_str(), "z3" | "homebrew/core/z3"))
+        {
+            self.rolling_z3_for_llvm = match fs::read_link(prefix.join("opt/z3")) {
+                Ok(target) => target
+                    .file_name()
+                    .and_then(OsStr::to_str)
+                    .is_some_and(|v| v.starts_with("HEAD-")),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => false,
+                Err(error) => return Err(error).wrap_err("Inspect active Z3 keg before LLVM maintenance"),
+            };
+        }
+        if self.rolling_z3_for_llvm {
+            // Recover first: Homebrew Rust itself can need the previous Z3 ABI through LLVM.
+            self.restore_z3_runtime(&prefix)?;
+        }
         let catalogs = self.refresh_catalogs(txn.core())?;
         let pins = self.pins()?;
+        self.upgrade_formulae(txn, &installed, &pins, has_compatibility_llvm, catalogs)
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew formula maintenance may have changed installed kegs; inspect the failure before retrying"
+                    .into(),
+            ))
+    }
+
+    fn upgrade_formulae(
+        &self,
+        txn: &journal::Journal,
+        installed: &[String],
+        pins: &[String],
+        has_compatibility_llvm: bool,
+        catalogs: CatalogRefresh,
+    ) -> Result<Vec<String>> {
         if has_compatibility_llvm {
+            // Brewed Cargo loads libgit2 during LLVM verification. Update its consumer bottle
+            // before another formula can replace llhttp with an ABI the old bottle cannot load.
+            if installed
+                .iter()
+                .any(|f| matches!(f.as_str(), "rust" | "homebrew/core/rust"))
+                && let Some(libgit2) = installed
+                    .iter()
+                    .find(|f| matches!(f.as_str(), "libgit2" | "homebrew/core/libgit2"))
+                && !pins.iter().any(|f| basename(f) == "libgit2")
+            {
+                let pending = self.outdated(&[libgit2])?;
+                if !pending.is_empty() {
+                    println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
+                    let prefix = command_path(self.brew(&["--prefix"]))?;
+                    self.fetch_active_heads(&prefix, &pending)?;
+                    self.apply_formula_batch(
+                        &prefix,
+                        &[libgit2],
+                        &[
+                            ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
+                            ("HOMEBREW_NO_AUTOREMOVE", "1"),
+                        ],
+                        || {},
+                    )
+                    .wrap_err_with(|| format!("Homebrew upgrade of {libgit2} failed"))?;
+                    ensure!(
+                        self.outdated(&[libgit2])?.is_empty(),
+                        "{libgit2} remains outdated after its upgrade"
+                    );
+                }
+            }
             self.update_llvm(super::Step::LlvmStable)?;
         }
         ensure!(
@@ -311,17 +389,12 @@ impl Headsync {
                     output.status.success(),
                     "Synchronized formula preflight failed before either keg was upgraded"
                 );
-                // The provider journal covers ggml and llama.cpp, not LLVM.
-                // Reject an additional LLVM dependency upgrade before starting it.
                 let plan = format!(
                     "{}\n{}",
                     String::from_utf8_lossy(&output.stdout),
                     String::from_utf8_lossy(&output.stderr)
                 );
-                ensure!(
-                    !includes_llvm_dependency_plan(&plan),
-                    "Homebrew preflight would also modify LLVM; the provider transaction cannot safely journal that change"
-                );
+                check_managed_plan(&plan, &PAIR, self.rolling_z3_for_llvm)?;
                 self.abi_transaction("pair-upgrade", PAIR_UPGRADE_JOURNAL, std::slice::from_ref(&revision))
                     .wrap_err("Synchronized provider upgrade or exact-keg link repair failed")
             })();
@@ -340,7 +413,7 @@ impl Headsync {
         };
         self.verify_runtime(&active)?;
         self.repair_pair_consumers(txn)?;
-        let residual = self.remaining(txn, &installed, &pins, has_compatibility_llvm)?;
+        let residual = self.remaining(txn, installed, pins, has_compatibility_llvm)?;
         self.verify_runtime(&self.verify_pair(&revision)?)?;
         self.verify_linkage()?;
         ensure!(
@@ -376,6 +449,10 @@ impl Headsync {
             }
         }
         Ok(incomplete)
+    }
+
+    fn restore_z3_runtime(&self, prefix: &Path) -> Result<()> {
+        super::llvm::restore_z3_runtime(&self.brew, prefix, &self.state, |exe| Ok(self.command(exe)))
     }
 
     fn update_llvm(&self, step: super::Step) -> Result<()> {
@@ -419,6 +496,17 @@ impl Headsync {
             "Cannot safely refresh homebrew/core"
         );
         self.core_clean(core, "after Homebrew catalog refresh")?;
+        // Guarded tap refresh must also advance Homebrew itself: `brew update`
+        // normally updates this checkout, but is unsafe with modified taps.
+        let brew_repo = command_path(self.brew(&["--repo"]))?;
+        match self.refresh_checkout("homebrew/brew", &brew_repo, true) {
+            Ok(true) => {}
+            Ok(false) => refresh.deferred.push("homebrew/brew".into()),
+            Err(error) => {
+                interrupted()?;
+                refresh.errors.push(format!("{error:#}"));
+            }
+        }
         for tap in taps {
             match self.refresh_checkout(&tap.name, &tap.path, true) {
                 Ok(true) => {}
@@ -700,9 +788,7 @@ impl Headsync {
         let candidates: Vec<&str> = installed
             .iter()
             .filter_map(|formula| {
-                if matches!(basename(formula), "llvm" | "llvm-head" | "topgrade")
-                    || basename(formula).starts_with("llvm@")
-                    || PAIR.contains(&basename(formula))
+                if (managed_formula(basename(formula)) && basename(formula) != "jpeg-xl")
                     || pinned.iter().any(|pin| basename(pin) == basename(formula))
                 {
                     println!("Skipping protected formula: {formula}");
@@ -760,14 +846,20 @@ impl Headsync {
                 outdated = self.outdated(&pending)?;
             }
         }
-        if !outdated.is_empty() {
-            self.upgrade_remaining(&outdated, has_compatibility_llvm)?;
-            self.repair_pair_consumers(txn)?;
-        }
-        if let Some(provider) = provider {
-            // Bottled consumers can reintroduce stale ABI links without an outdated provider.
-            self.abi_transaction("repair", JPEG_JOURNAL, &self.jpeg_group(provider)?)
-                .wrap_err("JPEG XL dependent linkage repair failed")?;
+        let repair_consumers = || {
+            if !outdated.is_empty() {
+                self.repair_pair_consumers(txn)?;
+            }
+            if let Some(provider) = provider {
+                self.abi_transaction("repair", JPEG_JOURNAL, &self.jpeg_group(provider)?)
+                    .wrap_err("JPEG XL dependent linkage repair failed")?;
+            }
+            Ok(())
+        };
+        if outdated.is_empty() {
+            repair_consumers()?;
+        } else {
+            self.upgrade_remaining(&outdated, has_compatibility_llvm, repair_consumers)?;
         }
         if requested.is_empty() {
             println!("No remaining outdated formulae");
@@ -876,7 +968,38 @@ impl Headsync {
             .wrap_err("invalid Homebrew outdated result")
     }
 
-    fn upgrade_remaining(&self, outdated: &[String], has_compatibility_llvm: bool) -> Result<()> {
+    fn fetch_active_heads<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
+        // A stable release bump can mark a HEAD keg outdated before Brew refreshes its
+        // cached checkout. Plan in a fresh Brew process after fetching the selected HEADs.
+        let mut heads = Vec::new();
+        for formula in outdated {
+            match fs::read_link(prefix.join("opt").join(basename(formula))) {
+                Ok(target)
+                    if target
+                        .file_name()
+                        .and_then(OsStr::to_str)
+                        .is_some_and(|v| v.starts_with("HEAD-")) =>
+                {
+                    heads.push(formula.as_str());
+                }
+                Ok(_) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error).wrap_err_with(|| format!("Inspect active Homebrew keg for {formula}")),
+            }
+        }
+        if !heads.is_empty() {
+            status(self.brew(&["fetch", "--formula", "--HEAD"]).args(&heads))
+                .wrap_err("Fetch active HEAD sources before planning formula upgrades")?;
+        }
+        Ok(heads)
+    }
+
+    fn upgrade_remaining(
+        &self,
+        outdated: &[String],
+        has_compatibility_llvm: bool,
+        repair: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         let dependents = names(
             &command_text(self.brew(&["uses", "--installed", "--include-build", "--formula", "rust"]))
                 .wrap_err("unable to identify installed Homebrew Rust dependents")?,
@@ -910,40 +1033,115 @@ impl Headsync {
         // durably and restored on every exit path (including an interrupted
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
+        let zsh_head = self
+            .fetch_active_heads(&prefix, outdated)?
+            .into_iter()
+            .find(|f| matches!(*f, "zsh" | "homebrew/core/zsh"));
+        let z3 = outdated
+            .iter()
+            .map(String::as_str)
+            .find(|f| self.rolling_z3_for_llvm && basename(f) == "z3");
         let suspended = llvm_pin::suspend_if_required(&prefix, has_compatibility_llvm)?;
+        let mut attempted = false;
         let operation = (|| -> Result<()> {
-            println!("\n== Check remaining formula upgrade requirements ==");
-            let output = self
-                .brew(&["upgrade", "--dry-run", "--formula", "--fetch-HEAD"])
-                .args(outdated)
-                .output_checked_with(|_| Ok(()))?;
-            io::stdout().write_all(&output.stdout)?;
-            io::stderr().write_all(&output.stderr)?;
-            ensure!(
-                output.status.success(),
-                "Remaining formula preflight failed before modifying installed formulae"
-            );
-            let plan = format!(
-                "{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            ensure!(
-                !includes_llvm_dependency_plan(&plan),
-                "Remaining formula upgrade would modify LLVM; its installed keg is not part of a protected transaction"
-            );
-            status(self.brew(&["upgrade", "--formula", "--fetch-HEAD"]).args(outdated))
+            let others: Vec<_> = outdated
+                .iter()
+                .map(String::as_str)
+                .filter(|f| Some(*f) != zsh_head && Some(*f) != z3)
+                .collect();
+            if outdated.len() > 1 && (z3.is_some() || zsh_head.is_some()) {
+                self.preflight_remaining(&outdated.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
+            }
+            if let Some(z3) = z3 {
+                let result = self.apply_formula_batch(
+                    &prefix,
+                    &[z3],
+                    &[("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1")],
+                    || attempted = true,
+                );
+                if attempted {
+                    let recovery = self.restore_z3_runtime(&prefix);
+                    if let (Err(upgrade), Err(repair)) = (&result, &recovery) {
+                        bail!("{upgrade:#}; LLVM Z3 runtime repair failed: {repair:#}");
+                    }
+                    recovery?;
+                }
+                result?;
+            }
+            // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
+            if let Some(zsh) = zsh_head {
+                println!("Building {zsh} HEAD with one make job");
+                self.apply_formula_batch(&prefix, &[zsh], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
+            }
+            if !others.is_empty() {
+                self.apply_formula_batch(&prefix, &others, &[], || attempted = true)?;
+            }
+            Ok(())
         })();
         let restored = suspended.map_or(Ok(()), llvm_pin::Suspension::restore);
-        match (operation, restored) {
-            (Ok(()), Ok(())) => {}
-            (Err(error), Ok(())) | (Ok(()), Err(error)) => return Err(error),
-            (Err(operation), Err(recovery)) => {
-                bail!("{operation:#}; LLVM pin restoration after remaining formulae failed: {recovery:#}");
+        let recovery = restored.and_then(|()| {
+            if attempted {
+                interrupted()?;
+                self.pins()?;
+                // Brew may have installed a bottled consumer before another formula failed.
+                repair()?;
             }
+            Ok(())
+        });
+        match (operation, recovery) {
+            (Err(operation), Err(recovery)) => Err(color_eyre::eyre::eyre!(
+                "{operation:#}; post-upgrade recovery failed: {recovery:#}"
+            )),
+            (operation, recovery) => operation.and(recovery),
         }
-        self.pins()?;
-        Ok(())
+    }
+
+    fn apply_formula_batch(
+        &self,
+        prefix: &Path,
+        batch: &[&str],
+        settings: &[(&str, &str)],
+        on_start: impl FnOnce(),
+    ) -> Result<()> {
+        self.preflight_remaining(batch, settings)?;
+        activation::prepare(&self.state, prefix, batch)?;
+        on_start();
+        let upgrade = status(
+            self.brew(&["upgrade", "--formula", "--fetch-HEAD"])
+                .args(batch)
+                .envs(settings.iter().copied()),
+        );
+        let verify = activation::finish(&self.state, prefix);
+        match (upgrade, verify) {
+            (Err(upgrade), Err(verify)) => bail!("{upgrade:#}; {verify:#}"),
+            (upgrade, verify) => upgrade.and(verify),
+        }
+    }
+
+    fn preflight_remaining(&self, outdated: &[&str], settings: &[(&str, &str)]) -> Result<()> {
+        println!("\n== Check remaining formula upgrade requirements ==");
+        let output = self
+            .brew(&["upgrade", "--dry-run", "--formula", "--fetch-HEAD"])
+            .args(outdated)
+            .envs(settings.iter().copied())
+            .output_checked_with(|_| Ok(()))?;
+        io::stdout().write_all(&output.stdout)?;
+        io::stderr().write_all(&output.stderr)?;
+        ensure!(
+            output.status.success(),
+            "Remaining formula preflight failed before modifying installed formulae"
+        );
+        let plan = format!(
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let allowed = if outdated.iter().any(|f| matches!(*f, "z3" | "homebrew/core/z3")) {
+            &["z3"][..]
+        } else {
+            &[]
+        };
+        check_managed_plan(&plan, allowed, self.rolling_z3_for_llvm)
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {
@@ -953,11 +1151,7 @@ impl Headsync {
     }
 
     fn verify_linkage(&self) -> Result<()> {
-        let linkage = self
-            .brew(&["linkage", "--test"])
-            .envs([("LANG", "C"), ("LC_ALL", "C")])
-            .output_checked_with(|_| Ok(()))?;
-        super::diagnostics::verify_linkage(linkage).wrap_err("Linkage check at the end of Homebrew maintenance")
+        super::diagnostics::audit_linkage(self.brew(&[])).wrap_err("Linkage check at the end of Homebrew maintenance")
     }
 
     fn verify_pair(&self, revision: &str) -> Result<Vec<PathBuf>> {
@@ -1059,20 +1253,49 @@ fn verify_keg_links(prefix: &Path, formula: &str, keg: &Path) -> Result<()> {
     Ok(())
 }
 
-fn includes_llvm_dependency_plan(plan: &str) -> bool {
-    plan.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '@' && ch != '.' && ch != '-')
-        .any(|token| token.eq_ignore_ascii_case("llvm") || token.starts_with("llvm@"))
+fn managed_formula(name: &str) -> bool {
+    name.eq_ignore_ascii_case("llvm")
+        || name.starts_with("llvm@")
+        || PAIR.contains(&name)
+        || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl")
+}
+
+fn check_managed_plan(plan: &str, allowed: &[&str], rolling_z3_for_llvm: bool) -> Result<()> {
+    for token in plan.split(|ch: char| !ch.is_ascii_alphanumeric() && !"@.+_/-".contains(ch)) {
+        let name = basename(token);
+        if (managed_formula(name) || (rolling_z3_for_llvm && name == "z3"))
+            && !(allowed.contains(&name) && (token == name || token.strip_prefix("homebrew/core/") == Some(name)))
+        {
+            bail!("Homebrew preflight would modify protected formula {token} outside its managed update");
+        }
+    }
+    Ok(())
 }
 
 #[test]
-fn prevents_unjournaled_llvm_dependency_upgrade() {
-    assert!(includes_llvm_dependency_plan(
-        "==> Would upgrade dependency:\nllvm HEAD-a -> HEAD-b"
-    ));
-    assert!(includes_llvm_dependency_plan("homebrew/core/llvm@22 needs upgrading"));
-    assert!(!includes_llvm_dependency_plan(
-        "ggml HEAD-abc -> HEAD-def\nllama.cpp HEAD-abc -> HEAD-def"
-    ));
+fn plans_respect_the_owner_of_implicit_dependencies() {
+    for protected in [
+        "llvm",
+        "homebrew/core/llvm@22",
+        "example/tools/llvm-head",
+        "jpeg-xl",
+        "z3",
+        "topgrade",
+        "ggml",
+        "llama.cpp",
+    ] {
+        assert!(check_managed_plan(&format!("==> Would upgrade dependency:\n{protected} 1 -> 2"), &[], true).is_err());
+    }
+    assert!(
+        check_managed_plan(
+            "ggml HEAD-abc -> HEAD-def\nhomebrew/core/llama.cpp HEAD-abc -> HEAD-def",
+            &PAIR,
+            true
+        )
+        .is_ok()
+    );
+    assert!(check_managed_plan("third/tap/ggml", &PAIR, true).is_err());
+    assert!(check_managed_plan("llama.cpp-tools --with-ggml jpeg-xl-helper", &[], true).is_ok());
 }
 
 fn overlaps(left: &[u8], right: &[u8]) -> bool {
@@ -1416,6 +1639,7 @@ mod pair_link_tests {
             brew,
             state: prefix.join("state"),
             git_config_index: None,
+            rolling_z3_for_llvm: false,
         };
         fs::write(keg.join("bin/llama-cli"), "current")?;
         fs::write(previous.join("bin/llama-cli"), "previous")?;

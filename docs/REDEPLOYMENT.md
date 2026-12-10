@@ -76,7 +76,7 @@ mise 清单读取使用 mise --no-config ls --installed --json --backend core，
 
 ### fork 环境与安装来源
 
-现行安装从 DevEnv Studio 工作区的跟踪提交和根 Cargo 锁文件构建 Topgrade。旧独立 fork 已归档。安装和迁移应核对 Studio 提交、引擎产物与受管 profile 的身份。见[本机构建与切换](TOPGRADE_MAINTENANCE.md#本机构建与切换)。
+现行安装从 Topgrade 工作区的跟踪提交和根 Cargo 锁文件构建 Topgrade。旧独立 fork 已归档。安装和迁移应核对 Studio 提交、引擎产物与受管 profile 的身份。见[本机构建与切换](TOPGRADE_MAINTENANCE.md#本机构建与切换)。
 
 2026-10-31 本设备已切换到所有者 [nowaytouse/topgrade fork](https://github.com/nowaytouse/topgrade/tree/0a2969bf976ce124b813a7064d17119a68cc25ac)，固定 revision `0a2969bf976ce124b813a7064d17119a68cc25ac`，版本仍为 17.14.1。当前二进制、Cargo 安装来源记录和本地源码 revision 已一致核对；二进制指纹、个人配置、脚本原文及归档只保存在本地私有快照，不成为应用默认配置。
 

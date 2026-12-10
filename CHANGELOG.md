@@ -2,6 +2,42 @@
 
 ## Unreleased
 
+- 自动更新 LLVM 时，如果下载期间官方 main 前进，会复核远端与提交祖先关系，用同一份已验证源码继续构建。手动审批仍绑定原提交。编译前中止时，摘要显示 LLVM 给出的原因。
+
+- Z3 HEAD 单独升级。LLVM 仍需要旧 ABI 时，从已安装的原版 Z3 库恢复对应的动态库并启动 clang 验证，再继续其他配方。两处 Homebrew 链接检查使用同一份本地目录，未声明的动态链接也会明确报错。
+
+- Windows 的 Scoop 滚动运行时更新复用普通 Scoop 步骤的 PowerShell 检测和退出码检查，卸载 pwsh-beta 后仍可更新 Node Nightly 和 Bun Canary。
+
+- Homebrew 拆批安装前会按实际参数重新预演，并在升级结束或中断后的下一轮核对原有命令入口。Scoop 和 WinGet 在包更新后的状态检查失败时会保留诊断，避免自动重跑整个安装批次。
+
+- Zsh HEAD 使用单个 make 作业，避免两个安装目标同时生成信号表而失败。其他 Homebrew 配方继续使用原有并行度。
+
+- Homebrew 普通升级在预演前先抓取待升级 HEAD 配方的源码，避免 ExifTool 等配方按旧提交规划安装目录、按新提交编译。
+
+- macOS 先更新 Homebrew Cargo 使用的未固定 libgit2，再验证 LLVM。JPEG XL 在事务中检查参与变更的软件包，其他软件包升级后仍执行全局链接审计。进入软件包升级阶段后发生错误时，保留首轮诊断并停止自动重跑整个步骤。
+
+- macOS 滚动 LLVM 现在用已下载并核验的同一 Git 提交确定构建和验收目录。提交不一致时在编译前停止，回滚后的摘要显示具体失败原因。
+
+- 滚动依赖失败后保留首轮结果和证据。Homebrew 批量升级中途失败时，在恢复 LLVM pin 后检查并修复已升级消费者的链接。Claude 原生更新失败后避免重复运行。gcloud 在安装前遇到已知的清单连接中断时，第一次重试即使用 Google 的备用域名，最多尝试三次。
+
+- 本地 macOS 预览包和打包暂存目录现在位于工作区的 `target/dist/`。
+
+- LLVM updates now retire unused historical kegs after verification and retry deferred cleanup on current-version checks.
+
+- Krita 更新在核对新版本和收据后移除本次事务的冗余副本。macOS 清理中断时可续做；Windows 核对安装版本及偏好文件后清理本次偏好备份。GitHub Skills 在核对共享锁及新旧目录后清理本次更新的旧副本。
+
+- 桌面应用更名为 Topgrade。macOS 和 Windows 默认打开更新中心，可查看本机软件包与更新历史；CLI、已有偏好与 JSON 档案继续沿用。项目源码索引支持带空格的品牌目录名。
+
+- Grok 的 LeanCTX 只保留 SKILL.md 且权限可能为 0600；把它当作 NPX 主安装的单文件投影。
+
+- Windows 版内置隔离的 .NET daily SDK 更新与 dotnetup preview 自更新，保留签名、清单、运行版本和渠道恢复检查。原有标准启动命令自动迁移，无需另行部署 PowerShell 脚本。
+
+- WSL 使用 WinGet 备用来源时会核对已安装版本。GitHub Skills 会列出缺少来源的技能。gcloud 获取官方清单时遇到连接中断会按间隔重试，组件安装出错会保留失败。自定义更新命令可单独关闭外层自动重试。
+
+- macOS 的受管技能更新进入常规 Skills 步骤。单个来源出错后，其他维护步骤继续运行，结束时统一报告结果。
+
+- macOS 的 LLVM 更新会在 Homebrew 尚未创建更新锁时初始化锁文件，并继续使用 Homebrew 的独占锁执行升级。
+
 - Studio 与 Topgrade 共用维护请求和工具清单。各平台的 gcloud 与 Claude 市场更新采用有界、可核验的重试。GitHub 技能检查复用不可变的 Git 对象。
 - 导入 Topgrade 官方 v17.17.0，保留 Studio 扩展和受管 profile；新增 Lerd、CrowdSec Hub、Linux DMS 插件步骤及 Claude Code 已删除项目处理。
 

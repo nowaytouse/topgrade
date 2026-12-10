@@ -40,8 +40,8 @@ def main():
     display_name = metadata["CFBundleDisplayName"]
     binary = root / "target" / args.profile / executable_name
     if not binary.is_file():
-        parser.error("Build devenv-studio for the selected profile before packaging.")
-    output = root / "dist"
+        parser.error("Build topgrade-gui for the selected profile before packaging.")
+    output = root / "target" / "dist"
     output.mkdir(exist_ok=True)
     destination = output / (display_name + " " + version + ".app")
     if occupied(destination):

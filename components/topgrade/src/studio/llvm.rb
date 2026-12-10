@@ -109,8 +109,8 @@ def llvm_upstream
   sha
 end
 
-def llvm_prepare_head_cache(cache, revision)
-  return if File.exist?(cache) || File.symlink?(cache)
+def llvm_prepare_head_cache(cache, revision, rolling: false)
+  return revision if File.exist?(cache) || File.symlink?(cache)
 
   puts "Preparing the LLVM HEAD cache from official main."
   Dir.mktmpdir("llvm-head-", llvm_path(cache.dirname, :directory?)) do |directory|
@@ -120,14 +120,41 @@ def llvm_prepare_head_cache(cache, revision)
     llvm_capture(git, "clone", "--quiet", "--no-checkout", "--filter=blob:none",
                  "--single-branch", "--no-tags", "--no-recurse-submodules", "--branch", "main",
                  "--config", "http.version=HTTP/1.1", "--", LLVM_REMOTE, checkout, env: LLVM_GIT_ENV)
-    fetched = llvm_capture(git, "-C", checkout, "rev-parse", "--verify", "HEAD", env: LLVM_GIT_ENV)
-    raise "LLVM main changed during fetch. Review the new revision first." unless fetched == revision
+    fetched = llvm_confirm_head_revision(checkout, revision, rolling:)
 
     llvm_capture(git, "-C", checkout, "checkout", "--quiet", "--no-recurse-submodules", "main", env: LLVM_GIT_ENV)
     raise "LLVM HEAD cache appeared during fetch" if File.exist?(cache) || File.symlink?(cache)
 
     File.rename(checkout, cache)
+    fetched
   end
+end
+
+def llvm_confirm_head_revision(cache, revision, rolling:)
+  git = "/usr/bin/git"
+  fetched = llvm_capture(git, "-C", cache.to_s, "rev-parse", "--verify", "HEAD", env: LLVM_GIT_ENV)
+  if fetched != revision
+    change = "LLVM main changed during fetch: planned #{revision}, fetched #{fetched}"
+    raise "#{change}. Review the new revision first." unless rolling
+
+    tip = llvm_upstream
+    raise "#{change}, official main is #{tip}." unless fetched == tip
+    unless system(LLVM_GIT_ENV, git, "--no-replace-objects", "-C", cache.to_s, "merge-base", "--is-ancestor", revision, fetched)
+      raise "#{change}. Could not verify a fast-forward from the planned commit."
+    end
+    puts "#{change}. Verified fast-forward to official main."
+  end
+  fetched
+end
+
+def llvm_verify_head_candidate(formula, cache, revision, rolling: false)
+  fetched = llvm_confirm_head_revision(cache, revision, rolling:)
+  short = llvm_capture("/usr/bin/git", "-C", cache.to_s, "rev-parse", "--short=#{GitDownloadStrategy::MINIMUM_COMMIT_HASH_LENGTH}", fetched)
+  formula.update_head_version
+  unless formula.version.commit == short
+    raise "Homebrew selected #{formula.pkg_version} for the fetched LLVM commit #{fetched}; expected HEAD-#{short}"
+  end
+  fetched
 end
 
 def llvm_compatibility_present?
@@ -189,7 +216,7 @@ def llvm_snapshot(step)
     end
     current.merge!(formula_sha256: llvm_formula_digest(stable), version:, rust_opt:, bottle: bottle.url, tag: bottle.tag.to_s)
     detail = "Official Homebrew LLVM #{installed} → #{version} (#{bottle.tag} bottle). " \
-             "Verify Homebrew Rust and retain the previous LLVM keg."
+             "Verify Homebrew Rust before retiring unused LLVM kegs."
     [stable, current, detail]
   else
     head = Formulary.factory(LLVM_HEAD_FORMULA, :head)
@@ -241,10 +268,70 @@ def llvm_restore(link, candidate)
   raise "Could not verify restored link at #{link[:path]}" unless llvm_unchanged(link)
 end
 
+# A rolling Z3 may change its install name before bottled LLVM catches up.
+# Publish only the exact library LLVM still loads, including across brew cleanup.
+def llvm_restore_z3_runtime
+  rack = HOMEBREW_CELLAR/"z3"
+  opt = HOMEBREW_PREFIX/"opt/z3"
+  active = Pathname(llvm_link(opt, rack).fetch(:target))
+  llvm_receipt(active, "homebrew/core", "head")
+  lib = active/"lib"
+  llvm_path(lib, :directory?)
+  %w[llvm llvm-head].each do |name|
+    consumer = HOMEBREW_PREFIX/"opt"/name
+    next unless consumer.exist? || consumer.symlink?
+
+    keg = Pathname(llvm_link(consumer, HOMEBREW_CELLAR/name).fetch(:target))
+    tap, spec = name == "llvm" ? ["homebrew/core", "stable"] : ["nyamiiko/tools", "head"]
+    llvm_receipt(keg, tap, spec)
+    library = (keg/"lib/libLLVM.dylib").realpath
+    clang = (keg/"bin/clang").realpath
+    raise "LLVM runtime escapes its keg" unless library.dirname == keg/"lib" && clang.dirname == keg/"bin"
+
+    requested = llvm_capture("/usr/bin/otool", "-L", llvm_path(library, :file?))
+    requested.lines.each do |line|
+      path = line.strip.split(" (compatibility version ", 2).first
+      next unless path && File.dirname(path) == (opt/"lib").to_s && /\Alibz3(?:\.\d+)+\.dylib\z/.match?(File.basename(path))
+
+      dest = lib/File.basename(path)
+      if dest.exist?
+        real = dest.realpath
+        unless real.dirname == lib && llvm_capture("/usr/bin/otool", "-D", real.to_s).lines.map(&:strip).drop(1) == [path]
+          raise "Existing Z3 library does not provide #{path} from the active keg"
+        end
+        next
+      end
+      raise "Dangling Z3 library link at #{dest}" if dest.symlink?
+
+      sources = rack.children.select do |k|
+        k != active && /\AHEAD-[0-9a-f]+(?:_\d+)?\z/.match?(k.basename.to_s) && (k/"lib"/dest.basename).file?
+      end
+      source = sources.max_by { |k| (k/"INSTALL_RECEIPT.json").mtime }
+      raise "No retained Homebrew Z3 library provides #{path} required by #{name}" unless source
+
+      llvm_path(source, :directory?)
+      llvm_receipt(source, "homebrew/core", "head")
+      real = (source/"lib"/dest.basename).realpath
+      raise "Z3 library escapes its keg" unless real.dirname == source/"lib"
+      llvm_path(real, :file?)
+      unless llvm_capture("/usr/bin/otool", "-D", real.to_s).lines.map(&:strip).drop(1) == [path]
+        raise "Retained Z3 library does not provide #{path}"
+      end
+      llvm_capture("/usr/bin/lipo", real.to_s, "-verify_arch", "arm64")
+      llvm_capture("/usr/bin/codesign", "--verify", real.to_s)
+      File.link(real, dest)
+      File.open(lib, &:fsync)
+      puts "Restored #{dest.basename} for #{name} from verified Z3 #{source.basename}"
+    end
+    llvm_capture(llvm_path(clang, :file?), "--version")
+  end
+end
+
 def llvm_verify_stable(keg, version, rust)
   installed = llvm_capture(File.join(keg, "bin/llvm-config"), "--version")
   raise "Unexpected installed LLVM version #{installed}" unless installed == version.split("_", 2).first
 
+  llvm_capture(File.join(keg, "bin/clang"), "--version")
   raise "Homebrew Rust changed during the LLVM update" unless llvm_unchanged(rust)
 
   llvm_capture(File.join(rust[:target], "bin/rustc"), "--version")
@@ -260,7 +347,44 @@ def llvm_write_journal(path, snapshot)
   File.open(File.dirname(path), &:fsync)
 end
 
-def llvm_run(formula, snapshot, journal)
+# Run only after activation is committed, while the installer still owns the locks.
+def llvm_prune(formula, stable, active)
+  raise "LLVM activation changed before cleanup" unless llvm_unchanged(active)
+  links = [HOMEBREW_PREFIX/"opt", HOMEBREW_PREFIX/"var/homebrew/linked", HOMEBREW_PREFIX/"var/homebrew/pinned"]
+  candidates = formula.eligible_kegs_for_cleanup(quiet: true).filter_map do |keg|
+    path = Pathname(keg.to_s)
+    next unless path.dirname == formula.rack && path.to_s != active[:target]
+    next unless stable ? LLVM_STABLE_VERSION.match?(path.basename.to_s) : /\AHEAD-[0-9a-f]+\z/.match?(path.basename.to_s)
+    next if links.any? { |dir| dir.directory? && dir.children.any? { |link| link.symlink? && link.exist? && link.realpath == path } }
+
+    llvm_path(path, :directory?)
+    receipt = llvm_receipt(path, stable ? "homebrew/core" : "nyamiiko/tools", stable ? "stable" : "head")
+    next unless stable || (LLVM_SHA.match?(receipt[:revision].to_s) && receipt[:revision].start_with?(path.basename.to_s.delete_prefix("HEAD-")))
+    [path, path.stat.ino, receipt]
+  end
+  return if candidates.empty?
+
+  open_files = llvm_capture("/usr/sbin/lsof", "-nP", "-Fn").lines.map(&:chomp)
+  candidates.each do |path, inode, receipt|
+    next if open_files.any? { |line| line == "n#{path}" || line.start_with?("n#{path}/") }
+    # Installed binaries, build metadata and symlinks can reference an exact Cellar path.
+    other = HOMEBREW_CELLAR.children.select(&:directory?).flat_map(&:children).select { |p| p.directory? && p != path }
+    unless other.empty?
+      _, errors, status = Open3.capture3((HOMEBREW_PREFIX/"bin/rg").to_s, "--quiet", "--text", "--hidden",
+                                        "--no-ignore", "--fixed-strings", "--", "/#{formula.rack.basename}/#{path.basename}/", *other.map(&:to_s))
+      next if status.success?
+      raise "LLVM reference scan failed: #{errors}" unless status.exitstatus == 1 && errors.empty?
+      refs = llvm_capture("/usr/bin/find", *other.map(&:to_s), "-type", "l", "-print0")
+      next if refs.split("\0").any? { |link| File.exist?(link) && File.realpath(link).start_with?("#{path}/") }
+    end
+    raise "LLVM changed during cleanup" unless llvm_unchanged(active) && llvm_path(path, :directory?) && path.stat.ino == inode &&
+      llvm_receipt(path, stable ? "homebrew/core" : "nyamiiko/tools", stable ? "stable" : "head") == receipt
+    FileUtils.remove_entry_secure(path.to_s)
+    puts "Removed inactive LLVM keg #{path}"
+  end
+end
+
+def llvm_run(formula, snapshot, journal, rolling: false)
   stable = snapshot[:step] == "llvm_stable"
   active = stable ? snapshot[:opt] : snapshot[:head_opt]
   version = stable ? snapshot[:version] : snapshot[:revision]
@@ -268,9 +392,17 @@ def llvm_run(formula, snapshot, journal)
     if stable
       llvm_verify_stable(active[:target], version, snapshot.fetch(:rust_opt))
     else
+      llvm_capture(File.join(active[:target], "bin/clang"), "--version")
       llvm_capture(File.join(active[:target], "bin/llvm-config"), "--version")
     end
     puts "LLVM is already current at #{version}."
+    installer = StudioLlvmInstaller.new(formula)
+    installer.hold_locks
+    begin
+      llvm_prune(formula, stable, active)
+    ensure
+      installer.release_locks
+    end
     return
   end
 
@@ -302,13 +434,12 @@ def llvm_run(formula, snapshot, journal)
       raise "Candidate LLVM keg already exists at #{formula.prefix}; retaining it"
     end
     cache = formula.head.downloader.cached_location unless stable
-    llvm_prepare_head_cache(cache, version) unless stable
+    prepared = llvm_prepare_head_cache(cache, version, rolling:) unless stable
     installer.fetch
     unless stable
-      fetched = llvm_capture("/usr/bin/git", "-C", cache.to_s, "rev-parse", "--verify", "HEAD")
-      raise "LLVM main changed during fetch. Review the new revision first." unless fetched == version
-
-      formula.update_head_version
+      # Allow only one verified advance across cache creation and Homebrew's fetch.
+      version = llvm_verify_head_candidate(formula, cache, prepared, rolling: rolling && prepared == version)
+      snapshot[:revision] = version
     end
     raise "LLVM candidate already exists at #{formula.prefix}; retaining it" if File.exist?(formula.prefix)
     candidate_path = formula.prefix.to_s
@@ -337,6 +468,7 @@ def llvm_run(formula, snapshot, journal)
       unless llvm_compatibility_unchanged?(snapshot)
         raise "Homebrew compatibility LLVM changed during the rolling update"
       end
+      llvm_capture(File.join(candidate[:target], "bin/clang"), "--version")
       llvm_capture(File.join(candidate[:target], "bin/llvm-config"), "--version")
     end
     raise "Previous LLVM keg disappeared" unless File.directory?(active[:target])
@@ -357,10 +489,12 @@ def llvm_run(formula, snapshot, journal)
       unless failures.empty?
         raise "#{error.message}\nLLVM restoration incomplete. Previous links saved at #{journal}. #{failures.join("; ")}"
       end
-      llvm_write_journal(journal + ".done", {restored: true})
-      warn "Restored the previous LLVM links. See #{journal}."
+      llvm_write_journal(journal + ".done", {restored: true, error: error.message.lines.first.to_s.strip[0, 512]})
+      warn "Restored the previous LLVM links."
     end
     raise
+  else
+    llvm_prune(formula, stable, candidate)
   ensure
     installer.release_locks
   end
@@ -373,6 +507,14 @@ unless %w[llvm_stable llvm_head].include?(step)
   abort "Invalid LLVM update channel"
 end
 begin
+  if action == "restore-z3-runtime" && step == "llvm_stable"
+    FormulaLock.new("z3").with_lock do
+      FormulaLock.new("llvm").with_lock do
+        FormulaLock.new("llvm-head").with_lock { llvm_restore_z3_runtime }
+      end
+    end
+    exit
+  end
   formula, snapshot, detail = llvm_snapshot(step)
   digest = Digest::SHA256.hexdigest(JSON.generate(snapshot))
   case action
@@ -382,10 +524,17 @@ begin
     abort "LLVM review is stale. Review the current version and source again." unless digest == approved_digest
     llvm_run(formula, snapshot, journal)
   when "automatic"
-    llvm_run(formula, snapshot, approved_digest)
+    llvm_run(formula, snapshot, approved_digest, rolling: step == "llvm_head")
   else
     abort "Invalid LLVM operation"
   end
 rescue StandardError => error
+  if action == "automatic" && step == "llvm_head"
+    begin
+      llvm_write_journal(File.join(__dir__, "failure.json"), error.message.lines.first.to_s.strip[0, 512])
+    rescue SystemCallError => diagnostic_error
+      warn "Could not record LLVM diagnostic: #{diagnostic_error.message}"
+    end
+  end
   abort "LLVM #{step.delete_prefix("llvm_")}: #{error.message}"
 end

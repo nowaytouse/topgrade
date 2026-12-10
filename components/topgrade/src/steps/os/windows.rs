@@ -15,6 +15,8 @@ use crate::terminal::{print_separator, print_warning};
 use crate::utils::{require, which};
 use crate::{error::SkipStep, steps::git::RepoStep};
 
+pub(crate) mod dotnetup;
+pub(crate) mod profile;
 mod scoop;
 mod winget;
 mod wsl_update;
@@ -52,9 +54,10 @@ pub fn run_winget(ctx: &ExecutionContext) -> Result<()> {
         args.push("--silent");
     }
 
-    command.args(args).status_checked()?;
-
-    winget::verify_after_upgrade(ctx, &winget)
+    crate::error::run_package_batch(
+        || command.args(args).status_checked(),
+        || winget::verify_after_upgrade(ctx, &winget),
+    )
 }
 
 pub fn run_scoop(ctx: &ExecutionContext) -> Result<()> {

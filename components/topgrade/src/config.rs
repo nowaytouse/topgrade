@@ -45,6 +45,9 @@ macro_rules! str_value {
     };
 }
 
+#[cfg(any(windows, test))]
+mod windows_dotnetup;
+
 pub type Commands = IndexMap<String, String>;
 
 #[derive(Deserialize, Default, Debug, Merge)]
@@ -110,6 +113,9 @@ pub enum UpdatesAutoReboot {
 #[derive(Deserialize, Default, Debug, Merge)]
 #[serde(deny_unknown_fields)]
 pub struct Windows {
+    profile_steps: Option<Vec<Step>>,
+    dotnet_daily: Option<bool>,
+    dotnetup_preview: Option<bool>,
     accept_all_updates: Option<bool>,
     updates_exclude_drivers: Option<bool>,
     clamav_user_config: Option<bool>,
@@ -172,6 +178,7 @@ pub struct Npm {
 #[derive(Deserialize, Default, Debug, Merge)]
 #[serde(deny_unknown_fields)]
 pub struct Skills {
+    native: Option<bool>,
     package_manager: Option<SkillsPackageManager>,
 }
 
@@ -422,8 +429,8 @@ pub struct Misc {
 
     auto_retry: Option<u16>,
 
-    /// TODO: Remove this in favor of ask_retry = false
-    no_retry: Option<bool>,
+    #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
+    no_auto_retry_commands: Option<Vec<String>>,
 
     show_skipped: Option<bool>,
 
@@ -435,17 +442,12 @@ pub struct Misc {
 
     notify_each_step: Option<bool>,
 
-    /// Deprecated: use `notify_end = "never"` instead
-    skip_notify: Option<bool>,
-
     notify_end: Option<NotifyEnd>,
 
     bashit_branch: Option<String>,
 
     #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
     only: Option<Vec<Step>>,
-
-    no_self_update: Option<bool>,
 
     log_filters: Option<Vec<String>>,
 
@@ -837,7 +839,7 @@ impl ConfigFile {
                 // Parses the [include] section present in the slice
                 if let Some(ref paths) = includes.paths {
                     for include in paths.iter().rev() {
-                        let include_path = shellexpand::tilde::<&str>(&include.as_ref()).into_owned();
+                        let include_path = shellexpand::full::<&str>(&include.as_ref())?.into_owned();
                         let include_path = PathBuf::from(include_path);
                         let include_contents = fs::read_to_string(&include_path)
                             .wrap_err_with(|| format!("Unable to read {}", include_path.display()))?;
@@ -914,10 +916,6 @@ pub struct CommandLineArgs {
     #[arg(short = 'r', long = "run-type", value_enum, default_value_t)]
     run_type: RunType,
 
-    /// Do not ask to retry failed steps (same as --no-ask-retry, kept for legacy compatibility)
-    #[arg(long = "no-retry", hide = true)]
-    no_retry: bool,
-
     /// Do not ask what to do after a step fails
     #[arg(long = "no-ask-retry")]
     no_ask_retry: bool,
@@ -934,6 +932,16 @@ pub struct CommandLineArgs {
     #[arg(long = "only", value_name = "STEP", value_enum, num_args = 1..)]
     only: Vec<Step>,
 
+    /// Verify the installed daily SDK without contacting its update feed (use with --only dotnet_daily)
+    #[cfg(windows)]
+    #[arg(long, requires = "only")]
+    dotnet_daily_check_only: bool,
+
+    /// Inspect selected Windows profile steps without installing or repairing anything
+    #[cfg(windows)]
+    #[arg(long, requires = "only")]
+    windows_profile_check_only: bool,
+
     /// Run only specific custom commands
     #[arg(long = "custom-commands", value_name = "NAME", num_args = 1..)]
     custom_commands: Vec<String>,
@@ -949,10 +957,6 @@ pub struct CommandLineArgs {
     /// Prompt for a key before exiting
     #[arg(short = 'k', long = "keep")]
     keep_at_end: bool,
-
-    /// Skip sending a notification at the end of a run (deprecated: use --notify-end never)
-    #[arg(long = "skip-notify", hide = true)]
-    skip_notify: bool,
 
     /// When to send a notification at the end of a run
     #[arg(long = "notify-end", value_enum, default_value_t)]
@@ -1003,16 +1007,12 @@ pub struct CommandLineArgs {
     pub log_filter: String,
 
     /// Print completion script for the given shell and exit
-    #[arg(long, value_enum, hide = true)]
+    #[arg(long, value_enum)]
     pub gen_completion: Option<Shell>,
 
     /// Print roff manpage and exit
-    #[arg(long, hide = true)]
+    #[arg(long)]
     pub gen_manpage: bool,
-
-    /// Don't update Topgrade
-    #[arg(long = "no-self-update")]
-    pub no_self_update: bool,
 }
 
 fn env_args_parser(arg: &str) -> Result<(String, String)> {
@@ -1214,24 +1214,22 @@ impl Config {
     }
 
     fn allowed_steps(opt: &CommandLineArgs, config_file: &ConfigFile) -> Vec<Step> {
-        let mut enabled_steps = opt.only.clone();
-        if enabled_steps.is_empty()
-            && let Some(misc) = config_file.misc.as_ref()
-            && let Some(only) = misc.only.as_ref()
-        {
-            enabled_steps.extend(only);
-        }
-
         let step_is_deprecated = |x| DEPRECATED_STEPS.contains(&x);
 
-        // If neither of those contain anything
-        if enabled_steps.is_empty() {
-            // All steps are enabled
-            enabled_steps.extend(Step::iter());
-            // Handle deprecated steps. Disable automatically when not explicitly mentioned in the
-            // config, so that the warning doesn't print.
-            enabled_steps.retain(|x| !step_is_deprecated(*x));
-        }
+        // The --only flag has priority over the config file.
+        // If there aren't any only steps specified all steps must be ran.
+        // Deprecated steps are disabled when not explicitly mentioned in only.
+        let mut enabled_steps = (!opt.only.is_empty())
+            .then(|| opt.only.clone())
+            .or_else(|| {
+                config_file
+                    .misc
+                    .as_ref()
+                    .and_then(|m| m.only.as_ref())
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+            })
+            .unwrap_or_else(|| Step::iter().filter(|x| !step_is_deprecated(*x)).collect());
 
         let mut disabled_steps: Vec<Step> = Vec::new();
         disabled_steps.extend(&opt.disable);
@@ -1252,18 +1250,41 @@ impl Config {
 
         // All steps that are disabled are not enabled, except ones that are passed to `--only`
         enabled_steps.retain(|e| !disabled_steps.contains(e) || opt.only.contains(e));
+        #[cfg(windows)]
+        windows_dotnetup::select(
+            &mut enabled_steps,
+            &disabled_steps,
+            opt,
+            config_file,
+            &config_directory(),
+        );
+        let profile = config_file.windows.as_ref().and_then(|w| w.profile_steps.as_ref());
+        enabled_steps.retain(|s| {
+            !s.is_windows_profile()
+                || opt.only.contains(s)
+                || config_file
+                    .misc
+                    .as_ref()
+                    .and_then(|m| m.only.as_ref())
+                    .is_some_and(|steps| steps.contains(s))
+                || profile.is_some_and(|steps| steps.contains(s))
+        });
         enabled_steps
     }
 
-    /// Tell whether we should run a self-update.
-    pub fn no_self_update(&self) -> bool {
-        self.opt.no_self_update
-            || self
-                .config_file
-                .misc
-                .as_ref()
-                .and_then(|misc| misc.no_self_update)
-                .unwrap_or(false)
+    #[cfg(windows)]
+    pub(crate) fn windows_profile_check_only(&self) -> bool {
+        self.opt.windows_profile_check_only
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn native_dotnetup_command(&self, command: &str) -> bool {
+        windows_dotnetup::launcher(command, &config_directory()).is_some()
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn dotnet_daily_check_only(&self) -> bool {
+        self.opt.dotnet_daily_check_only
     }
 
     /// Tell whether we should run in tmux.
@@ -1308,7 +1329,20 @@ impl Config {
     }
 
     /// Get the auto retry count for failed steps
-    pub fn auto_retry(&self) -> u16 {
+    pub fn auto_retry(&self, step: Step, name: &str) -> u16 {
+        if step.is_windows_profile() || matches!(step, Step::DotnetDaily | Step::DotnetupPreview) {
+            return 0;
+        }
+        if step == Step::CustomCommands
+            && self
+                .config_file
+                .misc
+                .as_ref()
+                .and_then(|misc| misc.no_auto_retry_commands.as_ref())
+                .is_some_and(|commands| commands.iter().any(|command| command == name))
+        {
+            return 0;
+        }
         self.opt
             .auto_retry
             .or_else(|| self.config_file.misc.as_ref().and_then(|misc| misc.auto_retry))
@@ -1318,20 +1352,6 @@ impl Config {
     /// Determine whether to ask for retry after a step fails
     pub fn ask_retry(&self) -> bool {
         if self.opt.no_ask_retry {
-            return false;
-        }
-
-        if self.opt.no_retry {
-            return false;
-        }
-
-        if self
-            .config_file
-            .misc
-            .as_ref()
-            .and_then(|misc| misc.no_retry)
-            .unwrap_or(false)
-        {
             return false;
         }
 
@@ -1429,26 +1449,11 @@ impl Config {
 
     /// When to send a notification at the end of a run
     pub fn notify_end(&self) -> NotifyEnd {
-        let skip_notify = self
-            .config_file
-            .misc
-            .as_ref()
-            .and_then(|misc| misc.skip_notify)
-            .unwrap_or(self.opt.skip_notify);
-
-        let notify_end = self
-            .config_file
+        self.config_file
             .misc
             .as_ref()
             .and_then(|misc| misc.notify_end)
-            .unwrap_or(self.opt.notify_end);
-
-        // TODO: deprecate skip_notify
-        if skip_notify {
-            return NotifyEnd::Never;
-        }
-
-        notify_end
+            .unwrap_or(self.opt.notify_end)
     }
 
     /// Whether to set the terminal title
@@ -2118,6 +2123,14 @@ impl Config {
             .unwrap_or(false)
     }
 
+    pub fn skills_native(&self) -> bool {
+        self.config_file
+            .skills
+            .as_ref()
+            .and_then(|skills| skills.native)
+            .unwrap_or(false)
+    }
+
     /// Package runner to use to run the `skills` CLI (npx / pnpx / bunx / yarn dlx)
     pub fn skills_package_manager(&self) -> SkillsPackageManager {
         self.config_file
@@ -2495,6 +2508,13 @@ mod test {
     fn managed_profile_selects_native_hooks_without_changing_upstream_defaults() {
         let default = config_from_toml("");
         assert!(!default.github_cli_skills_native());
+        assert!(!default.skills_native());
+        let skills = config_from_toml(include_str!(
+            "../profiles/macos/config/topgrade.d/95-skills-unattended.toml"
+        ));
+        assert!(skills.skills_native());
+        assert!(Config::allowed_steps(&skills.opt, &skills.config_file).contains(&Step::Skills));
+        assert!(skills.pre_commands().is_none());
         assert!(!default.helm_repository_native());
         let managed = config_from_toml(include_str!("../profiles/macos/config/topgrade.toml"));
         assert!(managed.github_cli_skills_native());
@@ -2631,6 +2651,35 @@ mod test {
         assert!(!config.should_execute_remote(Ok("hostname".to_string()), "user@remote_hostname"));
     }
 
+    #[test]
+    fn windows_profiles_are_opt_in_and_obey_step_filters() {
+        let step = Step::WindowsPythonLauncher;
+        let file = ConfigFile::default();
+        let args = |extra: &[&str]| CommandLineArgs::parse_from(["topgrade"].into_iter().chain(extra.iter().copied()));
+        assert!(!Config::allowed_steps(&args(&[]), &file).contains(&step));
+        let file: ConfigFile = toml::from_str("[windows]\nprofile_steps=['windows_python_launcher']").unwrap();
+        assert!(Config::allowed_steps(&args(&[]), &file).contains(&step));
+        assert!(!Config::allowed_steps(&args(&["--disable", "windows_python_launcher"]), &file).contains(&step));
+        assert_eq!(
+            Config::allowed_steps(&args(&["--only", "windows_python_preview"]), &file),
+            [Step::WindowsPythonPreview]
+        );
+    }
+
+    #[test]
+    fn custom_commands_can_own_their_retry_budget() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topgrade.toml");
+        std::fs::write(&path, "[misc]\nno_auto_retry_commands = ['self-managed']\n").unwrap();
+        let args = CommandLineArgs::parse_from(["topgrade", "--config", path.to_str().unwrap(), "--auto-retry", "2"]);
+        let config = Config::load(args).unwrap();
+        assert_eq!(config.auto_retry(Step::CustomCommands, "self-managed"), 0);
+        assert_eq!(config.auto_retry(Step::CustomCommands, "other"), 2);
+        assert_eq!(config.auto_retry(Step::Gcloud, "self-managed"), 2);
+        assert_eq!(config.auto_retry(Step::DotnetDaily, "daily"), 0);
+        assert_eq!(config.auto_retry(Step::DotnetupPreview, "preview"), 0);
+    }
+
     /// Ensure that custom commands are stored in insertion order.
     #[test]
     fn test_custom_commands_order() {
@@ -2698,6 +2747,9 @@ after = "after"
     fn test_steps_default_order_without_first_or_last() {
         let steps: Vec<Step> = config().steps().unwrap().collect();
         assert_eq!(steps, crate::step::default_steps());
+        let skills = steps.iter().position(|step| *step == Step::Skills).unwrap();
+        let github_skills = steps.iter().position(|step| *step == Step::GithubCliSkills).unwrap();
+        assert!(skills < github_skills);
     }
 
     #[test]

@@ -1,5 +1,6 @@
 /target/
 /dist/
+/Topgrade.app/
 .DS_Store
 *.log
 /plan*.json

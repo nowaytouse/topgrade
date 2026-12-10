@@ -1,8 +1,10 @@
-# DevEnv Studio
+# Topgrade
 
 [简体中文](README.md) · English
 
-DevEnv Studio is a Rust desktop workbench for backing up, reviewing, and redeploying development environments on macOS and Windows. Linux supports loading, previewing, and exporting plans. The current development baseline is **0.10.0**.
+Topgrade is a Rust desktop workbench for backing up, reviewing, and redeploying development environments on macOS and Windows. Linux supports loading, previewing, and exporting plans. The current development baseline is **0.10.0**.
+
+On macOS and Windows the desktop launcher opens the update center. Use `topgrade` for terminal updates and `topgrade-gui` for the desktop.
 
 ## What you can do
 
@@ -14,17 +16,17 @@ DevEnv Studio is a Rust desktop workbench for backing up, reviewing, and redeplo
 
 ## Build and run
 
-Use Rust 1.95 or newer and the repository's stable toolchain. On Windows x64, open PowerShell 7 in the repository and initialize the process-local Microsoft C++ build environment before running Cargo.
+Use the repository's rolling nightly Rust toolchain. On Windows x64, open PowerShell 7 in the repository and initialize the process-local Microsoft C++ build environment before running Cargo.
 
 ```powershell
 & .\scripts\Enter-DevEnvironment.ps1
-cargo run --locked -p devenv-studio
+cargo run --locked -p devenv-studio --bin topgrade-gui
 ```
 
 On macOS, start the application with Cargo.
 
 ```sh
-cargo run --locked -p devenv-studio
+cargo run --locked -p devenv-studio --bin topgrade-gui
 ```
 
 The compatibility command `ltsc-studio` still starts the same implementation. The installed app continues to use the existing `LTSC Studio` data directory.

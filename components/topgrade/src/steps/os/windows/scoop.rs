@@ -52,6 +52,12 @@ $rows = @($items | ForEach-Object {
 ConvertTo-Json -InputObject @($rows) -Depth 4 -Compress
 }";
 
+pub(super) fn dispatch(ctx: &ExecutionContext, script: &Path, args: &[&str]) -> Result<()> {
+    ctx.require_powershell()?
+        .build_command(ctx, &literal_command(DISPATCH, script, args)?, false)?
+        .status_checked()
+}
+
 pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
     let scoop = require("scoop")?;
     let script = scoop.with_extension("ps1");
@@ -64,25 +70,25 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
     let powershell = ctx.require_powershell()?;
     print_separator("Scoop");
 
-    let dispatch = |args: &[&str]| {
-        powershell
-            .build_command(ctx, &literal_command(DISPATCH, &script, args)?, false)?
-            .status_checked()
-    };
+    let dispatch = |args: &[&str]| dispatch(ctx, &script, args);
     dispatch(&["update"])?;
-    dispatch(&["update", "*"])?;
-    if !ctx.run_type().dry() {
-        let status = powershell
-            .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
-            .output_checked_utf8()?;
-        eprint!("{}", status.stderr);
-        verify_status(&status.stdout)?;
-    }
-    if ctx.config().cleanup() {
-        dispatch(&["cleanup", "*"])?;
-        dispatch(&["cache", "rm", "-a"])?;
-    }
-    Ok(())
+    crate::error::run_package_batch(
+        || dispatch(&["update", "*"]),
+        || {
+            if !ctx.run_type().dry() {
+                let status = powershell
+                    .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
+                    .output_checked_utf8()?;
+                eprint!("{}", status.stderr);
+                verify_status(&status.stdout)?;
+            }
+            if ctx.config().cleanup() {
+                dispatch(&["cleanup", "*"])?;
+                dispatch(&["cache", "rm", "-a"])?;
+            }
+            Ok(())
+        },
+    )
 }
 
 fn literal_command(body: &str, script: &Path, args: &[&str]) -> Result<String> {

@@ -152,6 +152,16 @@ fn same_content(left: &Tree, right: &Tree) -> bool {
             .all(|((path, file), (other, entry))| path == other && file.hash == entry.hash)
 }
 
+fn retire(active: &Path, backup: &Path, original: &Installed, staged: &Installed) -> Result<bool> {
+    if !installed(active).is_ok_and(|files| &files == staged)
+        || !installed(backup).is_ok_and(|files| &files == original)
+    {
+        return Ok(false);
+    }
+    fs::remove_dir_all(backup).wrap_err_with(|| format!("Removing previous copy {}", backup.display()))?;
+    Ok(true)
+}
+
 pub(super) fn update(
     home: &Path,
     items: &[Item],
@@ -169,6 +179,7 @@ pub(super) fn update(
         .keep();
     let mut updated = 0;
     let mut deferred = Vec::new();
+    let mut completed = Vec::new();
     for (index, item) in pending.enumerate() {
         let parent = item.path.parent().context("Missing GitHub skill parent")?;
         check_dir(parent, false)?;
@@ -214,12 +225,26 @@ pub(super) fn update(
         fs::File::open(parent)?.sync_all()?;
         fs::File::open(&backups)?.sync_all()?;
         updated += 1;
-        println!("Updated {}. Previous copy: {}", item.path.display(), backup.display());
+        println!("Updated {}.", item.path.display());
+        completed.push((item.path.clone(), backup, original, staged));
     }
     ensure!(
         &Snapshot::read(home)? == snapshot,
         "Shared skill lock changed during update"
     );
+    for (active, backup, original, staged) in completed {
+        if !retire(&active, &backup, &original, &staged)? {
+            deferred.push(format!(
+                "{} (verification changed; previous copy retained at {})",
+                active.display(),
+                backup.display()
+            ));
+        }
+    }
+    if fs::read_dir(&backups)?.next().is_none() {
+        fs::remove_dir(&backups)?;
+        fs::File::open(&state)?.sync_all()?;
+    }
     if !deferred.is_empty() {
         return Err(PartialStep(format!(
             "{updated} GitHub skills updated; {} deferred: {}",
@@ -229,4 +254,33 @@ pub(super) fn update(
         .into());
     }
     Ok(updated)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn retirement_preserves_changed_copies() {
+        let root = tempfile::tempdir().unwrap();
+        let root_path = root.path().canonicalize().unwrap();
+        let active = root_path.join("active");
+        let backup = root_path.join("backup");
+        fs::create_dir(&active).unwrap();
+        fs::create_dir(&backup).unwrap();
+        fs::write(active.join("SKILL.md"), b"new").unwrap();
+        fs::write(backup.join("SKILL.md"), b"old").unwrap();
+        let staged = installed(&active).unwrap();
+        let original = installed(&backup).unwrap();
+        fs::write(backup.join("SKILL.md"), b"edited").unwrap();
+        assert!(!retire(&active, &backup, &original, &staged).unwrap());
+        assert_eq!(fs::read(backup.join("SKILL.md")).unwrap(), b"edited");
+        fs::write(backup.join("SKILL.md"), b"old").unwrap();
+        fs::write(active.join("SKILL.md"), b"edited").unwrap();
+        assert!(!retire(&active, &backup, &original, &staged).unwrap());
+        assert!(backup.exists());
+        fs::write(active.join("SKILL.md"), b"new").unwrap();
+        assert!(retire(&active, &backup, &original, &staged).unwrap());
+        assert!(!backup.exists());
+    }
 }

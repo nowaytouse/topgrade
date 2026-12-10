@@ -1229,7 +1229,12 @@ pub fn run_pipx_update(ctx: &ExecutionContext) -> Result<()> {
         command_args.push("--quiet");
     }
 
-    ctx.execute(pipx).args(command_args).status_checked()
+    ctx.execute(pipx)
+        .args(command_args)
+        .status_checked()
+        .wrap_err(crate::error::NoAutomaticRetry(
+            "pipx upgrade may have changed packages; review the failure before retrying".into(),
+        ))
 }
 
 pub fn run_pipxu_update(ctx: &ExecutionContext) -> Result<()> {
@@ -2013,7 +2018,7 @@ fn update_github_cli_skills(run_type: RunType, gh: &Path, updater: Option<&Path>
     // infer a repository or inject metadata into copies managed by another tool.
     let ExecutorOutput::Wet(inventory) = run_type
         .execute(gh)
-        .args(["skill", "list", "--json", "sourceURL,pinned"])
+        .args(["skill", "list", "--json", "skillName,sourceURL,pinned"])
         .output()?
     else {
         return Ok(());
@@ -2035,6 +2040,12 @@ fn update_github_cli_skills(run_type: RunType, gh: &Path, updater: Option<&Path>
                 (missing, tracked + 1)
             }
         });
+    for skill in skills
+        .iter()
+        .filter(|skill| !skill.pinned && skill.source_url.trim().is_empty())
+    {
+        println!("Unverified skill: {}", skill.name.escape_debug());
+    }
     let inventory_warnings = github_cli_skills_warning_count(&inventory.stderr);
     if tracked == 0 {
         verify_github_cli_skills_coverage(untracked, inventory_warnings)?;
@@ -2052,6 +2063,8 @@ fn update_github_cli_skills(run_type: RunType, gh: &Path, updater: Option<&Path>
 
 #[derive(Deserialize)]
 struct GithubCliSkillTracking {
+    #[serde(rename = "skillName")]
+    name: String,
     #[serde(rename = "sourceURL")]
     source_url: String,
     pinned: bool,
@@ -2104,9 +2117,15 @@ fn verify_github_cli_skills_output(
 
 fn verify_github_cli_skills_coverage(untracked: usize, warnings: usize) -> Result<()> {
     if untracked > 0 || warnings > 0 {
+        let guidance = if untracked > 0 {
+            " Run `gh skill list --json skillName,path,sourceURL,pinned` to identify affected unpinned entries \
+             and verify which tool manages each before updating it."
+        } else {
+            ""
+        };
         return Err(PartialStep(format!(
             "GitHub CLI skills update is incomplete: {untracked} unpinned skill(s) without GitHub metadata remain unverified; \
-             {warnings} warning line(s) were reported."
+             {warnings} warning line(s) were reported.{guidance}"
         ))
         .into());
     }
@@ -2150,17 +2169,25 @@ mod github_cli_skills_output_tests {
         assert!(error.downcast_ref::<PartialStep>().is_some());
         assert!(error.to_string().contains("56 unpinned skill(s)"));
         assert!(error.to_string().contains("1 warning line(s)"));
+        assert!(
+            error
+                .to_string()
+                .contains("gh skill list --json skillName,path,sourceURL,pinned")
+        );
+        assert!(error.to_string().contains("verify which tool manages each"));
     }
 
     #[test]
     fn json_tracking_gaps_are_partial_even_without_a_text_warning() {
         let skills: Vec<GithubCliSkillTracking> =
-            serde_json::from_str(r#"[{"sourceURL":"","pinned":false},{"sourceURL":"","pinned":true}]"#).unwrap();
+            serde_json::from_str(r#"[{"skillName":"unknown-owner","sourceURL":"","pinned":false},{"skillName":"pinned","sourceURL":"","pinned":true}]"#).unwrap();
         let untracked = skills
             .iter()
             .filter(|skill| !skill.pinned && skill.source_url.trim().is_empty())
             .count();
         assert_eq!(untracked, 1);
+        assert_eq!(skills[0].name, "unknown-owner");
+        assert_eq!(skills[1].name, "pinned");
         assert!(
             verify_github_cli_skills_output(&output(0, "", "All skills are up to date.\n"), untracked, 0)
                 .unwrap_err()
@@ -2320,8 +2347,8 @@ mod helm_tests {
             r#"test "$1" = skill || exit 99
 case "$2" in
 list)
-  test "$#" = 4 && test "$3" = --json && test "$4" = sourceURL,pinned || exit 99
-  printf '[{"sourceURL":"https://github.com/example/skills","pinned":false}]\n'
+  test "$#" = 4 && test "$3" = --json && test "$4" = skillName,sourceURL,pinned || exit 99
+  printf '[{"skillName":"example","sourceURL":"https://github.com/example/skills","pinned":false}]\n'
   ;;
 update)
   test "$#" = 3 && test "$3" = --all || exit 99
@@ -2339,10 +2366,10 @@ esac"#,
         for (inventory, partial) in [
             (r#"[]"#, false),
             (
-                r#"[{"sourceURL":"https://github.com/example/skills","pinned":true}]"#,
+                r#"[{"skillName":"example","sourceURL":"https://github.com/example/skills","pinned":true}]"#,
                 false,
             ),
-            (r#"[{"sourceURL":"","pinned":false}]"#, true),
+            (r#"[{"skillName":"unknown-owner","sourceURL":"","pinned":false}]"#, true),
         ] {
             let script = format!("test \"$2\" = list || exit 99\nprintf '%s\\n' '{inventory}'");
             let (_dir, gh, calls) = fake_helm(&script);
@@ -2632,8 +2659,10 @@ fn freshclam_user_config_rejects_linked_directory_and_file() -> Result<()> {
 
 /// Involve `pio upgrade` to update PlatformIO core.
 pub fn run_platform_io(ctx: &ExecutionContext) -> Result<()> {
-    // We use the full path because by default the binary is not in `PATH`:
+    // We check the full path, because by default the binary is not in `PATH`:
     // https://github.com/topgrade-rs/topgrade/issues/754#issuecomment-2020537559
+    // We still use the PATH version if available, because the python executable used can differ
+    //  based on which is used.
     #[cfg(unix)]
     fn bin_path() -> PathBuf {
         HOME_DIR.join(".platformio/penv/bin/pio")
@@ -2643,7 +2672,7 @@ pub fn run_platform_io(ctx: &ExecutionContext) -> Result<()> {
         HOME_DIR.join(".platformio/penv/Scripts/pio.exe")
     }
 
-    let bin_path = require(bin_path())?;
+    let bin_path = require("pio").or_else(|_| require(bin_path()))?;
 
     print_separator("PlatformIO Core");
 
@@ -3271,7 +3300,12 @@ pub fn run_claude_code(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("Claude Code");
 
-    ctx.execute(&claude).arg("update").status_checked()
+    ctx.execute(&claude)
+        .arg("update")
+        .status_checked()
+        .wrap_err(crate::error::NoAutomaticRetry(
+            "Claude's native updater failed; see its diagnostic above".into(),
+        ))
 }
 
 mod claude_marketplace;
@@ -3361,7 +3395,14 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
         }
     }
 
-    if success { Ok(()) } else { Err(eyre!(StepFailed)) }
+    if success {
+        Ok(())
+    } else {
+        Err(crate::error::NoAutomaticRetry(
+            "One or more Claude plugins failed to update after the marketplaces were refreshed".into(),
+        )
+        .into())
+    }
 }
 
 pub fn run_codex(ctx: &ExecutionContext) -> Result<()> {
@@ -3425,6 +3466,15 @@ pub fn run_cursor_agent(ctx: &ExecutionContext) -> Result<()> {
 }
 
 pub fn run_skills(ctx: &ExecutionContext) -> Result<()> {
+    if ctx.config().skills_native() {
+        #[cfg(target_os = "macos")]
+        {
+            print_separator("Skills");
+            return crate::studio::run_native_profile("skills_unattended", ctx.run_type());
+        }
+        #[cfg(not(target_os = "macos"))]
+        bail!("Native Skills updates require macOS");
+    }
     // Can't use XDG_DIRS since its `state_dir()` falls back to `~/.local/state` instead
     // of `~/.agents` and it'd also break on non-unix systems
     let skill_lock = match env::var_os("XDG_STATE_HOME")

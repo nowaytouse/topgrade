@@ -282,7 +282,7 @@ pub(super) fn winget_capability() -> Capability {
         Err(error) => Capability {
             available: false,
             detail: format!(
-                "WinGet prerequisite unavailable: {error:#}. Install/register Microsoft's App Installer and enable its WinGet execution alias. Official guidance: https://learn.microsoft.com/windows/package-manager/winget/ . LTSC Studio never downloads a bootstrap script."
+                "WinGet prerequisite unavailable: {error:#}. Install/register Microsoft's App Installer and enable its WinGet execution alias. Official guidance: https://learn.microsoft.com/windows/package-manager/winget/ . Topgrade never downloads a bootstrap script."
             ),
         },
     }

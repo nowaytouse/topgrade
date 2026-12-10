@@ -1,4 +1,4 @@
-//! The bounded macOS engine used by DevEnv Studio. It does not load Topgrade configuration.
+//! The maintenance engine shared with the Topgrade desktop app. It does not load Topgrade configuration.
 
 use std::collections::BTreeMap;
 use std::env;
@@ -43,6 +43,7 @@ mod terminal_profile;
 mod tests;
 mod xcode;
 
+const SCHEMA: u32 = 1;
 const STATE: &str = "Library/Application Support/LTSC Studio";
 const MARKER: &str = "maintenance-active.json";
 const ENGINE_BIN: &str = ".local/bin/topgrade";
@@ -62,7 +63,7 @@ const GRACE: Duration = Duration::from_secs(5);
 const POLL: Duration = Duration::from_millis(100);
 const WORKER_START: u8 = 1;
 
-use studio_core::maintenance::{Request, SCHEMA, Step, valid_hex as is_hex, valid_run_id};
+use studio_maintenance_protocol::{Request, Step, valid_hex as is_hex, valid_run_id};
 
 trait ExecuteStep {
     fn run(self) -> Result<()>;
@@ -285,7 +286,7 @@ fn lock(state: &Path) -> Result<File> {
     match file.try_lock() {
         Ok(()) => {}
         Err(fs::TryLockError::WouldBlock) => {
-            bail!("Another Topgrade or DevEnv Studio maintenance operation is running. Try again after it finishes.");
+            bail!("Another Topgrade maintenance operation is running. Try again after it finishes.");
         }
         Err(error) => return Err(error).wrap_err("Could not acquire Studio maintenance lock"),
     }

@@ -55,6 +55,7 @@ pub enum Step {
     Conda,
     ConfigUpdate,
     Containers,
+    Cpak,
     // This name is miscapitalized on purpose, so the CLI name is
     //  `crowdsec_hub` instead of `crowd_sec_hub`.
     CrowdsecHub,
@@ -67,6 +68,15 @@ pub enum Step {
     DkpPacman,
     DmsPlugins,
     Dotnet,
+    DotnetDaily,
+    DotnetupPreview,
+    WindowsKritaNext,
+    WindowsPowerToysPreview,
+    WindowsScoopRolling,
+    WindowsNushellPlugins,
+    WindowsOllamaModels,
+    WindowsPythonPreview,
+    WindowsPythonLauncher,
     Elan,
     Emacs,
     Falconf,
@@ -214,6 +224,19 @@ pub enum Step {
 }
 
 impl Step {
+    pub(crate) fn is_windows_profile(self) -> bool {
+        matches!(
+            self,
+            Self::WindowsKritaNext
+                | Self::WindowsPowerToysPreview
+                | Self::WindowsScoopRolling
+                | Self::WindowsNushellPlugins
+                | Self::WindowsOllamaModels
+                | Self::WindowsPythonPreview
+                | Self::WindowsPythonLauncher
+        )
+    }
+
     #[expect(clippy::too_many_lines)]
     pub fn run(&self, runner: &mut Runner, ctx: &ExecutionContext) -> Result<()> {
         use Step::*;
@@ -336,6 +359,11 @@ impl Step {
                 runner.execute(*self, "config-update", || linux::run_config_update(ctx))?
             }
             Containers => runner.execute(*self, "Containers", || containers::run_containers(ctx))?,
+            Cpak =>
+            {
+                #[cfg(target_os = "linux")]
+                runner.execute(*self, "cpak", || linux::run_cpak(ctx))?
+            }
             CrowdsecHub => runner.execute(*self, "CrowdSec Hub", || generic::run_crowdsec_hub_upgrade(ctx))?,
             Cursor => runner.execute(*self, "Cursor extensions", || {
                 generic::run_cursor_extensions_update(ctx)
@@ -347,6 +375,10 @@ impl Step {
                         .iter()
                         .filter(|(n, _)| ctx.config().should_run_custom_command(n))
                     {
+                        #[cfg(windows)]
+                        if ctx.config().native_dotnetup_command(command) {
+                            continue;
+                        }
                         runner.execute(*self, name.clone(), || generic::run_custom_command(name, command, ctx))?;
                     }
                 }
@@ -372,7 +404,32 @@ impl Step {
                 #[cfg(target_os = "linux")]
                 runner.execute(*self, "DMS Plugins", || linux::run_dms_plugins(ctx))?
             }
+            WindowsKritaNext
+            | WindowsPowerToysPreview
+            | WindowsScoopRolling
+            | WindowsNushellPlugins
+            | WindowsOllamaModels
+            | WindowsPythonPreview
+            | WindowsPythonLauncher =>
+            {
+                #[cfg(windows)]
+                runner.execute(*self, windows::profile::name(*self), || {
+                    windows::profile::run(*self, ctx)
+                })?
+            }
             Dotnet => runner.execute(*self, ".NET", || generic::run_dotnet_upgrade(ctx))?,
+            DotnetDaily =>
+            {
+                #[cfg(windows)]
+                runner.execute(*self, ".NET SDK (daily)", || {
+                    windows::dotnetup::daily(ctx, ctx.config().dotnet_daily_check_only())
+                })?
+            }
+            DotnetupPreview =>
+            {
+                #[cfg(windows)]
+                runner.execute(*self, "dotnetup (preview)", || windows::dotnetup::preview(ctx))?
+            }
             Elan => runner.execute(*self, "elan", || generic::run_elan(ctx))?,
             Emacs => runner.execute(*self, "Emacs", || emacs::Emacs::new().upgrade(ctx))?,
             Falconf => runner.execute(*self, "falconf sync", || generic::run_falconf(ctx))?,
@@ -642,10 +699,11 @@ impl Step {
             SelfUpdate => {
                 // Self-Update step, this will execute only if:
                 // 1. the `self-update` feature is enabled
-                // 2. it is not disabled from configuration (env var/CLI opt/file)
+                // 2. it is not disabled via TOPGRADE_NO_SELF_UPGRADE env var
+                // Use `--disable self_update` to skip this step from config/CLI.
                 #[cfg(feature = "self-update")]
                 {
-                    if std::env::var("TOPGRADE_NO_SELF_UPGRADE").is_err() && !ctx.config().no_self_update() {
+                    if std::env::var("TOPGRADE_NO_SELF_UPGRADE").is_err() {
                         runner.execute(*self, "Self Update", || self_update::self_update(ctx))?;
                     }
                 }
@@ -865,6 +923,7 @@ pub(crate) fn default_steps() -> Vec<Step> {
         DkpPacman,
         Firmware,
         Flatpak,
+        Cpak,
         Gearlever,
         Lure,
         Waydroid,
@@ -901,6 +960,8 @@ pub(crate) fn default_steps() -> Vec<Step> {
         Rustup,
         Juliaup,
         Dotnet,
+        DotnetDaily,
+        DotnetupPreview,
         Choosenim,
         Cargo,
         Antigravity,
@@ -965,6 +1026,7 @@ pub(crate) fn default_steps() -> Vec<Step> {
         Spicetify,
         CrowdsecHub,
         GithubCliExtensions,
+        Skills,
         GithubCliSkills,
         Bob,
         Certbot,
@@ -976,7 +1038,6 @@ pub(crate) fn default_steps() -> Vec<Step> {
         Lerd,
         Opencode,
         Colima,
-        Skills,
         PlatformioCore,
         Lensfun,
         Poetry,
@@ -1031,8 +1092,15 @@ pub(crate) fn default_steps() -> Vec<Step> {
         //  It should run before custom commands, since they might rely on programs/scripts installed
         //  by falconf.
         Falconf,
+        WindowsKritaNext,
+        WindowsPowerToysPreview,
+        WindowsScoopRolling,
+        WindowsNushellPlugins,
+        WindowsOllamaModels,
+        WindowsPythonPreview,
         // Last out of convention
         CustomCommands,
+        WindowsPythonLauncher,
         // Last because it prompts for restart
         Restarts,
     ]

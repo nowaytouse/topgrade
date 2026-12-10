@@ -46,7 +46,7 @@ pub fn run() -> eframe::Result<()> {
 /// Screenshot mode is an explicit development aid, never enabled in normal sessions.
 pub fn run_with_options(screenshot: Option<PathBuf>) -> eframe::Result<()> {
     eframe::run_native(
-        "DevEnv Studio",
+        "Topgrade",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
                 .with_inner_size([1240.0, 860.0])
@@ -384,7 +384,11 @@ impl Studio {
             setting_states: BTreeMap::new(),
             deployment_states: BTreeMap::new(),
             last_event: None,
-            page: Page::Environment,
+            page: if cfg!(any(target_os = "macos", windows)) {
+                Page::Updates
+            } else {
+                Page::Environment
+            },
             help_origin: None,
             help_focus_requested: false,
             navigation_groups: DEFAULT_NAVIGATION_GROUPS,
@@ -1114,7 +1118,7 @@ impl Studio {
                 ui.horizontal(|ui| {
                     logo(ui, 29.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("DevEnv Studio").size(17.0).strong());
+                        ui.label(RichText::new("Topgrade").size(17.0).strong());
                         ui.label(
                             RichText::new(format!(
                                 "{} · {}",
@@ -1160,7 +1164,7 @@ impl Studio {
                             .add_sized(
                                 [ui.available_width(), 28.0],
                                 egui::Button::new(
-                                    RichText::new(tx("退出 DevEnv Studio", "Quit DevEnv Studio"))
+                                    RichText::new(tx("退出 Topgrade", "Quit Topgrade"))
                                         .size(12.0)
                                         .color(palette().muted),
                                 )
@@ -2780,9 +2784,7 @@ impl Drop for Studio {
             if let Some(thread) = worker.thread.take()
                 && thread.join().is_err()
             {
-                eprintln!(
-                    "DevEnv Studio worker panicked during shutdown; inspect recovery journals."
-                );
+                eprintln!("Topgrade worker panicked during shutdown; inspect recovery journals.");
             }
         }
     }
@@ -3257,6 +3259,11 @@ mod tests {
     fn screenshot_uses_synthetic_session_state() {
         let app = Studio::new(Some(PathBuf::from("synthetic-preview.png")));
 
+        if cfg!(any(target_os = "macos", windows)) {
+            assert!(app.page == Page::Updates);
+        } else {
+            assert!(app.page == Page::Environment);
+        }
         assert_eq!(app.preferences.appearance, Appearance::Light);
         assert!(app.preferences_error.is_none());
         assert!(app.history.as_ref().unwrap().is_empty());

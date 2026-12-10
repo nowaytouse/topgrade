@@ -517,7 +517,7 @@ pub(super) fn sync(home: &Path) -> Result<()> {
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&lock_path)?;
     check_file(&lock, &lock_path, false, 0)?;
-    lock.try_lock().wrap_err("Another design kit sync is running")?;
+    let _guard = SkillLock::acquire(lock).wrap_err("Another design kit sync is running")?;
     transaction::recover(home, &root)?;
     transaction::sync(home, &root)
 }

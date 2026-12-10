@@ -14,7 +14,7 @@ use std::{
 use super::{APPLICATIONS, bounded_output, bundle, field, private_path, running, signature, tool_command};
 use crate::command::CommandExt as _;
 use source::{Relation, Release};
-use transaction::{Journal, read_private, recover, state_digest, swap, write_private};
+use transaction::{Journal, create_journal, read_private, recover, state_digest, swap, write_private};
 
 const ID: &str = "org.krita";
 const MAX_STATE: u64 = 256 * 1024;
@@ -399,6 +399,7 @@ fn publish(activation: Activation<'_>, release: &Release, image: &Path) -> Resul
     let applications = app.parent().context("Krita has no application parent")?;
     let staging = tempfile::Builder::new()
         .prefix(".krita.preview-")
+        .rand_bytes(6)
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(applications)?;
     let staged = staging.path().join("Krita.app");
@@ -451,15 +452,15 @@ fn publish(activation: Activation<'_>, release: &Release, image: &Path) -> Resul
     let mut next_state = serde_json::to_vec_pretty(&state)?;
     next_state.push(b'\n');
     ensure!(next_state.len() as u64 <= MAX_STATE, "Krita receipt is too large");
-    let _retained_stage = staging.keep();
     let journal = Journal {
         before: before.clone(),
         next: candidate.clone(),
         staged: staged.clone(),
         before_state: state_digest(original)?,
         next_state: state_digest(&next_state)?,
+        cleanup: None,
     };
-    write_private(journal_path, &serde_json::to_vec(&journal)?, false)?;
+    create_journal(journal_path, &serde_json::to_vec(&journal)?, staging)?;
     let result = (|| -> Result<()> {
         swap(app, &staged)?;
         ensure!(
@@ -482,9 +483,8 @@ fn publish(activation: Activation<'_>, release: &Release, image: &Path) -> Resul
     match (result, recovery) {
         (Ok(()), Ok(())) => {
             println!(
-                "Krita Next: UPDATED — Git {}; previous app retained at {}",
-                release.sha,
-                staged.display()
+                "Krita Next: UPDATED — Git {}; previous application removed",
+                release.sha
             );
             Ok(())
         }

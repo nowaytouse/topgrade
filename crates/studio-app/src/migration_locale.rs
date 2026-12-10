@@ -254,8 +254,8 @@ pub fn source(value: &str, language: Language) -> String {
     let (chinese, english) = match value {
         "setup_profile" => ("旧版配置档案", "Legacy setup profile"),
         "macos_inventory" => ("旧版 Mac 工具清单", "Legacy Mac inventory"),
-        "studio_macos_backup" => ("DevEnv Studio Mac 备份", "DevEnv Studio Mac backup"),
-        "studio_windows_backup" => ("DevEnv Studio Windows 备份", "DevEnv Studio Windows backup"),
+        "studio_macos_backup" => ("Topgrade Mac 备份", "Topgrade Mac backup"),
+        "studio_windows_backup" => ("Topgrade Windows 备份", "Topgrade Windows backup"),
         "winget_export" => ("WinGet 导出清单", "WinGet export"),
         _ => ("其他导入清单", "Other imported inventory"),
     };

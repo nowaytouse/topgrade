@@ -762,8 +762,8 @@ fn engine_card(ui: &mut egui::Ui, check: &maintenance::Check) {
         engine_summary(ui, engine);
         ui.label(if check.available {
             tx(
-                "DevEnv Studio 受管构建 · 本次已核验",
-                "DevEnv Studio managed build · Verified in this check",
+                "Topgrade 受管构建 · 本次已核验",
+                "Topgrade managed build · Verified in this check",
             )
         } else {
             tx(
@@ -803,8 +803,8 @@ fn engine_details(ui: &mut egui::Ui, title: &str, engine: &maintenance::EngineId
         .show(ui, |ui| {
             let details = [
                 tx(
-                    "来源 · DevEnv Studio 受管构建",
-                    "Source · DevEnv Studio managed build",
+                    "来源 · Topgrade 受管构建",
+                    "Source · Topgrade managed build",
                 )
                 .to_owned(),
                 lf!("Topgrade {}", "Topgrade {}", engine.upstream_version),
@@ -1031,7 +1031,7 @@ fn terminal_preview(id: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} --dry-run --no-self-update --no-tmux --show-skipped --only {id}",
+        "{} --dry-run --no-tmux --show-skipped --only {id}",
         maintenance::TERMINAL_COMMAND
     ))
 }
@@ -1136,7 +1136,7 @@ fn terminal_catalog(
 fn copy_profile_preview(ui: &mut egui::Ui, name: &str, label: &str, busy: bool) {
     if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
         ui.ctx().copy_text(format!(
-            "{} --dry-run --no-self-update --no-tmux --show-skipped --only custom_commands --custom-commands '{name}'",
+            "{} --dry-run --no-tmux --show-skipped --only custom_commands --custom-commands '{name}'",
             maintenance::TERMINAL_COMMAND
         ));
     }

@@ -997,7 +997,7 @@ impl Studio {
     pub(super) fn about_page(&self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             logo(ui, 34.0);
-            ui.heading("DevEnv Studio");
+            ui.heading("Topgrade");
         });
         property(
             ui,

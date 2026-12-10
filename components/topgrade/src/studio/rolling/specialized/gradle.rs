@@ -464,11 +464,15 @@ pub(super) fn run(root: &Path, edge: bool, log: &mut File) -> Result<(Status, Ve
         .arg(&report_dir)
         .args(["--report-file-name", "report", "--gradle-release-channel", "nightly"]);
     let output = process::capture(command, process::UPDATE_TIMEOUT)?;
-    ensure!(
-        output.status.success(),
-        "Gradle dependency discovery failed ({})",
-        output.status
-    );
+    if !output.status.success() {
+        if output.contains_any(&["remote host terminated the handshake"]) {
+            color_eyre::eyre::bail!(
+                "Gradle repository TLS handshake was terminated; dependency discovery could not finish ({})",
+                output.status
+            );
+        }
+        color_eyre::eyre::bail!("Gradle dependency discovery failed ({})", output.status);
+    }
     let paths = files::walk(&report_dir)?;
     let reports = paths
         .iter()
@@ -488,13 +492,16 @@ pub(super) fn run(root: &Path, edge: bool, log: &mut File) -> Result<(Status, Ve
         let text = std::str::from_utf8(&original.bytes)?.to_owned();
         sources.insert(path, Source { original, text });
     }
-    let mut unmapped = 0;
+    let mut notes = Vec::new();
     for dependency in &report.outdated.dependencies {
         if let Some(target) = dependency.target(edge)
             && !rewrite_dependency(&mut sources, dependency, target)?
             && !dependency.plugin_managed()
         {
-            unmapped += 1;
+            notes.push(format!(
+                "No unambiguous Gradle declaration for {}:{} ({} -> {})",
+                dependency.group, dependency.name, dependency.version, target
+            ));
         }
     }
     if edge && let Some((path, wrapper)) = wrapper_plan(root)? {
@@ -510,15 +517,11 @@ pub(super) fn run(root: &Path, edge: bool, log: &mut File) -> Result<(Status, Ve
             )?;
         }
     }
-    let notes = (unmapped > 0)
-        .then(|| format!("{unmapped} Gradle updates had no unambiguous declaration"))
-        .into_iter()
-        .collect();
     Ok((
-        if unmapped > 0 {
-            Status::Discovered
-        } else {
+        if notes.is_empty() {
             Status::Current
+        } else {
+            Status::Discovered
         },
         notes,
     ))

@@ -1,4 +1,4 @@
-# DevEnv Studio contributor instructions
+# Topgrade contributor instructions
 
 - Rust owns the catalog, plan validation, Windows mutations, recovery and GUI state.
 - Windows 10 Enterprise LTSC 2021 and Windows 11 (IoT) Enterprise LTSC 2024 are distinct targets. Do not infer support from a Windows major version alone.
@@ -12,4 +12,4 @@
 - Use cargo fmt --all -- --check, cargo test --workspace and cargo clippy --workspace --all-targets -- -D warnings for this workspace. Windows adapter changes also need a Windows target check when available.
 - Do not monitor CI unless the user requests it.
 - Keep changes under Unreleased and do not bump package versions, create tags or publish releases for each task or conversation turn. Choose a version only at an explicitly authorized release checkpoint; follow docs/RELEASING.md.
-- DevEnv Studio is the product name and devenv-studio is the canonical package/command. Preserve intentional legacy CLI aliases, storage locations, bundle identity, schema fields, catalog IDs and authenticated history unless a separately reviewed migration requires changing them.
+- Topgrade is the product name. topgrade is the update CLI, topgrade-gui is the desktop launcher, and devenv-studio remains the automation interface. Preserve intentional legacy CLI aliases, storage locations, bundle identity, schema fields, catalog IDs and authenticated history unless a separately reviewed migration requires changing them.

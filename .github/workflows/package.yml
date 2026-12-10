@@ -24,10 +24,12 @@ jobs:
       - name: Upload desktop executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: devenv-studio-${{ runner.os }}-${{ runner.arch }}
+          name: Topgrade-GUI-${{ runner.os }}-${{ runner.arch }}
           if-no-files-found: error
           retention-days: 14
           path: |
+            target/release/topgrade-gui
+            target/release/topgrade-gui.exe
             target/release/devenv-studio
             target/release/devenv-studio.exe
             target/release/ltsc-studio

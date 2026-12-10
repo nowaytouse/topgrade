@@ -187,7 +187,7 @@ impl Studio {
 
     pub(super) fn migration_page(&mut self, ui: &mut egui::Ui) {
         ui.heading(tx("迁移与映射", "Migration and mapping"));
-        ui.label(tx("导入 WinGet 导出清单、DevEnv Studio 的 Mac/Windows 备份，或旧 SetupProfile/Mac 清单。先分析，再勾选要加入 Windows 方案的项目；原文件保持不变。", "Import a WinGet export, a DevEnv Studio Mac/Windows backup, or a legacy SetupProfile/Mac inventory. Analyze first, then select items for a Windows plan; the source file stays unchanged."));
+        ui.label(tx("导入 WinGet 导出清单、Topgrade 的 Mac/Windows 备份，或旧 SetupProfile/Mac 清单。先分析，再勾选要加入 Windows 方案的项目；原文件保持不变。", "Import a WinGet export, a Topgrade Mac/Windows backup, or a legacy SetupProfile/Mac inventory. Analyze first, then select items for a Windows plan; the source file stays unchanged."));
         self.target_controls(ui);
         ui.strong(tx("1. 导入现成清单", "1. Import an existing inventory"));
         ui.label(

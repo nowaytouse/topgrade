@@ -31,9 +31,15 @@ fn fixture_child() {
         brew: root.join("bin/brew"),
         state: root.join("state/brew-headsync"),
         git_config_index: None,
+        rolling_z3_for_llvm: false,
     }
     .run()
-    .unwrap_or_else(|error| panic!("{error:#}"));
+    .unwrap_or_else(|error| {
+        if env::var_os("TEST_REQUIRE_NO_REPLAY").is_some() {
+            assert!(error.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
+        }
+        panic!("{error:#}");
+    });
 }
 
 #[test]
@@ -53,14 +59,8 @@ fn legacy_fixture_parity() {
         .output()
         .unwrap();
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert_eq!(
-        stdout.lines().filter(|line| line.starts_with("PASS ")).count(),
-        90,
-        "{stdout}\n{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
     assert!(
-        output.status.success(),
+        output.status.success() && stdout.lines().last() == Some("Native HEAD-sync suite passed"),
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );

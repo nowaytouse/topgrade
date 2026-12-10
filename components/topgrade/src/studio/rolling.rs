@@ -120,7 +120,10 @@ impl Status {
     }
 
     fn deferred(self) -> bool {
-        matches!(self, Self::PendingReview | Self::Skipped | Self::UpstreamMissing)
+        matches!(
+            self,
+            Self::PendingReview | Self::Discovered | Self::Skipped | Self::UpstreamMissing
+        )
     }
 
     fn label(self) -> &'static str {
@@ -166,6 +169,14 @@ impl Record<'_> {
     }
 }
 
+fn swift_dependencies_empty(manifest: &str) -> bool {
+    #[derive(Deserialize)]
+    struct Manifest {
+        dependencies: Vec<serde_json::Value>,
+    }
+    serde_json::from_str::<Manifest>(manifest).is_ok_and(|parsed| parsed.dependencies.is_empty())
+}
+
 fn execute(surface: &Surface, log: &mut File) -> Result<(Status, Vec<String>)> {
     match &surface.action {
         Action::Commands(commands) => {
@@ -175,6 +186,15 @@ fn execute(surface: &Surface, log: &mut File) -> Result<(Status, Vec<String>)> {
                 let Some(executable) = process::find_tool(&args[0])? else {
                     return Ok((Status::Skipped, vec![format!("missing command: {}", args[0])]));
                 };
+                if surface.name == "SwiftPM" && !super::exists(&surface.root.join("Package.resolved"))? {
+                    let mut inspect = process::command(&executable, &surface.root);
+                    inspect.args(["package", "dump-package"]);
+                    let manifest = process::capture(inspect, process::QUERY_TIMEOUT)?;
+                    if manifest.status.success() && swift_dependencies_empty(&manifest.stdout) {
+                        writeln!(log, "SwiftPM manifest declares no package dependencies")?;
+                        continue;
+                    }
+                }
                 let _cargo = if args[0] == "cargo" {
                     Some(
                         CARGO_LOCK
@@ -434,10 +454,13 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
         }
     }
     println!("Rolling Project Dependencies evidence: {}", run.display());
-    ensure!(
-        verified && !crate::ctrlc::interrupted(),
-        "One or more rolling dependency updates did not complete"
-    );
+    if !verified || crate::ctrlc::interrupted() {
+        return Err(crate::error::NoAutomaticRetry(format!(
+            "Rolling dependency updates did not complete. Review the first run at {} before retrying.",
+            run.display()
+        ))
+        .into());
+    }
     if !deferred.is_empty() {
         let total: usize = deferred.iter().map(|(_, count)| count).sum();
         let projects = deferred
@@ -457,6 +480,27 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn discovery_needing_review_counts_as_deferred_and_allows_other_surfaces_to_run() {
+        assert!(Status::Discovered.deferred());
+        assert!(!Status::Discovered.failed());
+    }
+
+    #[test]
+    fn swift_manifest_must_confirm_an_empty_dependency_graph() {
+        assert!(swift_dependencies_empty(
+            r#"{"dependencies":[],"targets":[{"type":"binary"}]}"#
+        ));
+        for manifest in [
+            "",
+            "{}",
+            r#"{"dependencies":null}"#,
+            r#"{"dependencies":[{"fileSystem":[]}]}"#,
+        ] {
+            assert!(!swift_dependencies_empty(manifest));
+        }
+    }
 
     #[test]
     fn subprocess_failure_retains_auditable_before_and_after_state() -> Result<()> {

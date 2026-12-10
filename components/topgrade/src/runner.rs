@@ -9,7 +9,7 @@ use crate::ctrlc;
 use crate::error::{DryRun, MissingSudo, NoAutomaticRetry, PartialStep, SkipStep};
 use crate::execution_context::ExecutionContext;
 use crate::step::Step;
-use crate::terminal::{ShouldRetry, print_error, print_warning, should_retry};
+use crate::terminal::{ShouldRetry, Status, print_error, print_warning, report_status, should_retry};
 
 pub enum StepResult {
     Success,
@@ -87,6 +87,7 @@ impl<'a> Runner<'a> {
 
         let key: Cow<'a, str> = key.into();
         debug!("Step {:?}", key);
+        report_status(Status::Working, Some(t!("Running step {step_name}", step_name = key)));
 
         // alter the `func` to put it in a span
         let func = || {
@@ -97,7 +98,7 @@ impl<'a> Runner<'a> {
         };
 
         // Total max attempts = 1 (initial) + auto_retry count
-        let max_attempts = self.ctx.config().auto_retry().saturating_add(1);
+        let max_attempts = self.ctx.config().auto_retry(step, &key).saturating_add(1);
 
         let mut attempt = 1;
 
@@ -112,7 +113,7 @@ impl<'a> Runner<'a> {
                     break;
                 }
                 Err(e) if e.downcast_ref::<PartialStep>().is_some() => {
-                    self.push_result(key, StepResult::Partial(e.to_string()));
+                    self.push_result(key, StepResult::Partial(format!("{e:#}")));
                     break;
                 }
                 Err(e) if e.downcast_ref::<MissingSudo>().is_some() => {
@@ -200,7 +201,7 @@ impl<'a> Runner<'a> {
         let outcome = match result {
             Ok(()) => self.completed(),
             Err(error) if error.downcast_ref::<DryRun>().is_some() => StepResult::DryRun,
-            Err(error) if error.downcast_ref::<PartialStep>().is_some() => StepResult::Partial(error.to_string()),
+            Err(error) if error.downcast_ref::<PartialStep>().is_some() => StepResult::Partial(format!("{error:#}")),
             Err(error) if error.downcast_ref::<SkipStep>().is_some() => StepResult::Skipped(error.to_string()),
             Err(error) if error.downcast_ref::<MissingSudo>().is_some() => StepResult::SkippedMissingSudo,
             Err(error) => {

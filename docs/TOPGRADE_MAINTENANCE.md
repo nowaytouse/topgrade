@@ -13,9 +13,11 @@ Scoop 使用现有 PowerShell 入口并显式传播子脚本退出码。更新�
 
 WinGet 在升级后导出来源清单，并逐个核对默认参与搜索的来源，逐一检查所有适用来源，来源错误优先于剩余候选导致的部分完成。显式来源、用户的版本限制及未知版本包继续遵守 WinGet 原有范围；剩余候选报告未完成。该核验不等于覆盖未纳入 WinGet 的软件。
 
-WSL 原生更新遇到不随界面语言变化的 HTTP 403／429 错误码时，可通过 WinGet 社区源的精确 `Microsoft.WSL` 稳定包更新或确认无适用更新。其他安装错误继续失败，预发布配置不会改走稳定渠道；备用升级返回成功后还会核对该包的剩余候选。GitHub 的匿名请求限额可能自行恢复，不把一次重试成功当作已永久消除限流。
+WSL 原生更新遇到不随界面语言变化的 HTTP 403／429 错误码时，可通过 WinGet 社区源的精确 `Microsoft.WSL` 稳定包更新或确认无适用更新。其他安装错误继续失败，预发布配置不会改走稳定渠道；备用升级结束后先核对精确包标识和已安装版本，再检查剩余候选。缺少安装记录时报告部分完成。GitHub 的匿名请求限额可能自行恢复，不把一次重试成功当作已永久消除限流。
 
 GitHub CLI 技能更新先读取原生 JSON 跟踪状态；未 pin 且缺少来源的副本及原生警告会报告未完成，即使原命令最后输出已是最新并返回 0。没有符合条件的 GitHub 跟踪项时，直接返回盘点结果。其他安装器管理的副本保留原有文件和元数据。自定义更新器与 macOS 原生验证器保持各自的责任范围。
+
+Windows 的 .NET daily SDK 和 dotnetup preview 由内置 Rust 步骤更新。旧配置中的标准启动命令会自动转入内置步骤。[Windows 配置与部署](../components/topgrade/profiles/windows/README.md)
 
 ## Windows ClamAV 病毒库更新
 
@@ -25,7 +27,7 @@ GitHub CLI 技能更新先读取原生 JSON 跟踪状态；未 pin 且缺少来�
 
 ## macOS Topgrade
 
-当前组件已同步上游 [v17.17.0](https://github.com/topgrade-rs/topgrade/releases/tag/v17.17.0)，提交 `e8fbc3b95dbf58ef62788503f265b600ac84522c`。新增 Lerd、CrowdSec Hub 和 Linux DMS 插件更新，并跳过已删除项目的 Claude Code 插件。Studio 的 macOS 受管步骤和本机 profile 随组件继续维护。滚动依赖维护会跳过有未提交改动的工作区。
+当前组件基于官方 [v18.0.0](https://github.com/topgrade-rs/topgrade/releases/tag/v18.0.0)，并同步了官方 main 至提交 `2ef9e08dfcad7d3fcd233581b7c79b3ef01310e3`。终端和 GUI 共用此组件。指定 `--only` 会覆盖配置中的 `misc.only`。旧参数 `--no-retry`、`--skip-notify`、`--no-self-update` 分别迁移到 `--no-ask-retry`、`--notify-end never`、`--disable self_update`。配置里的路径支持环境变量；字面量美元符号写作 `$$`。
 
 `Project Source Indexes` 使用 Repomix 和 LeanCTX 为 `~/Downloads/GitHub` 下的 Git 项目更新私有索引。直接运行 `~/.local/bin/topgrade-project-indexes.py /path/to/checkout` 可单独刷新项目。索引只读取已提交的普通源码文件，先排除私有目录、再执行秘密扫描，最终仅保存相对路径和 token 计数。`${XDG_STATE_HOME:-$HOME/.local/state}/project-indexes/<checkout-name>/latest.json` 记录完整提交、工具版本、UTC 生成时间及检出目录的摘要。刷新时会将过时的已知索引移入 `history/`，将格式、路径或内容边界校验失败的普通私有索引移入 `quarantine/`。原文件保留以备核对。生成失败会报告错误，此时没有已核验的新索引，历史文件仍可查阅。
 
@@ -41,7 +43,7 @@ GitHub CLI 技能更新先读取原生 JSON 跟踪状态；未 pin 且缺少来�
 
 Homebrew 的 `llvm` 仅用于兼容已安装配方。Homebrew Rust 可能在动态链接表中写入该配方的绝对路径和精确 LLVM ABI。应先迁移依赖，再让 Homebrew 自己验证并移除旧提供者。兼容依赖仍存在时，只接受已安装 ABI 系列的官方瓶装，验证 LLVM 和 Homebrew Rust 后才切换 pin。构建和审核中途发现配方、版本或链接变化时停止并保留原 keg。
 
-首次构建 LLVM HEAD 时，Studio 使用私有 Git 缓存。首次下载只获取官方 main 的提交历史和当前提交的文件，完整提交匹配后才写入缓存。后续构建会复用缓存，Homebrew 仍会在安装前核验实际取到的完整提交。
+首次构建 LLVM HEAD 时，Studio 使用私有 Git 缓存，核验完整提交后才发布缓存。后续构建复用缓存。自动更新期间官方 main 前进时，Studio 允许调整一次目标：重新查询官方 main，确认下载的提交正是该分支当前指向的提交，且包含计划中的提交，再用它核对 Homebrew 构建目录、写入事务记录并核验安装收据。手动审批始终绑定计划中的提交。复核失败会在安装前停止，并在摘要中说明原因。
 
 普通 `topgrade -y` 默认跟进已安装的滚动 LLVM。有现存 Homebrew 兼容依赖时，HEAD-sync 在升级其余配方前核验并在同 ABI 系列内推进兼容瓶装。兼容 keg、`opt` 和 pin 均已清理且 Homebrew 报告依赖完整时，就只处理滚动 LLVM。配方预检如果要求隐式安装或升级 LLVM，会在写入前停止。更新中断时保留对应事务记录，供检查原 `opt` 和 pin。
 
@@ -66,16 +68,16 @@ Studio 使用绝对路径启动独立的 Topgrade。审核绑定二进制、受�
 | Homebrew HEAD-sync | Rust 跟进滚动 LLVM，保护现存的 Homebrew ABI 兼容依赖，并核验配对完整 SHA 和事务恢复 | 终端入口 |
 | SQLite CLI、Python 3.15 SQLite | Rust 共享源码版本与更新锁，保留事务和运行时验证 | 终端入口 |
 | Gradle Nightly | Rust 核对下载和安全解包，验证运行时后切换启动器 | 终端入口 |
-| Krita Next、BetterDisplay、TourBox Beta、Xcode Beta 安装 | Rust 核对来源、包身份和安装回读，保留备份或厂商安装机制 | 终端入口 |
+| Krita Next、BetterDisplay、TourBox Beta、Xcode Beta 安装 | Rust 核对来源、包身份和安装回读；Krita 通过校验后清理本次暂存，其他应用沿用各自安装机制 | 终端入口 |
 | 项目滚动依赖 | Rust 识别项目和依赖面，写入变更前备份与历史，执行受管工具并验证结果 | 终端入口 |
 | NPX、设计包和 Cursor 覆盖检查 | Rust 管理归属、镜像、锁和可恢复激活，使用已固定版本的 NPX 更新工具 | 终端入口 |
 | npm 捆绑依赖安全 | Rust 验证两份包目录、公告范围及交换事务 | 终端入口 |
 
 旧的 Shell 和 Python 文件随 profile 保留，供兼容入口和回退使用。受管 Topgrade 流程使用 Rust 任务，按需调用 Homebrew、GitHub CLI、npm、Gradle 和厂商安装工具。Python 3.15 SQLite 的 ABI 验证继续通过目标解释器执行。
 
-NPX 清理已确认退役的 `discovering-gcp-data-assets`。核对旧锁记录、本地内容、官方 `main` 中原目录已移除及后继 `discover-assets` 存在后，删除原技能、受管链接及对应锁条目。清理中断后可重试，其他来源与手动副本保留。来源暂时不可用、路径缺失或歧义时，跳过该来源并报告警告，继续检查其他来源。锁完整性、安装和写入失败仍会报错。 [官方添加记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/5422f53e4333fe7f6f382be9689a1369dd8198fe) · [官方退役记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/68924f89e78bc79c04c730eaba1dc8539529865f)
+NPX 清理已确认退役的 `discovering-gcp-data-assets`。核对旧锁记录、本地内容、官方 `main` 中原目录已移除及后继 `discover-assets` 存在后，删除原技能、受管链接及对应锁条目。清理中断后可重试，其他来源与手动副本保留。macOS 受管配置将全局技能更新注册为常规 `Skills` 步骤，可用 `topgrade -y --only skills` 单独运行。来源更新延期时会列入汇总；安装或完整性核验出错时该步骤报失败，其他独立步骤仍会执行。 [官方添加记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/5422f53e4333fe7f6f382be9689a1369dd8198fe) · [官方退役记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/68924f89e78bc79c04c730eaba1dc8539529865f)
 
-Krita Next 跟随 KDE 官方 `master/macos-universal` 滚动渠道。目录中最新发布的合格构建可以跨版本系列更新，Qt 5、Krita Plus 和稳定版使用独立渠道。同一应用版本的新 Git 提交仍会更新；同 Git SHA 的包若官方发布时间严格晚于收据中的安装时间，也作为重新打包候选核验，缺少或无效时间不推断为更新。候选与复制后的应用必须同时具有一致的 QtCore、QtGui 完整 `CFBundleVersion`，最低为 6.11.3。只有主、次版本号的元数据不能用于准入。没有较新构建证据且已装 Qt 不符合下限时，报告 `BLOCKED_INCOMPATIBLE_QT` 并返回失败；未来的新兼容候选仍可替换旧 Qt 构建。现有发布者、Git 祖先关系、禁止降级、锁、安装收据与交换恢复校验继续生效；成功安装的收据记录 `channel` 和 `qt_version`。兼容 Python 入口使用同一渠道与 Qt 准入规则。
+Krita Next 跟随 KDE 官方 `master/macos-universal` 滚动渠道。目录中最新发布的合格构建可以跨版本系列更新，Qt 5、Krita Plus 和稳定版使用独立渠道。同一应用版本的新 Git 提交仍会更新；同 Git SHA 的包若官方发布时间严格晚于收据中的安装时间，也作为重新打包候选核验，缺少或无效时间不推断为更新。候选与复制后的应用必须同时具有一致的 QtCore、QtGui 完整 `CFBundleVersion`，最低为 6.11.3。只有主、次版本号的元数据不能用于准入。没有较新构建证据且已装 Qt 不符合下限时，报告 `BLOCKED_INCOMPATIBLE_QT` 并返回失败；未来的新兼容候选仍可替换旧 Qt 构建。现有发布者、Git 祖先关系、禁止降级、锁、安装收据与交换恢复校验继续生效；成功安装的收据记录 `channel` 和 `qt_version`。原生更新器核对应用和收据后删除本次的旧应用。清理中断后，下次运行会按事务记录继续；遇到被替换的目录或应用则保留现场并报错。兼容 Python 入口使用同一渠道与 Qt 准入规则。
 
 GitHub CLI 对 Gemini 中已核对的旧版 `discovering-gcp-data-assets` 单独迁移。先验证官方 `discover-assets` 候选，再切换并归档旧文件。有待更新的 GitHub 技能时，先用独立临时目录复现已安装版本，再核验并原子替换候选。替换后保留上一份目录。共享 NPX 锁逐字节保留。存在本地修改或无法复现旧版的技能报告延期。
 
@@ -89,6 +91,19 @@ Homebrew 公式步骤先刷新目录，再扫描并升级过期公式。所有 t
 
 tap 负责构建配方和自定义参数。已经按 HEAD 安装的 `nyamiiko/tools/libavif` 由公式中的官方 Git `main` 和 Topgrade 的 `--fetch-HEAD` 跟踪。只有上游改动触及构建要求、依赖版本、自定义参数或验证时，才需要更新这份公式。
 
+### 滚动更新的故障复盘与验收
+
+LLVM 和 ExifTool 曾在计划阶段与编译阶段看到不同的 HEAD。另一次升级改变了 llhttp 的动态库版本，下一步使用的 Homebrew Cargo 随即无法启动。Zsh 的并行安装失败后，旧 keg 仍在磁盘上，公共命令却已消失。这些故障横跨两条命令，单独测试某个构建或只看最后的退出码都容易漏掉。
+
+| 阶段 | 更新器要验证的事实 |
+| --- | --- |
+| 计划 | 精确同步的工具使用已取得的源码提交。Homebrew 普通 HEAD 升级先刷新选中源码；拆批时先排查整批已知风险，每次写入前用该批实际参数和环境再预演。发现受保护的 LLVM 将被隐式改动时停止。 |
+| 安装与恢复 | 普通公式升级在第一次写入前记录本批原来通过 Homebrew 链接的配方、版本及其实际提供的 `bin`、`sbin` 命令。无论 brew 成败，都回读这些配方的活动目录、链接记录、滚动渠道和仍随包提供的命令。两种错误同时发生时展示两者。 |
+| 下次启动 | `brew-headsync/formula-links-pending.json` 仅存待核验的入口。进程中断后，先恢复已有事务及 LLVM pin，再核对这些入口。若只是公开命令链接消失，确认来源、渠道、活动 keg 和可执行文件均匹配后自动补回。核对成功就删除记录。遇到占位文件、链接冲突或归属不明时列出路径并保留现场。 |
+| 汇总与重试 | 未完成的包和待审核项目报告部分完成。Scoop 与 WinGet 的源刷新仍可按配置重试；一旦调用批量安装，后续安装、状态读取或清理失败，外层均保留首轮错误。其他独立步骤可以继续。 |
+
+新增滚动渠道时，用合成配方或模拟包管理器测试两种跨步骤变化：预演后依赖变化，和工具宣称已安装但用户入口丢失。再测试部分写入后出错、中断后再次启动，以及上游合法撤下旧命令。macOS 的 `Check` 工作流通过 `cargo test -p topgrade legacy_fixture_parity -- --ignored` 运行实际 Rust 更新流程，同时保留旧入口的用例。
+
 摘要会显示模拟执行和后置命令的结果。显式配置或其引用无法读取或解析时，Topgrade 会在更新前停止。
 
 ## 本机构建与切换
@@ -97,13 +112,15 @@ Studio 桌面端与 Topgrade 引擎共用一个 Cargo 工作区、锁文件和 C
 
 从旧结构首次升级时，先在本仓库构建新版 `devenv-studio`，再使用该版本运行 `topgrade-engine update`。旧版安装器只会导出旧的独立引擎目录，无法读取共用锁文件。
 
-更新器读取 Studio checkout 已配置的跟踪分支。工作区干净且能快进时，使用 Rust nightly 校验并构建实际跟踪的 HEAD。通过验证的候选文件与默认入口位于同一文件系统，最后一次重命名会将候选启用为 `~/.local/bin/topgrade` 普通文件。构建产物和验证目录只用于本次更新，引擎身份和摘要保存在当前文件的扩展属性中。
+更新器读取 Studio checkout 已配置的跟踪分支。工作区干净且能快进时，更新器从跟踪的提交导出完整源码，在临时目录使用 Rust nightly 校验和构建。新增工作区模块和编译所需的数据文件会随提交一起导出。通过验证的候选文件与默认入口位于同一文件系统，最后一次重命名会将候选启用为 `~/.local/bin/topgrade` 普通文件。构建产物和验证目录只用于本次更新，引擎身份和摘要保存在当前文件的扩展属性中。
 
 ```sh
 devenv-studio topgrade-engine plan /absolute/studio-checkout
 devenv-studio topgrade-engine update /absolute/studio-checkout
 devenv-studio topgrade-engine verify-current /absolute/studio-checkout
 ```
+
+Studio 更新中心和 Topgrade 引擎共同使用 `studio-maintenance-protocol` 定义的维护请求、步骤标识和工具清单。引擎会核对请求中的运行编号与实际证据目录名称；平台适配器继续负责授权和执行。
 
 已部署的 `~/.local/bin/topgrade-rustup-headsync update /absolute/studio-checkout` 调用同一个更新入口。它需要 `~/.local/bin/devenv-studio` 可执行。profile 仍按已记录的前镜像和原子文件替换流程部署。更新器识别现有的默认符号链接和普通文件，保留配置与现有事务记录。
 
@@ -112,6 +129,8 @@ devenv-studio topgrade-engine verify-current /absolute/studio-checkout
 `topgrade-engine check-upstream /absolute/studio-checkout` 从该 checkout 当前提交读取 `topgrade-upstream.json`，通过 HTTPS 查询 Topgrade 官方 Git 标签，按版本号比较稳定版。输出记录 Studio 提交、已审核的标签对象和提交、当前最高稳定标签及检查时间。新版本显示 `new_release`。已审核标签被移动或消失时显示 `pin_changed` 或 `pin_missing`。普通版本检查只读 Git 引用，无需 GitHub 凭据。
 
 发现官方新版本后，在隔离工作树导入并审核组件源码、共用 Cargo 锁文件及本机 profile，然后在同一 Studio 提交更新上游 pin。合入 Studio 跟踪分支后，常规滚动更新器会从新的项目 HEAD 构建。
+
+不要直接用 Topgrade 官方独立构建替换 Studio 引擎。Studio 的 Windows profile 配置包含 `dotnet_daily`、`dotnetup_preview` 和 `profile_steps` 等扩展；独立构建不识别这些字段，会报错并继续以默认配置运行，导致配置的步骤未生效。升级官方源码时，应先将其合入 Studio 组件，再从同一 Studio 工作区构建和部署；切换前用 `topgrade --only dotnet_daily --dry-run` 验证本机配置可解析。
 
 需要每日自动检查时，可自行启用只读 LaunchAgent。请从你信任且长期保留的 Studio 二进制生成文件，将示例中的两条绝对路径换成本机实际位置：
 
@@ -131,7 +150,7 @@ HEAD-sync 在刷新目录前检查所有 tap。未解决的 Git 冲突会在构�
 
 ggml 和 llama.cpp 仍同步到同一个完整 HEAD 提交。匹配后检查已安装依赖方的实际动态库路径，只重建仍引用旧 ABI 的包。重建前备份受影响的 keg，失败时恢复。对官方稳定版 Whisper 1.9.5 和 llama 1.x 的已知 CMake 兼容问题，暂时调整公式中的版本匹配，保留上游源码和原有命令集，随后恢复官方公式。没有待升级公式时也执行最终链接审计，坏链接会使步骤失败。
 
-JPEG XL 待升级时，HEAD-sync 先单独处理这组配方。它从 Homebrew 已安装的依赖图出发，检查 keg 的实际动态库引用来识别需要重建的依赖方，保留原 tap、HEAD 或稳定渠道及构建选项。开始写入前保存可核验的旧 keg，并将重建所需的依赖升级目标一并记入事务日志。Homebrew 每次实际写入依赖前都要确认目标符合计划，并持久记录该次写入。构建或验收失败时恢复原安装，异常中断后的下一次 HEAD-sync 先恢复该事务。只有新链接和运行验证通过后才移出旧 JPEG XL keg，再重新检查全机链接，以捕获依赖图以外的损坏。其余配方随后重新枚举并升级。即使 JPEG XL 本身已是当前版本，HEAD-sync 也会检查已安装依赖方。若瓶装配方仍引用旧 ABI，只重建受影响的依赖方，保留当前 JPEG XL；构建或核验失败时按清单恢复。
+JPEG XL 待升级时，HEAD-sync 先单独处理这组配方。它从 Homebrew 已安装的依赖图出发，检查 keg 的实际动态库引用来识别需要重建的依赖方，保留原 tap、HEAD 或稳定渠道及构建选项。开始写入前保存可核验的旧 keg，并将重建所需的依赖升级目标一并记入事务日志。Homebrew 每次实际写入依赖前都要确认目标符合计划，并持久记录该次写入。构建或验收失败时恢复原安装，异常中断后的下一次 HEAD-sync 先恢复该事务。只有新链接和运行验证通过后才移出旧 JPEG XL keg，并在提交前检查事务所涉及的软件包。其余配方重新枚举并升级后，再检查全机链接，以捕获依赖图以外的损坏。即使 JPEG XL 本身已是当前版本，HEAD-sync 也会检查已安装依赖方。若瓶装配方仍引用旧 ABI，只重建受影响的依赖方，保留当前 JPEG XL；构建或核验失败时按清单恢复。
 
 Mac App Store 已报告安装成功后，若精确核验暂时找不到本轮刚更新的应用 ID，最多等待 15 秒并复查。网络、授权、其他应用 ID 或无法验证的结果继续返回失败。
 
