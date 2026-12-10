@@ -4,7 +4,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
-use std::thread::JoinHandle;
 use std::time::Duration;
 
 use eframe::egui::{self, Color32, RichText, Stroke, Vec2};
@@ -230,13 +229,7 @@ enum Dialog {
     Restore(PathBuf),
 }
 
-struct Worker {
-    cancel: Arc<AtomicBool>,
-    receiver: mpsc::Receiver<Result<WorkerResult, String>>,
-    events: Option<mpsc::Receiver<studio_deployment::DeploymentEvent>>,
-    thread: Option<JoinHandle<()>>,
-    label: &'static str,
-}
+type Worker = crate::worker::Worker<WorkerResult, studio_deployment::DeploymentEvent>;
 
 enum WorkerResult {
     Compatibility(studio_legacy::Report),
@@ -964,21 +957,7 @@ impl Studio {
     where
         F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult> + Send + 'static,
     {
-        let cancel = Arc::new(AtomicBool::new(false));
-        let worker_cancel = Arc::clone(&cancel);
-        let (sender, receiver) = mpsc::channel();
-        let thread = std::thread::spawn(move || {
-            let result = operation(worker_cancel).map_err(|error| format!("{error:#}"));
-            // A closed UI receiver does not change the durable operation's result.
-            let _ = sender.send(result);
-        });
-        self.worker = Some(Worker {
-            cancel,
-            receiver,
-            events: None,
-            thread: Some(thread),
-            label,
-        });
+        self.worker = Some(Worker::spawn(label, operation));
         self.notice = None;
         self.last_event = None;
     }

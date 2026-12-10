@@ -7,6 +7,7 @@ mod prefs;
 mod solutions;
 mod topgrade_cli;
 mod topgrade_engine;
+mod worker;
 mod workspace_io;
 
 use anyhow::{Context, Result, bail};
