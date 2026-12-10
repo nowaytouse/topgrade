@@ -4,9 +4,9 @@ description = "Upgrade all the things"
 categories = ["command-line-utilities"]
 keywords = ["upgrade", "update"]
 license = "GPL-3.0-or-later"
-repository = "https://github.com/nowaytouse/devenv-studio/tree/main/components/topgrade"
+repository = "https://github.com/nowaytouse/topgrade/tree/main/components/topgrade"
 rust-version.workspace = true
-version = "17.17.0"
+version = "18.0.0"
 exclude = ["doc/screenshot.gif"]
 edition = "2024"
 
@@ -44,16 +44,13 @@ wildmatch = "2.7.0"
 rust-i18n = "4.2.4"
 sys-locale = "0.3.2"
 sysinfo = { version = "0.40.1", default-features = false, features = ["system"] }
-jetbrains-toolbox-updater = "6.0.1"
+jetbrains-toolbox-updater = "7.0.0"
 indexmap = { version = "2.14.2", features = ["serde"] }
 serde_json = "1.0.154"
 itertools = "0.15.0"
 clap-cargo = "0.19.0"
 edit = "0.1.5"
 base64 = "0.23.1"
-
-# Temporary transitive dependency pins
-rust-i18n-support = "=4.2.4"
 
 [build-dependencies]
 parse-changelog = { version = "0.6.17", default-features = false }

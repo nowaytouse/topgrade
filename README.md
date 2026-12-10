@@ -22,7 +22,7 @@ Topgrade 现在是唯一维护入口。`LTSC_Tools_Backup` 的配置、映射、
 
 macOS 与 Windows 上，Topgrade 图形界面默认进入更新中心，导航分为跨平台环境、Windows 配置、执行记录与应用设置。
 
-项目现名 **Topgrade**，仓库为 [nowaytouse/devenv-studio](https://github.com/nowaytouse/devenv-studio)，终端滚动更新命令为 `topgrade`，桌面入口为 `topgrade-gui`。`devenv-studio` 和 `ltsc-studio` 保留现有命令接口。
+项目现名 **Topgrade**，仓库为 [nowaytouse/topgrade](https://github.com/nowaytouse/topgrade)，终端滚动更新命令为 `topgrade`，桌面入口为 `topgrade-gui`。`devenv-studio` 和 `ltsc-studio` 保留现有命令接口。
 
 偏好、网络方案与恢复历史继续读取原有 `LTSC Studio` 应用数据目录，bundle identity `io.github.nowaytouse.ltsc-studio`、档案格式和认证标识保持稳定。它们是兼容性契约，保留旧名称不影响界面使用新品牌。
 

@@ -1031,7 +1031,7 @@ fn terminal_preview(id: &str) -> Option<String> {
         return None;
     }
     Some(format!(
-        "{} --dry-run --no-self-update --no-tmux --show-skipped --only {id}",
+        "{} --dry-run --no-tmux --show-skipped --only {id}",
         maintenance::TERMINAL_COMMAND
     ))
 }
@@ -1136,7 +1136,7 @@ fn terminal_catalog(
 fn copy_profile_preview(ui: &mut egui::Ui, name: &str, label: &str, busy: bool) {
     if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
         ui.ctx().copy_text(format!(
-            "{} --dry-run --no-self-update --no-tmux --show-skipped --only custom_commands --custom-commands '{name}'",
+            "{} --dry-run --no-tmux --show-skipped --only custom_commands --custom-commands '{name}'",
             maintenance::TERMINAL_COMMAND
         ));
     }

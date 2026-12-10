@@ -1,6 +1,6 @@
 # 版本与发布
 
-Topgrade 覆盖 macOS 与 Windows 开发环境备份、配置、网络方案和重部署；Windows LTSC 系统设置是其中一个独立区域。桌面入口使用 `topgrade-gui`，自动化入口保留 `devenv-studio`，仓库为 [nowaytouse/devenv-studio](https://github.com/nowaytouse/devenv-studio)。
+Topgrade 覆盖 macOS 与 Windows 开发环境备份、配置、网络方案和重部署；Windows LTSC 系统设置是其中一个独立区域。桌面入口使用 `topgrade-gui`，自动化入口保留 `devenv-studio`，仓库为 [nowaytouse/topgrade](https://github.com/nowaytouse/topgrade)。
 
 ## 当前开发基线
 

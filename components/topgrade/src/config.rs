@@ -432,9 +432,6 @@ pub struct Misc {
     #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
     no_auto_retry_commands: Option<Vec<String>>,
 
-    /// TODO: Remove this in favor of ask_retry = false
-    no_retry: Option<bool>,
-
     show_skipped: Option<bool>,
 
     run_in_tmux: Option<bool>,
@@ -445,17 +442,12 @@ pub struct Misc {
 
     notify_each_step: Option<bool>,
 
-    /// Deprecated: use `notify_end = "never"` instead
-    skip_notify: Option<bool>,
-
     notify_end: Option<NotifyEnd>,
 
     bashit_branch: Option<String>,
 
     #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
     only: Option<Vec<Step>>,
-
-    no_self_update: Option<bool>,
 
     log_filters: Option<Vec<String>>,
 
@@ -847,7 +839,7 @@ impl ConfigFile {
                 // Parses the [include] section present in the slice
                 if let Some(ref paths) = includes.paths {
                     for include in paths.iter().rev() {
-                        let include_path = shellexpand::tilde::<&str>(&include.as_ref()).into_owned();
+                        let include_path = shellexpand::full::<&str>(&include.as_ref())?.into_owned();
                         let include_path = PathBuf::from(include_path);
                         let include_contents = fs::read_to_string(&include_path)
                             .wrap_err_with(|| format!("Unable to read {}", include_path.display()))?;
@@ -924,10 +916,6 @@ pub struct CommandLineArgs {
     #[arg(short = 'r', long = "run-type", value_enum, default_value_t)]
     run_type: RunType,
 
-    /// Do not ask to retry failed steps (same as --no-ask-retry, kept for legacy compatibility)
-    #[arg(long = "no-retry", hide = true)]
-    no_retry: bool,
-
     /// Do not ask what to do after a step fails
     #[arg(long = "no-ask-retry")]
     no_ask_retry: bool,
@@ -969,10 +957,6 @@ pub struct CommandLineArgs {
     /// Prompt for a key before exiting
     #[arg(short = 'k', long = "keep")]
     keep_at_end: bool,
-
-    /// Skip sending a notification at the end of a run (deprecated: use --notify-end never)
-    #[arg(long = "skip-notify", hide = true)]
-    skip_notify: bool,
 
     /// When to send a notification at the end of a run
     #[arg(long = "notify-end", value_enum, default_value_t)]
@@ -1029,10 +1013,6 @@ pub struct CommandLineArgs {
     /// Print roff manpage and exit
     #[arg(long)]
     pub gen_manpage: bool,
-
-    /// Don't update Topgrade
-    #[arg(long = "no-self-update")]
-    pub no_self_update: bool,
 }
 
 fn env_args_parser(arg: &str) -> Result<(String, String)> {
@@ -1234,24 +1214,22 @@ impl Config {
     }
 
     fn allowed_steps(opt: &CommandLineArgs, config_file: &ConfigFile) -> Vec<Step> {
-        let mut enabled_steps = opt.only.clone();
-        if enabled_steps.is_empty()
-            && let Some(misc) = config_file.misc.as_ref()
-            && let Some(only) = misc.only.as_ref()
-        {
-            enabled_steps.extend(only);
-        }
-
         let step_is_deprecated = |x| DEPRECATED_STEPS.contains(&x);
 
-        // If neither of those contain anything
-        if enabled_steps.is_empty() {
-            // All steps are enabled
-            enabled_steps.extend(Step::iter());
-            // Handle deprecated steps. Disable automatically when not explicitly mentioned in the
-            // config, so that the warning doesn't print.
-            enabled_steps.retain(|x| !step_is_deprecated(*x));
-        }
+        // The --only flag has priority over the config file.
+        // If there aren't any only steps specified all steps must be ran.
+        // Deprecated steps are disabled when not explicitly mentioned in only.
+        let mut enabled_steps = (!opt.only.is_empty())
+            .then(|| opt.only.clone())
+            .or_else(|| {
+                config_file
+                    .misc
+                    .as_ref()
+                    .and_then(|m| m.only.as_ref())
+                    .filter(|v| !v.is_empty())
+                    .cloned()
+            })
+            .unwrap_or_else(|| Step::iter().filter(|x| !step_is_deprecated(*x)).collect());
 
         let mut disabled_steps: Vec<Step> = Vec::new();
         disabled_steps.extend(&opt.disable);
@@ -1307,17 +1285,6 @@ impl Config {
     #[cfg(windows)]
     pub(crate) fn dotnet_daily_check_only(&self) -> bool {
         self.opt.dotnet_daily_check_only
-    }
-
-    /// Tell whether we should run a self-update.
-    pub fn no_self_update(&self) -> bool {
-        self.opt.no_self_update
-            || self
-                .config_file
-                .misc
-                .as_ref()
-                .and_then(|misc| misc.no_self_update)
-                .unwrap_or(false)
     }
 
     /// Tell whether we should run in tmux.
@@ -1385,20 +1352,6 @@ impl Config {
     /// Determine whether to ask for retry after a step fails
     pub fn ask_retry(&self) -> bool {
         if self.opt.no_ask_retry {
-            return false;
-        }
-
-        if self.opt.no_retry {
-            return false;
-        }
-
-        if self
-            .config_file
-            .misc
-            .as_ref()
-            .and_then(|misc| misc.no_retry)
-            .unwrap_or(false)
-        {
             return false;
         }
 
@@ -1496,26 +1449,11 @@ impl Config {
 
     /// When to send a notification at the end of a run
     pub fn notify_end(&self) -> NotifyEnd {
-        let skip_notify = self
-            .config_file
-            .misc
-            .as_ref()
-            .and_then(|misc| misc.skip_notify)
-            .unwrap_or(self.opt.skip_notify);
-
-        let notify_end = self
-            .config_file
+        self.config_file
             .misc
             .as_ref()
             .and_then(|misc| misc.notify_end)
-            .unwrap_or(self.opt.notify_end);
-
-        // TODO: deprecate skip_notify
-        if skip_notify {
-            return NotifyEnd::Never;
-        }
-
-        notify_end
+            .unwrap_or(self.opt.notify_end)
     }
 
     /// Whether to set the terminal title

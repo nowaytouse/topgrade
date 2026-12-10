@@ -1,3 +1,3 @@
 #!/bin/sh
 # Existing callers use the same native update as the managed profile.
-exec "$HOME/.local/bin/topgrade" --no-self-update --no-tmux --only gcloud
+exec "$HOME/.local/bin/topgrade" --no-tmux --only gcloud

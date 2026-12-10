@@ -16,7 +16,7 @@ edition = "2024"
 rust-version = "1.100"
 license = "MIT"
 authors = ["nowaytouse"]
-repository = "https://github.com/nowaytouse/devenv-studio"
+repository = "https://github.com/nowaytouse/topgrade"
 
 [workspace.dependencies]
 anyhow = "1.0"

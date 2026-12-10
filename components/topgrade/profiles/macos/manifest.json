@@ -74,7 +74,7 @@
     {
       "source": "bin/topgrade-gcloud-verified",
       "destination": ".local/bin/topgrade-gcloud-verified",
-      "sha256": "a74b06ffe65bcb311a36dfc8644b39f58f6fdb8c78de38a29a6dff53d158aba6",
+      "sha256": "c5f0d7b57e0713ef65196236bd16d47541c9d1f14bc15b38d5eeffc1e506f5fb",
       "mode": 493,
       "adoptSha256": "37c0b0e084430c106b23164b9438550299d5fa96735ff2f61aee8e8fc8e057b9"
     },
