@@ -55,7 +55,8 @@ class Opencv < Formula
   depends_on "openjpeg"
   depends_on "openvino"
   depends_on "protobuf"
-  depends_on "python@3.14"
+  depends_on "python@3.14" => :optional
+  depends_on "python@3.15"
   depends_on "scnlib"
   depends_on "tbb"
   depends_on "tesseract"
@@ -138,7 +139,7 @@ class Opencv < Formula
       -DWITH_VTK=ON
       -DBUILD_opencv_python2=OFF
       -DBUILD_opencv_python3=ON
-      -DPYTHON3_EXECUTABLE=#{python3}
+      -DPYTHON3_EXECUTABLE=#{Formula["python@3.15"].opt_bin}/python3.15
     ]
 
     args += if OS.mac?
@@ -169,6 +170,15 @@ class Opencv < Formula
     inreplace "build_shared/modules/core/version_string.inc", "#{Superenv.shims_path}/", ""
     system "cmake", "--build", "build_shared"
     system "cmake", "--install", "build_shared"
+
+    if build.with? "python@3.14"
+      # Clear cached interpreter, headers, NumPy path and install directory.
+      system "cmake", "-U", "PYTHON*", "-U", "Python*", "-S", ".", "-B", "build_shared", *args,
+                      "-DPYTHON3_EXECUTABLE=#{Formula["python@3.14"].opt_bin}/python3.14", *std_cmake_args
+      inreplace "build_shared/modules/core/version_string.inc", "#{Superenv.shims_path}/", "", audit_result: false
+      system "cmake", "--build", "build_shared"
+      system "cmake", "--install", "build_shared"
+    end
 
     system "cmake", "-S", ".", "-B", "build_static", *args, *std_cmake_args, "-DBUILD_SHARED_LIBS=OFF"
     inreplace "build_static/modules/core/version_string.inc", "#{Superenv.shims_path}/", ""
@@ -207,11 +217,20 @@ class Opencv < Formula
     # The test below seems to time out on Intel macOS.
     return if OS.mac? && Hardware::CPU.intel?
 
-    output = shell_output("#{python3} -c 'import cv2; print(cv2.__version__)'")
-    if build.head?
-      assert_match(/^5\./, output.chomp)
-    else
-      assert_equal version.to_s, output.chomp
+    python_versions = ["3.15"]
+    python_versions << "3.14" if build.with? "python@3.14"
+    python_versions.each do |python_version|
+      python = Formula["python@#{python_version}"].opt_bin/"python#{python_version}"
+      ENV["PYTHONPATH"] = (lib/"python#{python_version}/site-packages").to_s
+      script = "import cv2, numpy as np; a = np.arange(12, dtype=np.uint8).reshape(2, 2, 3); " \
+               "ok, b = cv2.imencode(\".png\", a); " \
+               "assert ok and np.array_equal(a, cv2.imdecode(b, cv2.IMREAD_UNCHANGED)); print(cv2.__version__)"
+      output = shell_output("#{python} -c '#{script}'")
+      if build.head?
+        assert_match(/^5\./, output.chomp)
+      else
+        assert_equal version.to_s, output.chomp
+      end
     end
   end
 end
