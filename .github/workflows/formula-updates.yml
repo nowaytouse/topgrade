@@ -85,6 +85,11 @@ jobs:
           brew tap nyamiiko/headfixes "https://github.com/${GITHUB_REPOSITORY}.git"
           tap_path="$(brew --repository nyamiiko/headfixes)"
           test "$(git -C "$tap_path" rev-parse HEAD)" = "$GITHUB_SHA"
+          for path in "$tap_path"/Formula/*.rb; do
+            git -C "$tap_path" ls-files --error-unmatch "Formula/${path##*/}" >/dev/null
+            name=${path##*/}
+            brew trust --formula "nyamiiko/headfixes/${name%.rb}"
+          done
           echo "path=$tap_path" >> "$GITHUB_OUTPUT"
 
       - name: Test autobump dispatch

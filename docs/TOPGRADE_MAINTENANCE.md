@@ -27,6 +27,8 @@ Windows 的 .NET daily SDK 和 dotnetup preview 由内置 Rust 步骤更新。�
 
 ## macOS Topgrade
 
+从旧 DevEnv Studio 迁入公开 fork 时，更新器只接受已核验的最后一份安装收据（提交 `83e12253`、组件树 `1fd1b474`），并要求目标包含交接提交 `7c911563`。后续更新继续核对实际安装提交的祖先关系。收据与二进制校验和不符时，更新会在替换前停止。
+
 当前组件基于官方 [v18.0.0](https://github.com/topgrade-rs/topgrade/releases/tag/v18.0.0)，并同步了官方 main 至提交 `2ef9e08dfcad7d3fcd233581b7c79b3ef01310e3`。终端和 GUI 共用此组件。指定 `--only` 会覆盖配置中的 `misc.only`。旧参数 `--no-retry`、`--skip-notify`、`--no-self-update` 分别迁移到 `--no-ask-retry`、`--notify-end never`、`--disable self_update`。配置里的路径支持环境变量；字面量美元符号写作 `$$`。
 
 `Project Source Indexes` 使用 Repomix 和 LeanCTX 为 `~/Downloads/GitHub` 下的 Git 项目更新私有索引。直接运行 `~/.local/bin/topgrade-project-indexes.py /path/to/checkout` 可单独刷新项目。索引只读取已提交的普通源码文件，先排除私有目录、再执行秘密扫描，最终仅保存相对路径和 token 计数。`${XDG_STATE_HOME:-$HOME/.local/state}/project-indexes/<checkout-name>/latest.json` 记录完整提交、工具版本、UTC 生成时间及检出目录的摘要。刷新时会将过时的已知索引移入 `history/`，将格式、路径或内容边界校验失败的普通私有索引移入 `quarantine/`。原文件保留以备核对。生成失败会报告错误，此时没有已核验的新索引，历史文件仍可查阅。

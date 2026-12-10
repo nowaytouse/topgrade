@@ -64,6 +64,38 @@ fn assert_clean_install(home: &Path) -> Result<()> {
 }
 
 #[test]
+fn only_the_verified_last_studio_build_crosses_the_history_handover() -> Result<()> {
+    let home = test_home()?;
+    let stage = tempfile::tempdir()?;
+    let mut saved = candidate(
+        &stage.path().canonicalize()?,
+        &home.path().canonicalize()?,
+        OLD,
+        true,
+    )?
+    .receipt;
+    assert_eq!(required_ancestor(&saved)?, OLD);
+    saved.studio_commit = LAST_STUDIO_COMMIT.into();
+    assert!(required_ancestor(&saved).is_err());
+    saved.component_tree = LAST_STUDIO_COMPONENT.into();
+    assert_eq!(required_ancestor(&saved)?, FORK_HANDOVER);
+    saved.studio_commit = NEW.into();
+    assert_eq!(required_ancestor(&saved)?, NEW);
+    Ok(())
+}
+
+#[test]
+fn a_damaged_receipted_installation_cannot_be_adopted_as_unmanaged() -> Result<()> {
+    let fixture = test_home()?;
+    let home = fixture.path().canonicalize()?;
+    install_rolling(&home, OLD, OLD, |stage| candidate(stage, &home, OLD, true))?;
+    let binary = home.join(".local/bin/topgrade");
+    fs::write(&binary, b"damaged")?;
+    assert!(active_receipt(&binary, home.metadata()?.uid()).is_err());
+    Ok(())
+}
+
+#[test]
 fn first_install_and_repeat_keep_one_regular_topgrade() -> Result<()> {
     let fixture = test_home()?;
     let home = fixture.path().canonicalize()?;
