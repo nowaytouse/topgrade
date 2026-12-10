@@ -41,7 +41,7 @@ class Yasm < Formula
 
     depends_on "autoconf" => :build
     depends_on "automake" => :build
-    depends_on "python@3.14" => :build
+    depends_on "python@3.15" => :build
     depends_on "gettext"
   end
 
@@ -56,8 +56,10 @@ class Yasm < Formula
     ENV.deparallelize
 
     if build.head?
+      # Keep generated instruction tables reproducible across Python runs.
+      ENV["PYTHONHASHSEED"] = "0"
       system "./autogen.sh"
-      system "python3.14", "modules/arch/x86/gen_x86_insn.py"
+      system "python3.15", "modules/arch/x86/gen_x86_insn.py"
     end
 
     system "./configure", *args
