@@ -1,9 +1,16 @@
 use super::{field, output, read_json, scoop_root};
 use crate::execution_context::{ExecutionContext, RunType};
-use color_eyre::eyre::{Result, ensure, eyre};
+use color_eyre::eyre::{Context, Result, ensure, eyre};
 use regex::Regex;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::Path};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeSet,
+    env, fs,
+    io::{self, Read, Seek},
+    os::windows::fs::OpenOptionsExt,
+    path::{Path, PathBuf},
+};
 
 fn version_key(app: &str, label: &str) -> Result<(Vec<u32>, u32)> {
     let pattern = if app == "nodejs-nightly" {
@@ -76,6 +83,80 @@ fn hashes(manifest: &Value, app: &str) -> Result<Vec<String>> {
     }
     Ok(hashes.into_iter().map(str::to_ascii_lowercase).collect())
 }
+fn scoop_cache(root: &Path) -> Result<PathBuf> {
+    if let Some(path) = env::var_os("SCOOP_CACHE").filter(|s| !s.is_empty()) {
+        return Ok(path.into());
+    }
+    let mut config = root.join("config.json");
+    if !config.try_exists()? {
+        let home = match env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
+            Some(path) => PathBuf::from(path),
+            None => super::env_path("USERPROFILE")?.join(".config"),
+        };
+        config = home.join("scoop/config.json");
+    }
+    if config.try_exists()? {
+        let value = read_json(&config)?;
+        if let Some(path) = value
+            .as_object()
+            .and_then(|map| {
+                map.iter()
+                    .find(|(key, _)| key.eq_ignore_ascii_case("cache_path"))
+                    .and_then(|(_, value)| value.as_str())
+            })
+            .filter(|path| !path.is_empty())
+        {
+            return Ok(path.into());
+        }
+    }
+    Ok(root.join("cache"))
+}
+
+// Scoop checks the version and hashes of a moving canary URL separately.
+// Authenticate the ZIP before interpreting it; compare the member without extracting or executing it.
+fn bun_archive_matches(cache: &Path, manifest: &Value, exe: &Path) -> Result<bool> {
+    let version = field(manifest, "version")?;
+    let checksums = hashes(manifest, "bun-canary")?;
+    let urls = strings(&manifest["architecture"]["64bit"]["url"])?;
+    let size = fs::metadata(exe)?.len();
+    const LIMIT: u64 = 512 * 1024 * 1024;
+    ensure!(size > 0 && size <= LIMIT, "Unexpected installed Bun executable size");
+    let installed = super::sha(exe)?;
+    let legacy_separators = Regex::new(r"[^\w.\-]+")?;
+    for (url, checksum) in urls.into_iter().zip(checksums) {
+        let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+        // Scoop currently hashes URLs in cache filenames. Older installations use underscores.
+        let legacy = legacy_separators.replace_all(url, "_");
+        for suffix in [format!("{}.zip", &key[..7]), legacy.into_owned()] {
+            let path = cache.join(format!("bun-canary#{version}#{suffix}"));
+            if !path.try_exists()? {
+                continue;
+            }
+            let mut file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+            ensure!(file.metadata()?.len() <= LIMIT, "Unexpected Bun cache archive size");
+            let mut digest = Sha256::new();
+            io::copy(&mut file, &mut digest)?;
+            if format!("{:x}", digest.finalize()) != checksum {
+                continue;
+            }
+            file.rewind()?;
+            let mut archive = zip::ZipArchive::new(file)?;
+            let name = url.rsplit('/').next().unwrap_or_default().trim_end_matches(".zip");
+            let member = archive.by_name(&format!("{name}/bun.exe"))?;
+            if member.size() != size {
+                continue;
+            }
+            let mut digest = Sha256::new();
+            if io::copy(&mut member.take(size + 1), &mut digest)? == size
+                && format!("{:x}", digest.finalize()) == installed
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
     let mode = ctx.run_type();
     let root = scoop_root()?;
@@ -111,15 +192,27 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
             ("bun.exe", "--revision")
         };
         let runtime = output(mode.execute(current.join(exe)).arg(arg))?;
+        let mut verified_archive = false;
         if app == "bun-canary" {
             let installed = if pending && !check { new } else { old };
-            ensure!(
-                bun_revision_matches(&runtime, installed),
-                "Bun executable revision {runtime} differs from installed Scoop manifest {installed}"
-            );
+            if !bun_revision_matches(&runtime, installed) {
+                let reason =
+                    format!("Bun executable revision {runtime} differs from installed Scoop manifest {installed}");
+                ensure!(
+                    installed == new
+                        && (pending && !check || hashes(&before, app)? == wanted)
+                        && version_key(app, &runtime)? == version_key(app, installed)?
+                        && runtime.split_once('+').is_some_and(|(_, rev)| rev.len() >= 7)
+                        && bun_archive_matches(&scoop_cache(&root)?, &catalog, &current.join(exe))
+                            .wrap_err_with(|| reason.clone())?,
+                    "{reason}; no matching catalog-verified archive proves the installed executable"
+                );
+                verified_archive = true;
+                println!("{reason}; verified the installed executable against the SHA-256-pinned catalog archive.");
+            }
         }
         println!("{app}: {runtime} (catalog {new})");
-        items.push(json!({"app":app,"before":old,"catalog":new,"update_available":pending,"changed":pending && !check,"runtime":runtime}));
+        items.push(json!({"app":app,"before":old,"catalog":new,"update_available":pending,"changed":pending && !check,"runtime":runtime,"verified_via_archive":verified_archive}));
     }
     Ok(
         json!({"status":if check && items.iter().any(|v|v["update_available"]==true){"UpdateAvailable"}else{"Verified"},"items":items}),
@@ -178,6 +271,30 @@ mod tests {
         assert!(bun_revision_matches("1.4.6-canary.1+c5aff20c4aa", manifest));
         assert!(!bun_revision_matches("1.4.6-canary.1+f3ed10fa7", manifest));
         assert!(!bun_revision_matches("1.4.6-canary.2+c5aff20c4", manifest));
+    }
+
+    #[test]
+    fn bun_canary_archive_proof_requires_both_archive_and_executable() -> Result<()> {
+        use std::io::Write;
+        let root = tempfile::tempdir()?;
+        let url = "https://github.com/oven-sh/bun/releases/download/canary/bun-windows-x64.zip";
+        let version = "1.5.0-canary.1+a17abd0b0";
+        let path = root.path().join(format!("bun-canary#{version}#40211c6.zip"));
+        let mut zip = zip::ZipWriter::new(fs::File::create(&path)?);
+        zip.start_file("bun-windows-x64/bun.exe", zip::write::SimpleFileOptions::default())?;
+        zip.write_all(b"fixture")?;
+        drop(zip.finish()?);
+        let mut manifest =
+            json!({"version":version, "architecture":{"64bit":{"url":url,"hash":super::super::sha(&path)?}}});
+        let exe = root.path().join("bun.exe");
+        fs::write(&exe, b"fixture")?;
+        assert!(bun_archive_matches(root.path(), &manifest, &exe)?);
+        fs::write(&exe, b"changed")?;
+        assert!(!bun_archive_matches(root.path(), &manifest, &exe)?);
+        fs::write(&exe, b"fixture")?;
+        manifest["architecture"]["64bit"]["hash"] = json!("0".repeat(64));
+        assert!(!bun_archive_matches(root.path(), &manifest, &exe)?);
+        Ok(())
     }
 
     #[test]
