@@ -14,6 +14,32 @@ use crate::executor::ExecutorOutput;
 pub(super) const UPDATE_NOT_APPLICABLE: u32 = 0x8A15_002B;
 const NO_APPLICATIONS_FOUND: u32 = 0x8A15_0014;
 
+// A user-scoped portable installer rejects an elevated WinGet process.
+fn upgrade_scopes(use_sudo: bool) -> &'static [Option<&'static str>] {
+    if use_sudo {
+        &[Some("user"), Some("machine")]
+    } else {
+        &[None]
+    }
+}
+
+pub(super) fn upgrade_packages(ctx: &ExecutionContext, winget: &Path) -> Result<()> {
+    for &scope in upgrade_scopes(ctx.config().winget_use_sudo()) {
+        let mut command = if scope == Some("machine") {
+            ctx.require_sudo()?.execute(ctx, winget)?
+        } else {
+            ctx.execute(winget)
+        };
+        command.args(["upgrade", "--all"]);
+        if let Some(scope) = scope {
+            command.args(["--scope", scope]);
+        }
+        command.arg_if(ctx.config().winget_silent_install(), "--silent");
+        command.status_checked_with_codes(&[UPDATE_NOT_APPLICABLE as i32, NO_APPLICATIONS_FOUND as i32])?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify_after_upgrade(ctx: &ExecutionContext, winget: &Path) -> Result<()> {
     verify_with_run_type(ctx.run_type(), winget)
 }
@@ -265,6 +291,12 @@ mod tests {
 
     fn verify_query_output(output: &Output) -> color_eyre::eyre::Result<()> {
         super::verify_query_output(output, "test source verification")
+    }
+
+    #[test]
+    fn elevation_splits_the_batch_by_installed_scope() {
+        assert_eq!(super::upgrade_scopes(true), &[Some("user"), Some("machine")]);
+        assert_eq!(super::upgrade_scopes(false), &[None]);
     }
 
     #[test]

@@ -226,7 +226,7 @@ impl Terminal {
         let message = message.as_ref();
         self.term
             .write_fmt(format_args!(
-                "{} {}",
+                "{} {}\n",
                 style(format!("{}", t!("{key} failed:", key = key))).red().bold(),
                 message
             ))

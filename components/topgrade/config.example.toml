@@ -343,13 +343,8 @@
 # manager such as Scoop or Cargo
 # self_rename = true
 
-# Use sudo to elevate privileges for the Windows Package Manager (WinGet)
-# Only use this option if you want to run the WinGet step in sudo-mode.
-# Running WinGet in sudo-mode is generally not recommended, as not every
-# package supports installing / upgrading in sudo-mode, and it may cause issues
-# with some packages or may even cause the WinGet step to fail.
-# If any problems occur, please try running Topgrade without this option first
-# before reporting an issue.
+# Run WinGet user-scope upgrades in the calling shell and use sudo for machine-scope upgrades.
+# Start Topgrade in a standard shell so user-scope portable installers can run.
 # (default: false)
 # winget_use_sudo = true
 

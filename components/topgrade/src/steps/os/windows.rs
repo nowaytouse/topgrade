@@ -42,20 +42,8 @@ pub fn run_winget(ctx: &ExecutionContext) -> Result<()> {
 
     ctx.execute(&winget).args(["source", "update"]).status_checked()?;
 
-    let mut command = if ctx.config().winget_use_sudo() {
-        let sudo = ctx.require_sudo()?;
-        sudo.execute(ctx, &winget)?
-    } else {
-        ctx.execute(&winget)
-    };
-
-    let mut args = vec!["upgrade", "--all"];
-    if ctx.config().winget_silent_install() {
-        args.push("--silent");
-    }
-
     crate::error::run_package_batch(
-        || command.args(args).status_checked(),
+        || winget::upgrade_packages(ctx, &winget),
         || winget::verify_after_upgrade(ctx, &winget),
     )
 }
