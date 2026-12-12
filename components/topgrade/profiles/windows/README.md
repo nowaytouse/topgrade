@@ -51,4 +51,8 @@ profile_steps = [
 | Python preview | Selects an Astral Windows x64 CPython prerelease from uv metadata and verifies the default runtime, standard library and launcher. |
 | Python launcher | Checks the uv registration and any existing Scoop python-beta installation. Repairs only its owned version key after saving the prior registry state. |
 
+Bun Canary uses moving download URLs. Before a pending update, Topgrade checks the x64 ZIPs against the Versions bucket pins. It consults the official `SHASUMS256.txt` only for missing or mismatched cache entries. If a required release digest has changed, the step reports `PARTIAL` and preserves the installed runtime. Refresh the bucket with `scoop update`, then rerun `topgrade --only windows_scoop_rolling -y`. Unavailable or malformed release metadata leaves Scoop's normal checksum checks in charge. The release list never replaces the bucket pins.
+
+For an installed Bun revision that differs from its label while a newer build is pending, Topgrade requires a matching manifest in the last 16 local Versions changes to that package, a pinned ZIP, and an identical executable inside it. Missing proof fails verification. Check-only mode inspects the installed runtime without contacting the release service.
+
 Run one or more steps with `topgrade --only <step> -y`. Add `--windows-profile-check-only` to inspect version, inventory or registration and save a local report. The Ollama inventory check may start a temporary loopback server. Use `--dry-run` to preview the selected steps without accessing services or writing reports. Normal runs write status and errors to the desktop maintenance folders. The Scoop, uv and Nushell installations retain ownership of their files.

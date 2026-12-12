@@ -24,19 +24,23 @@ pub(super) fn run(ctx: &ExecutionContext, wsl: &Path) -> Result<()> {
     else {
         return Ok(());
     };
-    replay(&output)?;
     if output.status.success() {
-        return Ok(());
+        return replay(&output);
     }
-    if !can_use_stable_fallback(pre_release, &output) {
+    let Some(status) = stable_fallback_status(pre_release, &output) else {
+        replay(&output)?;
         return Err(process_error(&output, "wsl --update"));
-    }
+    };
     let Some(winget) = which("winget")? else {
+        replay(&output)?;
         return Err(process_error(&output, "wsl --update; WinGet fallback unavailable"));
     };
-    print_warning(
-        "The WSL update service rejected the HTTP request. Checking the exact Microsoft.WSL stable package through the WinGet community source instead.",
-    );
+    if ctx.config().verbose() {
+        replay(&output)?;
+    }
+    print_warning(format!(
+        "WSL update service returned HTTP {status}. Checking Microsoft.WSL stable via WinGet."
+    ));
     let mut command = if ctx.config().winget_use_sudo() {
         ctx.require_sudo()?.execute(ctx, &winget)?
     } else {
@@ -63,15 +67,21 @@ pub(super) fn run(ctx: &ExecutionContext, wsl: &Path) -> Result<()> {
     winget::verify_exact_after_upgrade(ctx, &winget, "Microsoft.WSL")
 }
 
-fn can_use_stable_fallback(pre_release: bool, output: &Output) -> bool {
+fn stable_fallback_status(pre_release: bool, output: &Output) -> Option<u16> {
     if pre_release || output.status.success() {
-        return false;
+        return None;
     }
     // These HRESULT symbol names are invariant machine error codes, unlike
     // translated error prose. Do not mask permissions, install or other errors.
-    [&output.stdout, &output.stderr].into_iter().any(|stream| {
+    [&output.stdout, &output.stderr].into_iter().find_map(|stream| {
         let text = decode_text(stream);
-        text.contains("HTTP_E_STATUS_FORBIDDEN") || text.contains("HTTP_E_STATUS_TOO_MANY_REQUESTS")
+        if text.contains("HTTP_E_STATUS_FORBIDDEN") {
+            Some(403)
+        } else if text.contains("HTTP_E_STATUS_TOO_MANY_REQUESTS") {
+            Some(429)
+        } else {
+            None
+        }
     })
 }
 
@@ -143,16 +153,22 @@ mod tests {
 
     #[test]
     fn http_rejection_can_fallback_but_prerelease_and_other_errors_cannot() {
-        for code in ["HTTP_E_STATUS_FORBIDDEN", "HTTP_E_STATUS_TOO_MANY_REQUESTS"] {
+        for (code, status) in [
+            ("HTTP_E_STATUS_FORBIDDEN", 403),
+            ("HTTP_E_STATUS_TOO_MANY_REQUESTS", 429),
+        ] {
             let rejection = output(u32::MAX, format!("Wsl/UpdatePackage/{code}").into_bytes());
-            assert!(can_use_stable_fallback(false, &rejection));
-            assert!(!can_use_stable_fallback(true, &rejection));
+            assert_eq!(stable_fallback_status(false, &rejection), Some(status));
+            assert_eq!(stable_fallback_status(true, &rejection), None);
         }
-        assert!(!can_use_stable_fallback(false, &output(5, b"Access denied".to_vec())));
-        assert!(!can_use_stable_fallback(
-            false,
-            &output(0, b"HTTP_E_STATUS_FORBIDDEN".to_vec())
-        ));
+        assert_eq!(
+            stable_fallback_status(false, &output(5, b"Access denied".to_vec())),
+            None
+        );
+        assert_eq!(
+            stable_fallback_status(false, &output(0, b"HTTP_E_STATUS_FORBIDDEN".to_vec())),
+            None
+        );
     }
 
     #[test]
@@ -160,7 +176,7 @@ mod tests {
         let text = "更新失败: Wsl/UpdatePackage/HTTP_E_STATUS_FORBIDDEN\r\n";
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(decode_text(&bytes), text);
-        assert!(can_use_stable_fallback(false, &output(u32::MAX, bytes)));
+        assert_eq!(stable_fallback_status(false, &output(u32::MAX, bytes)), Some(403));
     }
 
     #[test]

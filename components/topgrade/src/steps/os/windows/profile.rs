@@ -94,9 +94,13 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     let mut report = report;
     report["check_only"] = json!(check);
     report["checked"] = json!(chrono::Utc::now().to_rfc3339());
-    report["success"] = json!(outcome.is_ok());
+    let partial = report["status"] == "Partial";
+    report["success"] = json!(outcome.is_ok() && !partial);
     write_report(&desktop()?.join(receipt), &report)?;
     outcome?;
+    if partial {
+        return Err(crate::error::PartialStep(field(&report, "reason")?.to_owned()).into());
+    }
     println!("{}", field(&report, "status")?);
     Ok(())
 }

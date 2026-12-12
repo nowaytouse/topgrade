@@ -10,6 +10,7 @@ use std::{
     io::{self, Read, Seek},
     os::windows::fs::OpenOptionsExt,
     path::{Path, PathBuf},
+    time::Duration,
 };
 
 fn version_key(app: &str, label: &str) -> Result<(Vec<u32>, u32)> {
@@ -112,6 +113,90 @@ fn scoop_cache(root: &Path) -> Result<PathBuf> {
     Ok(root.join("cache"))
 }
 
+fn bun_cache_path(cache: &Path, version: &str, url: &str) -> PathBuf {
+    let key = format!("{:x}", Sha256::digest(url.as_bytes()));
+    cache.join(format!("bun-canary#{version}#{}.zip", &key[..7]))
+}
+
+// The moving release may veto a download. It must never supply a replacement pin.
+fn bun_sums() -> Result<String> {
+    let response = reqwest::blocking::Client::builder()
+        .user_agent("Topgrade Windows preview updater")
+        .https_only(true)
+        .timeout(Duration::from_secs(15))
+        .build()?
+        .get("https://github.com/oven-sh/bun/releases/download/canary/SHASUMS256.txt")
+        .send()?
+        .error_for_status()?;
+    let mut body = String::new();
+    response.take(65537).read_to_string(&mut body)?;
+    ensure!(body.len() <= 65536, "Oversized Bun checksum list");
+    Ok(body)
+}
+
+fn release_hash<'a>(sums: &'a str, name: &str) -> Result<&'a str> {
+    let mut entries = sums.lines().filter_map(|line| {
+        let mut fields = line.split_whitespace();
+        let digest = fields.next()?;
+        let file = fields.next()?;
+        (file.strip_prefix('*').unwrap_or(file) == name && fields.next().is_none()).then_some(digest)
+    });
+    let digest = entries.next().ok_or_else(|| eyre!("Missing Bun checksum for {name}"))?;
+    ensure!(
+        entries.next().is_none() && digest.len() == 64 && digest.bytes().all(|b| b.is_ascii_hexdigit()),
+        "Ambiguous or invalid Bun checksum for {name}"
+    );
+    Ok(digest)
+}
+
+fn bun_drift(cache: &Path, catalog: &Value, fetch: impl FnOnce() -> Result<String>) -> Result<Vec<String>> {
+    let version = field(catalog, "version")?;
+    let urls = strings(&catalog["architecture"]["64bit"]["url"])?;
+    let mut missing = Vec::new();
+    for (url, pin) in urls.into_iter().zip(hashes(catalog, "bun-canary")?) {
+        let path = bun_cache_path(cache, version, url);
+        if !path.try_exists()? || super::sha(&path)? != pin {
+            missing.push((url.rsplit('/').next().unwrap_or_default(), pin));
+        }
+    }
+    let mut drift = Vec::new();
+    if !missing.is_empty() {
+        let sums = fetch()?;
+        for (name, pin) in missing {
+            if !release_hash(&sums, name)?.eq_ignore_ascii_case(&pin) {
+                drift.push(name.to_owned());
+            }
+        }
+    }
+    Ok(drift)
+}
+
+// When a newer candidate is pending, recover the installed pin from the local
+// Versions history. Never accept an old manifest solely on the app's authority.
+fn historical_pin(mode: RunType, root: &Path, before: &Value) -> Result<bool> {
+    let bucket = root.join("buckets/versions");
+    let git = || {
+        let mut cmd = mode.execute("git");
+        cmd.arg("-C")
+            .arg(&bucket)
+            .args(["--no-lazy-fetch", "--no-replace-objects"]);
+        cmd
+    };
+    let revisions = output(git().args(["log", "-16", "--format=%H", "HEAD", "--", "bucket/bun-canary.json"]))?;
+    for rev in revisions.lines() {
+        ensure!(
+            matches!(rev.len(), 40 | 64) && rev.bytes().all(|b| b.is_ascii_hexdigit()),
+            "Invalid bucket revision"
+        );
+        let text = output(git().args(["show", &format!("{rev}:bucket/bun-canary.json")]))?;
+        let past: Value = serde_json::from_str(&text)?;
+        if past["version"] == before["version"] && past["architecture"]["64bit"] == before["architecture"]["64bit"] {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 // Scoop checks the version and hashes of a moving canary URL separately.
 // Authenticate the ZIP before interpreting it; compare the member without extracting or executing it.
 fn bun_archive_matches(cache: &Path, manifest: &Value, exe: &Path) -> Result<bool> {
@@ -124,11 +209,12 @@ fn bun_archive_matches(cache: &Path, manifest: &Value, exe: &Path) -> Result<boo
     let installed = super::sha(exe)?;
     let legacy_separators = Regex::new(r"[^\w.\-]+")?;
     for (url, checksum) in urls.into_iter().zip(checksums) {
-        let key = format!("{:x}", Sha256::digest(url.as_bytes()));
         // Scoop currently hashes URLs in cache filenames. Older installations use underscores.
         let legacy = legacy_separators.replace_all(url, "_");
-        for suffix in [format!("{}.zip", &key[..7]), legacy.into_owned()] {
-            let path = cache.join(format!("bun-canary#{version}#{suffix}"));
+        for path in [
+            bun_cache_path(cache, version, url),
+            cache.join(format!("bun-canary#{version}#{legacy}")),
+        ] {
             if !path.try_exists()? {
                 continue;
             }
@@ -161,6 +247,7 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
     let mode = ctx.run_type();
     let root = scoop_root()?;
     let mut items = Vec::new();
+    let mut deferred = None;
     for app in ["nodejs-nightly", "bun-canary"] {
         let current = root.join("apps").join(app).join("current");
         if !current.try_exists()? {
@@ -178,7 +265,16 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
         let new = field(&catalog, "version")?;
         let wanted = hashes(&catalog, app)?;
         let pending = advance(app, old, new, hashes(&before, app)? != wanted)?;
-        if pending && !check {
+        let drift = if app == "bun-canary" && pending && !check {
+            bun_drift(&scoop_cache(&root)?, &catalog, bun_sums).unwrap_or_else(|err| {
+                eprintln!("Bun checksum preflight unavailable ({err:#}); retaining Scoop's hash checks.");
+                Vec::new()
+            })
+        } else {
+            Vec::new()
+        };
+        let changed = pending && !check && drift.is_empty();
+        if changed {
             super::super::scoop::dispatch(ctx, &root.join("shims/scoop.ps1"), &["update", "--force", app])?;
             let actual = read_json(&manifest)?;
             ensure!(
@@ -194,16 +290,24 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
         let runtime = output(mode.execute(current.join(exe)).arg(arg))?;
         let mut verified_archive = false;
         if app == "bun-canary" {
-            let installed = if pending && !check { new } else { old };
+            let installed = if changed { new } else { old };
             if !bun_revision_matches(&runtime, installed) {
                 let reason =
                     format!("Bun executable revision {runtime} differs from installed Scoop manifest {installed}");
+                let pin = if pending && !changed {
+                    ensure!(
+                        historical_pin(mode, &root, &before)?,
+                        "{reason}; installed pin missing from Versions history"
+                    );
+                    &before
+                } else {
+                    ensure!(installed == new, "{reason}; catalog version differs");
+                    &catalog
+                };
                 ensure!(
-                    installed == new
-                        && (pending && !check || hashes(&before, app)? == wanted)
-                        && version_key(app, &runtime)? == version_key(app, installed)?
+                    version_key(app, &runtime)? == version_key(app, installed)?
                         && runtime.split_once('+').is_some_and(|(_, rev)| rev.len() >= 7)
-                        && bun_archive_matches(&scoop_cache(&root)?, &catalog, &current.join(exe))
+                        && bun_archive_matches(&scoop_cache(&root)?, pin, &current.join(exe))
                             .wrap_err_with(|| reason.clone())?,
                     "{reason}; no matching catalog-verified archive proves the installed executable"
                 );
@@ -212,11 +316,27 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
             }
         }
         println!("{app}: {runtime} (catalog {new})");
-        items.push(json!({"app":app,"before":old,"catalog":new,"update_available":pending,"changed":pending && !check,"runtime":runtime,"verified_via_archive":verified_archive}));
+        if !drift.is_empty() {
+            deferred = Some(format!(
+                "Bun Canary {new} deferred: upstream SHA-256 differs from Scoop for {}. Kept {runtime}. Retry after the versions bucket refreshes.",
+                drift.join(", ")
+            ));
+        }
+        items.push(json!({
+            "app": app, "before": old, "catalog": new, "update_available": pending,
+            "changed": changed, "runtime": runtime, "verified_via_archive": verified_archive,
+            "checksum_drift": drift
+        }));
     }
-    Ok(
-        json!({"status":if check && items.iter().any(|v|v["update_available"]==true){"UpdateAvailable"}else{"Verified"},"items":items}),
-    )
+    if let Some(reason) = deferred {
+        return Ok(json!({"status":"Partial","reason":reason,"items":items}));
+    }
+    let status = if check && items.iter().any(|v| v["update_available"] == true) {
+        "UpdateAvailable"
+    } else {
+        "Verified"
+    };
+    Ok(json!({"status": status, "items": items}))
 }
 const PLUGINS: [&str; 5] = ["polars", "formats", "gstat", "query", "inc"];
 pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
@@ -265,6 +385,76 @@ pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn historical_bun_proof_requires_the_same_version_urls_and_pins() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let bucket = root.path().join("buckets/versions");
+        fs::create_dir_all(bucket.join("bucket"))?;
+        let git = |args: &[&str]| -> Result<()> {
+            output(
+                RunType::Wet
+                    .execute("git")
+                    .arg("-C")
+                    .arg(&bucket)
+                    .args([
+                        "-c",
+                        "user.name=Fixture",
+                        "-c",
+                        "user.email=test@example.invalid",
+                        "-c",
+                        "commit.gpgsign=false",
+                        "-c",
+                        "core.hooksPath=disabled",
+                    ])
+                    .args(args),
+            )?;
+            Ok(())
+        };
+        git(&["init", "--quiet"])?;
+        let mut installed = json!({"version":"1.5.0-canary.1+abcdef123","architecture":{"64bit":{
+            "url":"https://github.com/oven-sh/bun/releases/download/canary/bun-windows-x64.zip","hash":"a".repeat(64)
+        }}});
+        let path = bucket.join("bucket/bun-canary.json");
+        fs::write(&path, installed.to_string())?;
+        git(&["add", "bucket/bun-canary.json"])?;
+        git(&["commit", "-m", "previous"])?;
+        let mut newer = installed.clone();
+        newer["version"] = json!("1.5.0-canary.1+abcdef456");
+        newer["architecture"]["64bit"]["hash"] = json!("b".repeat(64));
+        fs::write(&path, newer.to_string())?;
+        git(&["commit", "-am", "candidate"])?;
+        assert!(historical_pin(RunType::Wet, root.path(), &installed)?);
+        installed["architecture"]["64bit"]["hash"] = json!("b".repeat(64));
+        assert!(!historical_pin(RunType::Wet, root.path(), &installed)?);
+        Ok(())
+    }
+
+    #[test]
+    fn bun_preflight_checks_each_missing_asset_and_keeps_scoop_pins() -> Result<()> {
+        let cache = tempfile::tempdir()?;
+        let version = "1.5.0-canary.1+abcdef123";
+        let url = "https://github.com/oven-sh/bun/releases/download/canary/bun-windows-x64.zip";
+        let baseline = url.replace(".zip", "-baseline.zip");
+        let a = format!("{:x}", Sha256::digest(b"fast"));
+        let b = format!("{:x}", Sha256::digest(b"slow"));
+        let manifest = json!({"version":version,"architecture":{"64bit":{"url":[url,baseline],"hash":[a,b]}}});
+        let drift = |sums: &str| bun_drift(cache.path(), &manifest, || Ok(sums.into()));
+        let sums = format!("{b} *bun-windows-x64-baseline.zip\r\n{a}  bun-windows-x64.zip\n");
+        assert!(drift(&sums)?.is_empty());
+        assert_eq!(drift(&sums.replace(&a, &b))?, ["bun-windows-x64.zip"]);
+        assert_eq!(drift(&sums.replace(&b, &a))?, ["bun-windows-x64-baseline.zip"]);
+        assert!(drift(&sums.repeat(2)).is_err());
+        assert!(drift(&sums.replace(&a, "invalid")).is_err());
+        assert!(drift(&sums.replace("x64.zip", "x64-profile.zip")).is_err());
+        fs::write(bun_cache_path(cache.path(), version, url), b"fast")?;
+        assert!(drift(&sums.replace(&a, &b))?.is_empty());
+        fs::write(bun_cache_path(cache.path(), version, &baseline), b"slow")?;
+        assert!(bun_drift(cache.path(), &manifest, || panic!("unexpected fetch"))?.is_empty());
+        fs::write(bun_cache_path(cache.path(), version, url), b"wrong")?;
+        assert_eq!(drift(&sums.replace(&a, &b))?, ["bun-windows-x64.zip"]);
+        Ok(())
+    }
+
     #[test]
     fn bun_checks_the_running_revision_even_when_the_catalog_version_is_unchanged() {
         let manifest = "1.4.6-canary.1+c5aff20c4";
