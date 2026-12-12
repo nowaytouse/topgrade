@@ -14,6 +14,8 @@ use studio_platform::{HostInfo, RecoveryPoint, RunReport};
 
 use crate::prefs::{Accent, Appearance, Density, Language, Preferences};
 use crate::workspace_io;
+mod chrome;
+use chrome::{Icon, navigation_button};
 mod i18n;
 use i18n::{lf, t, tx};
 mod app_pages;
@@ -48,6 +50,10 @@ pub fn run_with_options(screenshot: Option<PathBuf>) -> eframe::Result<()> {
         "Topgrade",
         eframe::NativeOptions {
             viewport: egui::ViewportBuilder::default()
+                .with_icon(
+                    eframe::icon_data::from_png_bytes(include_bytes!("../assets/topgrade.png"))
+                        .expect("embedded Topgrade window icon"),
+                )
                 .with_inner_size([1240.0, 860.0])
                 .with_min_inner_size([980.0, 680.0]),
             ..Default::default()
@@ -87,6 +93,32 @@ enum Page {
 
 const DEFAULT_NAVIGATION_GROUPS: [bool; 3] = [true, cfg!(target_os = "windows"), false];
 impl Page {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Recipes => tx("方案工作区", "Workspace recipes"),
+            Self::Backup => tx("环境备份", "Environment backup"),
+            Self::Environment => tx("环境配置", "Environment setup"),
+            Self::Network => tx("网络环境", "Network environment"),
+            Self::Updates => tx("更新中心", "Update center"),
+            Self::Migration => tx("迁移与映射", "Migration & mapping"),
+            Self::Compatibility => tx("扩展部署", "Extended deployment"),
+            Self::Developer => tx("开发工具", "Developer tools"),
+            Self::Workbench => t("配置工作台"),
+            Self::Power => tx("电源与节能", "Power & energy"),
+            Self::Storage => tx("存储与磁盘", "Storage & disks"),
+            Self::Software => t("软件部署"),
+            Self::Features => t("Windows 功能"),
+            Self::Maintenance => t("系统维护"),
+            Self::Plan => t("变更方案"),
+            Self::Recovery => t("恢复记录"),
+            Self::Sources => t("项目来源"),
+            Self::Status => t("状态"),
+            Self::Settings => t("设置"),
+            Self::Help => t("帮助"),
+            Self::About => t("关于"),
+        }
+    }
+
     fn navigation_group(self) -> Option<usize> {
         match self {
             Self::Environment | Self::Backup | Self::Network | Self::Updates => Some(0),
@@ -1085,19 +1117,33 @@ impl Studio {
 
     fn rail(&mut self, ui: &mut egui::Ui) {
         egui::Panel::left("navigation")
-            .exact_size(224.0)
+            .exact_size(232.0)
             .resizable(false)
             .frame(
                 egui::Frame::new()
                     .fill(palette().sidebar)
-                    .inner_margin(14.0)
-                    .stroke(Stroke::new(1.0, palette().line)),
+                    .inner_margin(egui::Margin::symmetric(13, 12)),
             )
             .show(ui, |ui| {
+                let colors = palette();
+                let visuals = ui.visuals_mut();
+                visuals.widgets.noninteractive.bg_stroke =
+                    Stroke::new(1.0, colors.sidebar.lerp_to_gamma(colors.rail_muted, 0.22));
+                for state in [&mut visuals.widgets.hovered, &mut visuals.widgets.active] {
+                    state.weak_bg_fill = colors.rail_active;
+                    state.bg_stroke = Stroke::new(1.0, colors.rail_marker);
+                    state.fg_stroke = Stroke::new(1.0, colors.rail_text);
+                }
                 ui.horizontal(|ui| {
-                    logo(ui, 29.0);
+                    logo(ui, 38.0);
                     ui.vertical(|ui| {
-                        ui.label(RichText::new("Topgrade").size(17.0).strong());
+                        ui.spacing_mut().item_spacing.y = 1.0;
+                        ui.label(
+                            RichText::new("Topgrade")
+                                .size(22.0)
+                                .strong()
+                                .color(colors.rail_text),
+                        );
                         ui.label(
                             RichText::new(format!(
                                 "{} · {}",
@@ -1105,31 +1151,30 @@ impl Studio {
                                 env!("CARGO_PKG_VERSION")
                             ))
                             .size(11.0)
-                            .color(palette().muted),
+                            .color(colors.rail_muted),
                         );
                     });
                 });
-                ui.add_space(18.0);
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(6.0);
                 egui::Panel::bottom("navigation-tools")
                     .resizable(false)
                     .frame(egui::Frame::new())
                     .show(ui, |ui| {
                         ui.separator();
                         ui.add_space(4.0);
+                        ui.spacing_mut().button_padding.x = 5.0;
                         let width = (ui.available_width() - 8.0) / 2.0;
                         egui::Grid::new("navigation-tool-grid")
                             .spacing([8.0, 5.0])
                             .show(ui, |ui| {
-                                for (index, (page, title)) in [
-                                    (Page::Settings, tx("设置", "Settings")),
-                                    (Page::Help, tx("帮助", "Help")),
-                                    (Page::About, tx("关于", "About")),
-                                    (Page::Sources, tx("项目来源", "Sources")),
-                                ]
-                                .into_iter()
-                                .enumerate()
+                                for (index, page) in
+                                    [Page::Settings, Page::Help, Page::About, Page::Sources]
+                                        .into_iter()
+                                        .enumerate()
                                 {
-                                    if navigation_button(ui, title, self.page == page, width)
+                                    if navigation_button(ui, page, self.page == page, width)
                                         .clicked()
                                     {
                                         self.navigate_to(page);
@@ -1145,7 +1190,7 @@ impl Studio {
                                 egui::Button::new(
                                     RichText::new(tx("退出 Topgrade", "Quit Topgrade"))
                                         .size(12.0)
-                                        .color(palette().muted),
+                                        .color(colors.rail_muted),
                                 )
                                 .frame(false),
                             )
@@ -1158,68 +1203,58 @@ impl Studio {
                     .id_salt("navigation-scroll")
                     .auto_shrink([false, false])
                     .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing.y = 4.0;
-                        for (index, (group, pages)) in [
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        let groups: [(&str, &[Page]); 3] = [
                             (
                                 tx("跨平台环境", "Environments"),
-                                vec![
-                                    (
-                                        Page::Environment,
-                                        tx("环境配置", "Environment configuration"),
-                                    ),
-                                    (Page::Backup, tx("环境备份", "Environment backup")),
-                                    (Page::Network, tx("网络环境", "Network environment")),
-                                    (Page::Updates, tx("更新中心", "Update center")),
+                                &[
+                                    Page::Updates,
+                                    Page::Environment,
+                                    Page::Backup,
+                                    Page::Network,
                                 ],
                             ),
                             (
                                 tx("Windows 配置", "Windows configuration"),
-                                vec![
-                                    (Page::Recipes, tx("方案工作区", "Workspace recipes")),
-                                    (Page::Developer, tx("开发工具", "Developer tools")),
-                                    (Page::Migration, tx("迁移与映射", "Migration & mapping")),
-                                    (Page::Compatibility, tx("扩展部署", "Extended deployment")),
-                                    (Page::Workbench, t("配置工作台")),
-                                    (Page::Power, tx("电源与节能", "Power & energy")),
-                                    (Page::Storage, tx("存储与磁盘", "Storage & disks")),
-                                    (Page::Software, t("软件部署")),
-                                    (Page::Features, t("Windows 功能")),
-                                    (Page::Maintenance, t("系统维护")),
+                                &[
+                                    Page::Recipes,
+                                    Page::Developer,
+                                    Page::Migration,
+                                    Page::Compatibility,
+                                    Page::Workbench,
+                                    Page::Power,
+                                    Page::Storage,
+                                    Page::Software,
+                                    Page::Features,
+                                    Page::Maintenance,
                                 ],
                             ),
                             (
                                 tx("执行与记录", "Execution"),
-                                vec![
-                                    (Page::Plan, t("变更方案")),
-                                    (Page::Recovery, t("恢复记录")),
-                                    (Page::Status, tx("状态", "Status")),
-                                ],
+                                &[Page::Plan, Page::Recovery, Page::Status],
                             ),
-                        ]
-                        .into_iter()
-                        .enumerate()
-                        {
+                        ];
+                        for (index, (group, pages)) in groups.into_iter().enumerate() {
                             let expanded = self.navigation_groups[index];
-                            let arrow = if expanded { "▾" } else { "▸" };
+                            let disclosure = if expanded { Icon::Down } else { Icon::Right };
+                            let header = egui::Button::new((
+                                RichText::new(group)
+                                    .size(11.5)
+                                    .strong()
+                                    .color(colors.rail_muted),
+                                egui::Atom::grow(),
+                                disclosure.atom(13.0, colors.rail_muted),
+                            ))
+                            .frame(false);
                             if ui
-                                .add_sized(
-                                    [ui.available_width(), 28.0],
-                                    egui::Button::new(
-                                        RichText::new(format!("{arrow} {group}"))
-                                            .size(12.0)
-                                            .strong()
-                                            .color(palette().ink),
-                                    )
-                                    .frame(false),
-                                )
+                                .add_sized([ui.available_width(), 24.0], header)
                                 .on_hover_text(tx("展开或收起此组页面", "Show or hide these pages"))
                                 .clicked()
                             {
                                 self.navigation_groups[index] = !expanded;
                             }
                             if self.navigation_groups[index] {
-                                ui.add_space(2.0);
-                                for (page, title) in pages {
+                                for &page in pages {
                                     if page == Page::Updates
                                         && !cfg!(any(target_os = "macos", windows))
                                     {
@@ -1227,7 +1262,7 @@ impl Studio {
                                     }
                                     if navigation_button(
                                         ui,
-                                        title,
+                                        page,
                                         self.page == page,
                                         ui.available_width(),
                                     )
@@ -1314,34 +1349,23 @@ impl Studio {
     }
 
     fn header(&mut self, ui: &mut egui::Ui) {
+        let show_breadcrumb = ui.available_width() >= 610.0;
         ui.horizontal_wrapped(|ui| {
-            ui.label(
-                RichText::new(match self.page {
-                    Page::Recipes => tx("方案工作区", "Workspace recipes"),
-                    Page::Backup => tx("环境备份", "Environment backup"),
-                    Page::Environment => tx("环境配置", "Environment configuration"),
-                    Page::Network => tx("网络环境", "Network environment"),
-                    Page::Updates => tx("更新中心", "Update center"),
-                    Page::Migration => tx("迁移与映射", "Migration & mapping"),
-                    Page::Compatibility => tx("扩展部署", "Extended deployment"),
-                    Page::Developer => tx("开发环境", "Developer tools"),
-                    Page::Workbench => t("配置工作台"),
-                    Page::Power => tx("电源与节能", "Power & energy"),
-                    Page::Storage => tx("存储与磁盘", "Storage & disks"),
-                    Page::Software => t("软件部署"),
-                    Page::Features => t("Windows 功能"),
-                    Page::Maintenance => t("系统维护"),
-                    Page::Plan => t("变更方案"),
-                    Page::Recovery => t("恢复记录"),
-                    Page::Sources => t("项目来源"),
-                    Page::Status => t("状态"),
-                    Page::Settings => t("设置"),
-                    Page::Help => t("帮助"),
-                    Page::About => t("关于"),
-                })
-                .size(14.0)
-                .color(palette().muted),
-            );
+            let group = match self.page.navigation_group() {
+                Some(0) => tx("跨平台环境", "Environments"),
+                Some(1) => tx("Windows 配置", "Windows configuration"),
+                Some(_) => tx("执行与记录", "Execution"),
+                None => "Topgrade",
+            };
+            ui.label(RichText::new(group).size(12.0).color(palette().muted));
+            if show_breadcrumb {
+                Icon::Right.show(ui, 12.0, palette().muted);
+                ui.label(
+                    RichText::new(self.page.title())
+                        .size(12.0)
+                        .color(palette().ink),
+                );
+            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 badge(
                     ui,
@@ -1373,7 +1397,13 @@ impl Studio {
                 );
                 if self.page != Page::Help
                     && ui
-                        .button(tx("? 使用帮助", "? How to use"))
+                        .add(
+                            egui::Button::new((
+                                Icon::Help.atom(14.0, palette().muted),
+                                RichText::new(tx("使用帮助", "How to use")).size(12.0),
+                            ))
+                            .frame(false),
+                        )
                         .on_hover_text(tx(
                             "查看当前页面的操作步骤，随后可返回继续",
                             "Read the steps for this page, then return to continue",
@@ -1384,7 +1414,9 @@ impl Studio {
                 }
             });
         });
-        ui.add_space(14.0);
+        ui.add_space(5.0);
+        ui.separator();
+        ui.add_space(if show_breadcrumb { 14.0 } else { 6.0 });
         if let Some(worker) = &self.worker {
             egui::Frame::new()
                 .fill(palette().wash)
@@ -2680,8 +2712,17 @@ impl eframe::App for Studio {
         }
         self.rail(ui);
         self.tray(ui);
+        let margin = if ui.available_width() < 680.0 {
+            16.0
+        } else {
+            26.0
+        };
         egui::CentralPanel::default()
-            .frame(egui::Frame::new().fill(palette().canvas).inner_margin(26.0))
+            .frame(
+                egui::Frame::new()
+                    .fill(palette().canvas)
+                    .inner_margin(margin),
+            )
             .show(ui, |ui| {
                 self.header(ui);
                 egui::ScrollArea::vertical()
@@ -3088,47 +3129,6 @@ fn surface_frame() -> egui::Frame {
         .inner_margin(18.0)
 }
 
-fn navigation_button(ui: &mut egui::Ui, title: &str, active: bool, width: f32) -> egui::Response {
-    let response = ui.add_sized(
-        [width, 32.0],
-        egui::Button::new((
-            RichText::new(title).size(13.0).color(if active {
-                palette().ink
-            } else {
-                palette().muted
-            }),
-            egui::Atom::grow(),
-        ))
-        .selected(active)
-        .fill(if active {
-            palette().wash
-        } else {
-            Color32::TRANSPARENT
-        })
-        .stroke(Stroke::NONE)
-        .corner_radius(7),
-    );
-    if active {
-        let x = response.rect.left() + 1.0;
-        ui.painter().line_segment(
-            [
-                egui::pos2(x, response.rect.top() + 9.0),
-                egui::pos2(x, response.rect.bottom() - 9.0),
-            ],
-            Stroke::new(3.0, palette().accent),
-        );
-    }
-    if response.has_focus() {
-        ui.painter().rect_stroke(
-            response.rect,
-            7,
-            Stroke::new(1.5, palette().accent),
-            egui::StrokeKind::Inside,
-        );
-    }
-    response
-}
-
 fn primary(ui: &mut egui::Ui, title: &str, enabled: bool) -> egui::Response {
     ui.add_enabled(
         enabled,
@@ -3166,8 +3166,9 @@ fn empty(ui: &mut egui::Ui, title: &str, description: &str) {
 
 fn logo(ui: &mut egui::Ui, size: f32) {
     let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), egui::Sense::hover());
-    let stroke = Stroke::new((size / 14.0).max(1.5), palette().accent);
-    ui.painter().rect_filled(rect, 7, palette().wash);
+    let stroke = Stroke::new((size / 15.0).max(1.5), palette().on_accent);
+    ui.painter()
+        .rect_filled(rect, (size * 0.26) as u8, palette().accent);
     let at = |x: f32, y: f32| rect.min + Vec2::new(size * x, size * y);
     ui.painter()
         .line_segment([at(0.26, 0.31), at(0.45, 0.5)], stroke);

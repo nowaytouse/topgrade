@@ -2,6 +2,7 @@ use super::*;
 use maintenance::{brew_inventory, windows_inventory};
 
 mod brew;
+mod presentation;
 mod windows;
 
 pub(super) type History = Result<Vec<maintenance::Report>, String>;
@@ -318,35 +319,51 @@ impl Studio {
         if std::mem::take(&mut self.updates.focus_result) {
             ui.scroll_to_cursor(Some(egui::Align::Min));
         }
+        ui.heading(
+            RichText::new(Page::Updates.title())
+                .size(if ui.available_width() >= 620.0 {
+                    34.0
+                } else {
+                    28.0
+                })
+                .strong()
+                .color(palette().ink),
+        );
+        ui.add_space(5.0);
         ui.horizontal_wrapped(|ui| {
-            ui.selectable_value(
-                &mut self.updates.section,
+            let section = &mut self.updates.section;
+            let tasks = (
                 Section::Tasks,
+                Icon::Updates,
                 tx("更新任务", "Update tasks"),
             );
-            ui.selectable_value(
-                &mut self.updates.section,
-                Section::Installed,
-                if cfg!(windows) {
-                    tx("Windows 已安装", "Windows installed")
-                } else {
-                    tx("Homebrew 已安装", "Homebrew installed")
-                },
-            );
-            ui.selectable_value(
-                &mut self.updates.section,
-                Section::History,
-                tx("执行记录", "Run history"),
-            );
+            let installed = (Section::Installed, Icon::Box, tx("已安装", "Installed"));
+            let first = if cfg!(windows) {
+                [installed, tasks]
+            } else {
+                [tasks, installed]
+            };
+            for (value, icon, label) in first {
+                presentation::tab(ui, section, value, icon, label);
+            }
             if cfg!(target_os = "macos") {
-                ui.selectable_value(
-                    &mut self.updates.section,
+                presentation::tab(
+                    ui,
+                    section,
                     Section::Terminal,
+                    Icon::Terminal,
                     tx("终端维护", "Terminal maintenance"),
                 );
             }
+            presentation::tab(
+                ui,
+                section,
+                Section::History,
+                Icon::History,
+                tx("执行记录", "Run history"),
+            );
         });
-        ui.add_space(8.0);
+        ui.add_space(10.0);
         match self.updates.section {
             Section::Tasks if cfg!(windows) => self.windows_tasks_view(ui, busy),
             Section::Tasks => self.update_tasks_view(ui, busy),
@@ -362,6 +379,9 @@ impl Studio {
                         },
                     );
                 }
+                if !self.updates.windows.has_inventory() {
+                    self.windows_inventory_shortcuts(ui);
+                }
             }
             Section::Installed => {
                 if self.updates.brew.show(ui, busy) {
@@ -373,6 +393,33 @@ impl Studio {
                             Ok(WorkerResult::BrewInventory(result))
                         },
                     );
+                }
+                if !self.updates.brew.has_inventory()
+                    && let Some(page) = presentation::shortcuts(
+                        ui,
+                        [
+                            (
+                                Page::Environment,
+                                tx(
+                                    "查看本机开发工具和配置",
+                                    "Explore local tools and configuration",
+                                ),
+                            ),
+                            (
+                                Page::Backup,
+                                tx(
+                                    "预览和导出环境备份",
+                                    "Preview and export environment backups",
+                                ),
+                            ),
+                            (
+                                Page::Network,
+                                tx("查看网络与代理设置", "Inspect network and proxy settings"),
+                            ),
+                        ],
+                    )
+                {
+                    self.navigate_to(page);
                 }
             }
             Section::History if cfg!(windows) => {
@@ -399,6 +446,34 @@ impl Studio {
         }
     }
 
+    fn windows_inventory_shortcuts(&mut self, ui: &mut egui::Ui) {
+        if let Some(page) = presentation::shortcuts(
+            ui,
+            [
+                (
+                    Page::Software,
+                    tx(
+                        "选择要安装的软件和开发工具",
+                        "Choose software and developer tools",
+                    ),
+                ),
+                (
+                    Page::Workbench,
+                    tx(
+                        "浏览可审核的 Windows 配置",
+                        "Browse Windows settings to review",
+                    ),
+                ),
+                (
+                    Page::Maintenance,
+                    tx("审核系统检查与修复操作", "Review system checks and repairs"),
+                ),
+            ],
+        ) {
+            self.navigate_to(page);
+        }
+    }
+
     fn windows_tasks_view(&mut self, ui: &mut egui::Ui, busy: bool) {
         ui.heading(tx("配置与维护 Windows", "Configure and maintain Windows"));
         ui.label(tx(
@@ -421,18 +496,7 @@ impl Studio {
                 )
             });
         });
-        ui.add_space(8.0);
-        ui.horizontal_wrapped(|ui| {
-            for (page, label) in [
-                (Page::Software, tx("软件部署", "Software deployment")),
-                (Page::Workbench, tx("配置工作台", "Configuration workbench")),
-                (Page::Maintenance, tx("系统维护", "System maintenance")),
-            ] {
-                if ui.add_enabled(!busy, egui::Button::new(label)).clicked() {
-                    self.navigate_to(page);
-                }
-            }
-        });
+        ui.add_enabled_ui(!busy, |ui| self.windows_inventory_shortcuts(ui));
     }
 
     fn update_tasks_view(&mut self, ui: &mut egui::Ui, busy: bool) {

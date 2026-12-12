@@ -1047,7 +1047,7 @@ mod tests {
                             .nodes,
                     );
                 }
-                for title in [t("取消任务"), tx("? 使用帮助", "? How to use")] {
+                for title in [t("取消任务"), tx("使用帮助", "How to use")] {
                     let bounds = nodes
                         .values()
                         .find(|node| node.label() == Some(title))

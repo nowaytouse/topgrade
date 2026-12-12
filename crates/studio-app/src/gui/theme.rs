@@ -7,6 +7,10 @@ pub(super) struct Palette {
     pub canvas: Color32,
     pub surface: Color32,
     pub sidebar: Color32,
+    pub rail_text: Color32,
+    pub rail_muted: Color32,
+    pub rail_active: Color32,
+    pub rail_marker: Color32,
     pub ink: Color32,
     pub muted: Color32,
     pub line: Color32,
@@ -35,22 +39,28 @@ impl Palette {
             ((surface[1] as u16 * 9 + rgb[1] as u16) / 10) as u8,
             ((surface[2] as u16 * 9 + rgb[2] as u16) / 10) as u8,
         );
+        let sidebar = if dark {
+            Color32::from_rgb(17, 24, 37)
+        } else {
+            Color32::from_rgb(24, 34, 52)
+        };
+        let accent = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
         Self {
             canvas: if dark {
                 Color32::from_rgb(14, 20, 29)
             } else {
-                Color32::from_rgb(242, 245, 249)
+                Color32::from_rgb(246, 247, 249)
             },
             surface: Color32::from_rgb(surface[0], surface[1], surface[2]),
-            sidebar: if dark {
-                Color32::from_rgb(19, 27, 38)
-            } else {
-                Color32::from_rgb(249, 250, 252)
-            },
+            sidebar,
+            rail_text: Color32::from_rgb(238, 242, 250),
+            rail_muted: Color32::from_rgb(178, 191, 211),
+            rail_active: sidebar.lerp_to_gamma(accent, if dark { 0.22 } else { 0.30 }),
+            rail_marker: accent.lerp_to_gamma(Color32::WHITE, 0.51),
             ink: if dark {
                 Color32::from_rgb(232, 237, 245)
             } else {
-                Color32::from_rgb(32, 45, 72)
+                Color32::from_rgb(26, 36, 54)
             },
             muted: if dark {
                 Color32::from_rgb(166, 180, 201)
@@ -62,7 +72,7 @@ impl Palette {
             } else {
                 Color32::from_rgb(217, 225, 237)
             },
-            accent: Color32::from_rgb(rgb[0], rgb[1], rgb[2]),
+            accent,
             wash,
             danger: if dark {
                 Color32::from_rgb(255, 157, 165)
@@ -135,7 +145,7 @@ pub(super) fn apply(ctx: &egui::Context, preferences: &Preferences) {
         (egui::TextStyle::Body, 14.0),
         (egui::TextStyle::Button, 14.0),
         (egui::TextStyle::Small, 12.0),
-        (egui::TextStyle::Heading, 23.0),
+        (egui::TextStyle::Heading, 25.0),
     ] {
         style.text_styles.insert(kind, FontId::proportional(size));
     }
@@ -197,7 +207,9 @@ mod tests {
                 assert!(contrast(p.accent, p.surface) >= 4.5);
                 assert!(contrast(p.ink, p.canvas) >= 7.0);
                 assert!(contrast(p.muted, p.surface) >= 4.5);
-                assert!(contrast(p.muted, p.sidebar) >= 4.5);
+                assert!(contrast(p.rail_muted, p.sidebar) >= 4.5);
+                assert!(contrast(p.rail_text, p.rail_active) >= 4.5);
+                assert!(contrast(p.rail_marker, p.rail_active) >= 3.0);
                 assert!(contrast(p.ink, p.wash) >= 7.0);
             }
         }
