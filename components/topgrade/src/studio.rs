@@ -41,6 +41,7 @@ mod strict_json;
 mod terminal_profile;
 #[cfg(test)]
 mod tests;
+pub(crate) mod tldr;
 mod xcode;
 
 const SCHEMA: u32 = 1;
@@ -80,7 +81,13 @@ impl ExecuteStep for Step {
             Self::GithubCliSkills => github_skills::run(),
             Self::Helm => helm::run(),
             Self::LlvmHead | Self::LlvmStable => bail!("LLVM changes require a dedicated Studio review"),
-            Self::Tldr => tool_command(&resolve_tool("tldr")?)?.arg("--update").status_checked(),
+            Self::Tldr => {
+                let tool = resolve_tool("tldr")?;
+                let home = account_home()?;
+                tldr::update(&home.join(".config"), &home.join("Library/Caches"), || {
+                    Ok(crate::executor::Executor::Wet(tool_command(&tool)?))
+                })
+            }
         }
     }
 }
@@ -291,6 +298,19 @@ fn lock(state: &Path) -> Result<File> {
         Err(error) => return Err(error).wrap_err("Could not acquire Studio maintenance lock"),
     }
     Ok(file)
+}
+
+fn move_directory(source: &Path, dest: &Path, swap: bool) -> Result<()> {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt};
+    let source = CString::new(source.as_os_str().as_bytes())?;
+    let dest = CString::new(dest.as_os_str().as_bytes())?;
+    let flags = if swap { libc::RENAME_SWAP } else { libc::RENAME_EXCL };
+    // Keep the active directory continuously present during replacement.
+    if unsafe { libc::renamex_np(source.as_ptr(), dest.as_ptr(), flags) } == 0 {
+        Ok(())
+    } else {
+        Err(io::Error::last_os_error().into())
+    }
 }
 
 fn exists(path: &Path) -> Result<bool> {

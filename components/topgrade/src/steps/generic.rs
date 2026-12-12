@@ -1518,6 +1518,14 @@ pub fn run_tldr(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("tldr");
 
+    #[cfg(target_os = "macos")]
+    if !ctx.run_type().dry() {
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| HOME_DIR.join("Library/Caches"));
+        return crate::studio::tldr::update(&XDG_DIRS.config_dir(), &cache, || Ok(ctx.execute(&tldr)));
+    }
     ctx.execute(tldr).arg("--update").status_checked()
 }
 

@@ -164,6 +164,8 @@ macOS 先独立核对每个写入任务的目标、版本或缓存摘要，再�
 
 TLDR 刷新会按 tealdeer 选择的下载语言替换缓存。多语言用户应在 `tldr --show-paths` 显示的配置文件中显式指定 `[updates]` 下的 `download_languages`，例如 `["en", "zh"]`。受管 GUI 进程使用受限环境，单靠交互 shell 的语言变量可能让刷新丢失中文等缓存。验收时分别核对各语言页面。 [tealdeer 下载配置](https://docs.tealdeer.org/latest/config_updates.html)
 
+macOS CLI 和 GUI 在 tealdeer 使用标准目录、官方源和显式语言列表时，先更新同卷临时缓存。官方发布包下载遇到 EOF、连接重置或超时，会改用一次 GitHub codeload 的 `tldr-pages/tldr` 主分支快照，保留许可证并只提取所选语言。快照可能比发布包更新。所有语言都有可读页面后才切换目录。自定义源、其他布局和未明确指定语言的配置交给原客户端更新。
+
 Windows 在 LTSC 2021 和 LTSC 2024 分开记录系统版本、预览产物摘要、Studio 启动、WinGet 清单和实际权限提示。对同一来源中有唯一 ID 的非关键包，先记录已安装版本和明确目标版本，再执行 Studio 显示的单包终端命令，核对退出码和升级后的版本。两代设备各自通过后再开放 GUI 单包写入。
 
 ### Windows DNS 隔离验收
