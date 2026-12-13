@@ -2968,6 +2968,18 @@ pub fn run_zvm(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(zvm).arg("upgrade").status_checked()
 }
 
+fn bun_is_canary(revision: &str) -> Result<bool> {
+    let version = Version::parse(revision.trim()).wrap_err("Invalid bun --revision output")?;
+    Ok(version.pre.as_str().split('.').next() == Some("canary"))
+}
+
+fn verify_bun_channel(before: &str, after: &str) -> Result<()> {
+    if bun_is_canary(before)? != bun_is_canary(after)? {
+        bail!("Bun changed release channel during upgrade: {before} -> {after}");
+    }
+    Ok(())
+}
+
 pub fn run_bun(ctx: &ExecutionContext) -> Result<()> {
     let bun = require("bun")?;
 
@@ -2983,12 +2995,51 @@ pub fn run_bun(ctx: &ExecutionContext) -> Result<()> {
 
     // If `bun` is a descendant of `bun_install_env`, then Bun is installed
     // through the official script
-    if bun.is_descendant_of(&bun_install_env) {
-        print_separator("Bun");
+    if bun_install_env.as_os_str().is_empty() || !bun.starts_with(&bun_install_env) {
+        return Err(SkipStep("Not installed through the official script".to_string()).into());
+    }
+    print_separator("Bun");
+    let revision = || -> Result<String> {
+        let output = ctx.execute(&bun).always().arg("--revision").output_checked_utf8()?;
+        Ok(output.stdout.trim().to_owned())
+    };
+    let before = revision()?;
+    let mut upgrade = ctx.execute(&bun);
+    upgrade.arg("upgrade");
+    if bun_is_canary(&before)? {
+        upgrade.arg("--canary");
+    }
+    upgrade.status_checked()?;
+    if !ctx.run_type().dry() {
+        let after = revision()?;
+        verify_bun_channel(&before, &after)?;
+        println!("Bun: {after}");
+    }
+    Ok(())
+}
 
-        ctx.execute(bun).arg("upgrade").status_checked()
-    } else {
-        Err(SkipStep("Not installed through the official script".to_string()).into())
+#[cfg(test)]
+mod bun_tests {
+    use super::*;
+
+    #[test]
+    fn channel_is_determined_by_prerelease_not_build_metadata() -> Result<()> {
+        assert!(bun_is_canary("1.5.0-canary.1+abc1234\r\n")?);
+        assert!(!bun_is_canary("1.4.5+canary")?);
+        assert!(!bun_is_canary("1.4.5-canaryish")?);
+        assert!(bun_is_canary("unknown").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn channel_check_allows_new_commits_and_detects_channel_switches() -> Result<()> {
+        let preview = "1.5.0-canary.1+abc1234";
+        verify_bun_channel(preview, "1.5.0-canary.1+ffeedd0")?;
+        verify_bun_channel("1.4.4+abc1234", "1.4.5")?;
+        assert!(verify_bun_channel(preview, "1.4.5").is_err());
+        assert!(verify_bun_channel("1.4.5", preview).is_err());
+        assert!(verify_bun_channel(preview, "").is_err());
+        Ok(())
     }
 }
 

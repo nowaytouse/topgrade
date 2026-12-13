@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- 官方安装的 Bun 更新前读取实际修订号，Canary 显式使用 `bun upgrade --canary`。更新后复核渠道，切换渠道或无法识别版本时报告错误。Scoop 管理的 Bun 继续使用原有的包校验。
+
 - Windows 的 Scoop 滚动更新会先核对 Bun Canary 缓存与官方摘要。下载地址已指向其他构建时保留现有安装，报告 `PARTIAL` 和待同步的文件。旧修订号差异需由本地 Versions 历史、缓存包及包内程序共同验证。
 - WSL 稳定版遇到 HTTP 403 或 429 并转用 WinGet 时，默认显示状态码和回退渠道。详细模式保留原始输出。
 
