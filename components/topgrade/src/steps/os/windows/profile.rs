@@ -14,6 +14,7 @@ mod creative;
 mod legacy;
 mod ollama;
 mod python;
+mod rake;
 mod scoop;
 
 const LOG: &str = r"设备维护与记录\软件更新日志";
@@ -26,6 +27,7 @@ pub(crate) fn name(step: Step) -> &'static str {
         Step::WindowsPythonPreview => "Python preview (uv)",
         Step::WindowsPythonLauncher => "Python launcher registrations",
         Step::WindowsScoopRolling => "Scoop rolling runtimes",
+        Step::WindowsRake => "Ruby tools (Rake)",
         Step::WindowsNushellPlugins => "Nushell bundled plugins",
         Step::WindowsOllamaModels => "Local Ollama models",
         _ => unreachable!(),
@@ -77,6 +79,7 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
             scoop::rolling(ctx, check),
             Path::new(LOG).join("ScoopRolling-latest.json"),
         ),
+        Step::WindowsRake => (rake::update(mode, check), Path::new(LOG).join("Rake-latest.json")),
         Step::WindowsNushellPlugins => (
             scoop::plugins(mode, check),
             Path::new(LOG).join("NushellPlugins-latest.json"),

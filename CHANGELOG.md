@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows 新增可选的 `windows_rake` 步骤。只查 Rake 的官方发布信息，网络读取中断时有限重试。安装前核对 SHA-256，安装后验证实际加载的版本，不重复执行安装。
+
 - 官方安装的 Bun 更新前读取实际修订号，Canary 显式使用 `bun upgrade --canary`。更新后复核渠道，切换渠道或无法识别版本时报告错误。Scoop 管理的 Bun 继续使用原有的包校验。
 
 - Windows 的 Scoop 滚动更新会先核对 Bun Canary 缓存与官方摘要。下载地址已指向其他构建时保留现有安装，报告 `PARTIAL` 和待同步的文件。旧修订号差异需由本地 Versions 历史、缓存包及包内程序共同验证。

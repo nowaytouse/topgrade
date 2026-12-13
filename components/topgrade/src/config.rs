@@ -2677,6 +2677,7 @@ mod test {
         assert_eq!(config.auto_retry(Step::CustomCommands, "other"), 2);
         assert_eq!(config.auto_retry(Step::Gcloud, "self-managed"), 2);
         assert_eq!(config.auto_retry(Step::DotnetDaily, "daily"), 0);
+        assert_eq!(config.auto_retry(Step::WindowsRake, "Ruby tools (Rake)"), 0);
         assert_eq!(config.auto_retry(Step::DotnetupPreview, "preview"), 0);
     }
 

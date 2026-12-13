@@ -30,14 +30,14 @@ Only an exact dotnetup TLS error resolving the Microsoft x64 daily or preview ch
 
 ## Rolling applications and Python launcher
 
-The Windows x64 profile can maintain seven additional steps. Add the selected names to the existing Windows section. Remove the corresponding old commands and Python post-command when enabling their native equivalents.
+The Windows x64 profile can maintain eight additional steps. Add the selected names to the existing Windows section. Remove the corresponding old commands and Python post-command when enabling their native equivalents.
 
 ~~~toml
 [windows]
 profile_steps = [
     "windows_krita_next", "windows_power_toys_preview", "windows_scoop_rolling",
     "windows_nushell_plugins", "windows_ollama_models", "windows_python_preview",
-    "windows_python_launcher",
+    "windows_python_launcher", "windows_rake",
 ]
 ~~~
 
@@ -46,6 +46,7 @@ profile_steps = [
 | Krita Next | Official KDE CI x64 build, signed installer, build revision, closed application and preference backup. Removes verified preference backups after a successful update; preserves them on verification failure. Retains the verified installer on the staging drive. |
 | PowerToys preview | Official per-user x64 release, preview policy, release checksum, Microsoft signature and module preferences. |
 | Scoop rolling | Existing, unheld versions-bucket Node nightly and Bun canary, package checksums, downgrade guard and runtime readback. |
+| Ruby tools (Rake) | Replace the custom `gem.cmd update rake --no-document` entry with `windows_rake` if Rake is already installed and RubyGems.org is the only configured source. Queries the individual release, checks its SHA-256 before a single local install, then verifies the loaded version. Only remote reads can retry. |
 | Nushell plugins | Registers the five plugins bundled with Scoop Nushell and reads the registry back. |
 | Local Ollama models | Pulls only models already present on the loopback server. Rechecks inventory before each pull and releases a temporary server after use. Select this profile instead of the general Ollama updater to avoid duplicate pulls. |
 | Python preview | Selects an Astral Windows x64 CPython prerelease from uv metadata and verifies the default runtime, standard library and launcher. |

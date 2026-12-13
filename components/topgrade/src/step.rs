@@ -73,6 +73,7 @@ pub enum Step {
     WindowsKritaNext,
     WindowsPowerToysPreview,
     WindowsScoopRolling,
+    WindowsRake,
     WindowsNushellPlugins,
     WindowsOllamaModels,
     WindowsPythonPreview,
@@ -230,6 +231,7 @@ impl Step {
             Self::WindowsKritaNext
                 | Self::WindowsPowerToysPreview
                 | Self::WindowsScoopRolling
+                | Self::WindowsRake
                 | Self::WindowsNushellPlugins
                 | Self::WindowsOllamaModels
                 | Self::WindowsPythonPreview
@@ -407,6 +409,7 @@ impl Step {
             WindowsKritaNext
             | WindowsPowerToysPreview
             | WindowsScoopRolling
+            | WindowsRake
             | WindowsNushellPlugins
             | WindowsOllamaModels
             | WindowsPythonPreview
@@ -1095,6 +1098,7 @@ pub(crate) fn default_steps() -> Vec<Step> {
         WindowsKritaNext,
         WindowsPowerToysPreview,
         WindowsScoopRolling,
+        WindowsRake,
         WindowsNushellPlugins,
         WindowsOllamaModels,
         WindowsPythonPreview,
