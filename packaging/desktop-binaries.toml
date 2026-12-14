@@ -1,0 +1,4 @@
+# The CI archive contains all three desktop entry points on macOS and Windows.
+packages = ["devenv-studio"]
+target_dir = "target"
+inputs = ["Cargo.toml", "Cargo.lock", "SmartBuild.lock", "rust-toolchain.toml", "crates"]

@@ -23,7 +23,17 @@ Use the repository's rolling nightly Rust toolchain. On Windows x64, open PowerS
 cargo run --locked -p devenv-studio --bin topgrade-gui
 ```
 
-On macOS, start the application with Cargo.
+Install the pinned [Smart Build](https://github.com/nowaytouse/smart-build) with Bash or Git Bash once per lock revision.
+
+```sh
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
+smart-build --config packaging/desktop-binaries.toml
+smart-build --config packaging/desktop-binaries.toml --check
+```
+
+For a local macOS bundle, use `smart-build --stage` to inspect the signed candidate, `smart-build` to refresh `Topgrade.app`, and `smart-build --check` to verify it. Use `smart-build --adopt` once for a trusted existing app without a receipt, keeping its backup.
+
+To run a development build on macOS, use Cargo.
 
 ```sh
 cargo run --locked -p devenv-studio --bin topgrade-gui

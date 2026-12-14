@@ -213,12 +213,18 @@ sudo apt-get install libxkbcommon-dev libwayland-dev libegl1-mesa-dev libfontcon
 
 ## 开发与交付
 
+首次使用或 `SmartBuild.lock` 更新后，在 Bash 或 Git Bash 下安装固定的 [Smart Build](https://github.com/nowaytouse/smart-build)。
+
 ```sh
 cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo build --release --locked -p devenv-studio
+cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
+smart-build --config packaging/desktop-binaries.toml
+smart-build --config packaging/desktop-binaries.toml --check
 ```
+
+macOS 只需要应用包时，用 `smart-build --stage` 检查临时签名的候选包。运行 `smart-build` 更新根目录的 `Topgrade.app`，用 `smart-build --check` 核对。首次接管已确认可信的旧包，用 `smart-build --adopt` 保留原包。开发期的版本化调试预览继续使用 Python 脚本。
 
 工作区包含 `studio-core`（配置与计划）、`studio-platform`（注册表与恢复）、`studio-deployment`（软件、功能、维护及进程历史）和 `devenv-studio`（原生界面与命令行）。设计与首版边界见 [DESIGN.md](docs/DESIGN.md)，验证记录见 [VALIDATION.md](docs/VALIDATION.md)，版本选择与发布检查点见 [RELEASING.md](docs/RELEASING.md)。
 

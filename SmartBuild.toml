@@ -1,0 +1,21 @@
+packages = ["devenv-studio"]
+bins = ["topgrade-gui"]
+jobs = 2
+target_dir = "target"
+inputs = ["Cargo.toml", "Cargo.lock", "SmartBuild.lock", "rust-toolchain.toml", "crates"]
+
+[app]
+name = "Topgrade"
+executable = "topgrade-gui"
+identifier = "io.github.nowaytouse.ltsc-studio"
+resources = ["LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"]
+
+[app.macos]
+plist = "packaging/macos/Info.plist"
+version_manifest = "Cargo.toml"
+
+[app.macos.resource_map]
+docs = "docs"
+examples = "examples"
+data = "data"
+third-party = "third-party"
