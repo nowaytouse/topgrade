@@ -210,13 +210,38 @@ fn crane(
     args: &[&str],
     anonymous: Option<&Path>,
 ) -> Result<std::result::Result<String, RegistryFailure>> {
+    crane_with_timeout(executable, root, args, anonymous, process::QUERY_TIMEOUT)
+}
+
+fn crane_with_timeout(
+    executable: &Path,
+    root: &Path,
+    args: &[&str],
+    anonymous: Option<&Path>,
+    timeout: Duration,
+) -> Result<std::result::Result<String, RegistryFailure>> {
     for attempt in 0..3 {
+        if attempt > 0 {
+            thread::sleep(Duration::from_secs(1));
+        }
+        ensure!(!crate::ctrlc::interrupted(), "Registry lookup interrupted");
         let mut command = process::command(executable, root);
         command.args(args);
         if let Some(config) = anonymous {
             command.env("DOCKER_CONFIG", config).env_remove("REGISTRY_AUTH_FILE");
         }
-        let output = process::capture(command, process::QUERY_TIMEOUT)?;
+        let output = match process::capture(command, timeout) {
+            Ok(output) => output,
+            Err(error) if error.is::<process::CommandTimeout>() => {
+                eprintln!(
+                    "crane {} timed out after {timeout:?} (attempt {}/3)",
+                    args[0],
+                    attempt + 1
+                );
+                continue;
+            }
+            Err(error) => return Err(error),
+        };
         if output.status.success() {
             return Ok(Ok(output.stdout));
         }
@@ -239,9 +264,6 @@ fn crane(
             "504 gateway timeout",
         ]) {
             return Ok(Err(RegistryFailure::Other));
-        }
-        if attempt < 2 {
-            thread::sleep(Duration::from_secs(1));
         }
     }
     Ok(Err(RegistryFailure::Retryable))
@@ -475,6 +497,27 @@ mod tests {
             "1.91-bookworm"
         );
         assert_eq!(pick_tag("3.0", ["2.9"].into_iter()), "3.0");
+        Ok(())
+    }
+
+    #[test]
+    fn registry_read_recovers_after_timeout_but_does_not_retry_denied_requests() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let root = temp.path();
+        let query = |script| {
+            crane_with_timeout(
+                Path::new("/bin/sh"),
+                root,
+                &["-c", script],
+                None,
+                Duration::from_millis(500),
+            )
+        };
+        let result = query("if ! test -f first; then touch first; exec /bin/sleep 15; fi; echo ok")?;
+        assert!(matches!(result, Ok(text) if text.trim() == "ok"));
+        let result = query("echo attempt >> count; echo denied >&2; exit 1")?;
+        assert!(matches!(result, Err(RegistryFailure::Other)));
+        assert_eq!(std::fs::read_to_string(root.join("count"))?, "attempt\n");
         Ok(())
     }
 

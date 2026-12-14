@@ -51,7 +51,13 @@ static SIGNAL_WAKE_ERROR: AtomicI32 = AtomicI32::new(0);
 // must never write to a closed descriptor that has been reused for another file.
 static SIGNAL_PIPE: OnceLock<[OwnedFd; 2]> = OnceLock::new();
 
-pub(super) fn run() -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Upgrade,
+    Recover,
+}
+
+pub(super) fn run(mode: Mode) -> Result<()> {
     super::user_only()?;
     let state = match env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
@@ -66,7 +72,7 @@ pub(super) fn run() -> Result<()> {
         git_config_index: None,
         rolling_z3_for_llvm: false,
     }
-    .run()
+    .run(mode)
 }
 
 struct Headsync {
@@ -121,9 +127,9 @@ impl Headsync {
         command
     }
 
-    fn run(mut self) -> Result<()> {
+    fn run(mut self, mode: Mode) -> Result<()> {
         let mut signals = DeferredSignals::install()?;
-        let result = self.run_locked();
+        let result = self.run_locked(mode);
         signals.restore()?;
         let signal = DEFERRED_SIGNAL.swap(0, Ordering::Relaxed);
         if signal != 0 {
@@ -135,7 +141,7 @@ impl Headsync {
         result
     }
 
-    fn run_locked(&mut self) -> Result<()> {
+    fn run_locked(&mut self, mode: Mode) -> Result<()> {
         let _lock = journal::lock(&self.state)?;
         // Restore pre-existing formula overlays and ordinary ABI journals
         // before touching LLVM. In particular, a pending JPEG XL or consumer
@@ -168,9 +174,15 @@ impl Headsync {
         for step in [super::Step::LlvmStable, super::Step::LlvmHead] {
             super::llvm::automatic_journal(&self.state.canonicalize()?, step)?;
         }
-        activation::finish(&self.state, &brew_prefix).wrap_err(crate::error::NoAutomaticRetry(
-            "Verify activation from the previous Homebrew batch before starting another".into(),
-        ))?;
+        self.finish_activation(&brew_prefix)
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Verify activation from the previous Homebrew batch before starting another".into(),
+            ))?;
+
+        if mode == Mode::Recover {
+            println!("Homebrew recovery checks complete. No new upgrades requested.");
+            return Ok(());
+        }
 
         let result = self.upgrade(&txn);
         if result.is_ok() {
@@ -1096,6 +1108,24 @@ impl Headsync {
         }
     }
 
+    fn finish_activation(&self, prefix: &Path) -> Result<()> {
+        activation::finish(&self.state, prefix, |keg| {
+            // Never ask brew link to choose the newest keg. An interrupted
+            // installation can have a newer receipt but no installed formula.
+            let ruby = r#"
+                require "keg"
+                path = Pathname(ARGV.fetch(0))
+                keg = Keg.new(path)
+                keg.lock do
+                  linked = HOMEBREW_PREFIX/"var/homebrew/linked"/keg.name
+                  abort "Homebrew selection changed" unless keg.optlinked? && !linked.exist? && !linked.symlink?
+                  keg.link(overwrite: false)
+                end
+            "#;
+            status(self.brew(&["ruby", "-e", ruby, "--"]).arg(keg))
+        })
+    }
+
     fn apply_formula_batch(
         &self,
         prefix: &Path,
@@ -1111,7 +1141,7 @@ impl Headsync {
                 .args(batch)
                 .envs(settings.iter().copied()),
         );
-        let verify = activation::finish(&self.state, prefix);
+        let verify = self.finish_activation(prefix);
         match (upgrade, verify) {
             (Err(upgrade), Err(verify)) => bail!("{upgrade:#}; {verify:#}"),
             (upgrade, verify) => upgrade.and(verify),

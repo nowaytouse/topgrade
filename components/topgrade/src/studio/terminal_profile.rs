@@ -9,7 +9,8 @@ const MAS: &str = "/opt/homebrew/bin/mas";
 pub(super) fn run(id: &str, mode: RunType) -> Result<()> {
     let action: fn() -> Result<()> = match id {
         "betterdisplay_preview" => preview::betterdisplay,
-        "brew_headsync" => headsync::run,
+        "brew_headsync" => || headsync::run(headsync::Mode::Upgrade),
+        "brew_headsync_recover" => || headsync::run(headsync::Mode::Recover),
         "gradle_nightly" => gradle::run,
         "krita_next" => preview::krita_next,
         "mas_verified" => mas,

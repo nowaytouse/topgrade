@@ -33,7 +33,7 @@ fn fixture_child() {
         git_config_index: None,
         rolling_z3_for_llvm: false,
     }
-    .run()
+    .run(super::Mode::Upgrade)
     .unwrap_or_else(|error| {
         if env::var_os("TEST_REQUIRE_NO_REPLAY").is_some() {
             assert!(error.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());

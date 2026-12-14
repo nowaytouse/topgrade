@@ -41,10 +41,10 @@ use crate::{
     terminal::print_warning,
 };
 
+#[cfg(any(windows, target_os = "macos"))]
+mod cursor_output;
 #[cfg(target_os = "macos")]
 mod cursor_update;
-#[cfg(windows)]
-mod cursor_windows;
 
 #[cfg(target_os = "linux")]
 pub static IS_WSL: LazyLock<bool> = LazyLock::new(|| {
@@ -868,14 +868,18 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
         .arg("--update-extensions");
     #[cfg(target_os = "macos")]
     if matches!(variant, VSCodeVariant::Cursor) {
-        cursor_update::run(&mut command, std::time::Duration::from_secs(360))
-            .inspect_err(|error| eprintln!("Cursor extensions: {error:#}"))?;
+        cursor_update::run(
+            &mut command,
+            std::time::Duration::from_secs(360),
+            ctx.config().verbose(),
+        )
+        .inspect_err(|error| eprintln!("Cursor extensions: {error:#}"))?;
     } else {
         command.status_checked()?;
     }
     #[cfg(windows)]
     if matches!(variant, VSCodeVariant::Cursor) {
-        cursor_windows::run(&mut command, ctx.config().verbose())?;
+        cursor_output::run(&mut command, ctx.config().verbose())?;
     } else {
         command.status_checked()?;
     }

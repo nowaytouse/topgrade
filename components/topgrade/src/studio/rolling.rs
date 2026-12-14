@@ -177,7 +177,73 @@ fn swift_dependencies_empty(manifest: &str) -> bool {
     serde_json::from_str::<Manifest>(manifest).is_ok_and(|parsed| parsed.dependencies.is_empty())
 }
 
-fn execute(surface: &Surface, log: &mut File) -> Result<(Status, Vec<String>)> {
+// Persist classifications, never raw Cargo diagnostics (which can contain registry credentials).
+fn cargo_failure(output: &process::Output) -> (Status, &'static str) {
+    if output.contains_any(&["failed to select a version", "could not resolve this conflict"]) {
+        (Status::Breaking, "dependency resolution conflict")
+    } else if output.contains_any(&[
+        "certificate",
+        "invalid peer",
+        "unauthorized",
+        "forbidden",
+        "authentication failed",
+        "checksum",
+    ]) {
+        (Status::Failed, "registry trust, authentication or integrity failure")
+    } else if output.contains_any(&["failed to parse manifest", "invalid manifest", "invalid type:"]) {
+        (Status::Failed, "invalid manifest")
+    } else if output.contains_any(&[
+        "timed out",
+        "timeout was reached",
+        "connection reset",
+        "unexpected eof",
+        "could not resolve host",
+        "temporary failure",
+        "502 bad gateway",
+        "503 service unavailable",
+        "504 gateway timeout",
+    ]) {
+        (Status::Retryable, "transient registry or Git transport failure")
+    } else {
+        (Status::Failed, "unclassified Cargo error")
+    }
+}
+
+fn run_cargo(
+    executable: &Path,
+    root: &Path,
+    args: &[String],
+    log: &mut File,
+    unchanged: impl Fn() -> Result<bool>,
+) -> Result<Option<(Status, String)>> {
+    let _guard = CARGO_LOCK
+        .lock()
+        .map_err(|_| color_eyre::eyre::eyre!("Cargo update lock was poisoned"))?;
+    let mut retried = false;
+    loop {
+        let mut child = process::command(executable, root);
+        child.args(args);
+        let output = process::capture(child, process::UPDATE_TIMEOUT)?;
+        writeln!(log, "[exit {}]", output.status)?;
+        if output.status.success() {
+            return Ok(None);
+        }
+        let (status, reason) = cargo_failure(&output);
+        eprintln!("Cargo: {reason} ({})", output.status);
+        if status == Status::Retryable && !retried {
+            thread::sleep(std::time::Duration::from_secs(1));
+            if !crate::ctrlc::interrupted() && unchanged()? {
+                writeln!(log, "{reason}, retrying unchanged Cargo command once")?;
+                log.sync_data()?;
+                retried = true;
+                continue;
+            }
+        }
+        return Ok(Some((status, format!("{reason} → {}", output.status))));
+    }
+}
+
+fn execute(surface: &Surface, log: &mut File, unchanged: impl Fn() -> Result<bool>) -> Result<(Status, Vec<String>)> {
     match &surface.action {
         Action::Commands(commands) => {
             for args in commands {
@@ -195,15 +261,13 @@ fn execute(surface: &Surface, log: &mut File) -> Result<(Status, Vec<String>)> {
                         continue;
                     }
                 }
-                let _cargo = if args[0] == "cargo" {
-                    Some(
-                        CARGO_LOCK
-                            .lock()
-                            .map_err(|_| color_eyre::eyre::eyre!("Cargo update lock was poisoned"))?,
-                    )
-                } else {
-                    None
-                };
+                if args[0] == "cargo" {
+                    if let Some((status, reason)) = run_cargo(&executable, &surface.root, &args[1..], log, &unchanged)?
+                    {
+                        return Ok((status, vec![format!("{pretty}: {reason}")]));
+                    }
+                    continue;
+                }
                 let mut child = process::command(&executable, &surface.root);
                 child.args(&args[1..]);
                 if args[0] == "pinact" {
@@ -212,12 +276,7 @@ fn execute(surface: &Surface, log: &mut File) -> Result<(Status, Vec<String>)> {
                 let output = process::capture(child, process::UPDATE_TIMEOUT)?;
                 writeln!(log, "[exit {}]", output.status)?;
                 if !output.status.success() {
-                    let breaking = args[0] == "cargo"
-                        && output.contains_any(&["failed to select a version", "could not resolve this conflict"]);
-                    return Ok((
-                        if breaking { Status::Breaking } else { Status::Failed },
-                        vec![format!("{pretty} → {}", output.status)],
-                    ));
+                    return Ok((Status::Failed, vec![format!("{pretty} → {}", output.status)]));
                 }
             }
             Ok((Status::Current, Vec::new()))
@@ -317,15 +376,23 @@ fn process_repo(
         )?;
         log.sync_data()?;
         let started = Instant::now();
-        let (mut status, failures) =
-            execute(surface, &mut log).unwrap_or_else(|error| (Status::Failed, vec![format!("{error:#}")]));
+        let (mut status, failures) = execute(surface, &mut log, || {
+            Ok(files::git_head(repo)? == baseline
+                && files::git_status(repo, "before Cargo retry")?.is_empty()
+                && files::snapshot(repo)? == current)
+        })
+        .unwrap_or_else(|error| (Status::Failed, vec![format!("{error:#}")]));
         let after = files::snapshot(repo)?;
         let changed = files::changed(&current, &after);
         current = after;
         if !changed.is_empty() {
             status = match status {
                 Status::Current => Status::Rolled,
-                Status::Failed | Status::Skipped | Status::PolicySkipped | Status::UpstreamMissing => Status::Partial,
+                Status::Failed
+                | Status::Retryable
+                | Status::Skipped
+                | Status::PolicySkipped
+                | Status::UpstreamMissing => Status::Partial,
                 other => other,
             };
         }
@@ -500,6 +567,45 @@ mod tests {
         ] {
             assert!(!swift_dependencies_empty(manifest));
         }
+    }
+
+    #[test]
+    fn cargo_retries_only_transient_failures_without_changes() -> Result<()> {
+        for (unchanged, attempts) in [(true, "12"), (false, "1")] {
+            let temp = tempfile::tempdir()?;
+            let mut log = tempfile::tempfile()?;
+            let script = "if test -f count; then printf 2 >> count; exit 0; fi; printf 1 > count; echo 'connection reset' >&2; exit 1";
+            let result = run_cargo(
+                Path::new("/bin/sh"),
+                temp.path(),
+                &["-c".into(), script.into()],
+                &mut log,
+                || Ok(unchanged),
+            )?;
+            assert_eq!(result.is_none(), unchanged);
+            assert_eq!(std::fs::read_to_string(temp.path().join("count"))?, attempts);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_diagnostics_classify_failures_without_persisting_credentials() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        for (detail, expected) in [
+            ("connection reset by peer", Status::Retryable),
+            ("timed out then certificate rejected", Status::Failed),
+            ("failed to select a version", Status::Breaking),
+            ("failed to parse manifest", Status::Failed),
+            ("unexpected non-network failure", Status::Failed),
+        ] {
+            let mut command = process::command(Path::new("/bin/sh"), temp.path());
+            command.args(["-c", r#"echo "private-fixture $1" >&2; exit 1"#, "test", detail]);
+            let output = process::capture(command, process::QUERY_TIMEOUT)?;
+            let (status, reason) = cargo_failure(&output);
+            assert_eq!(status, expected);
+            assert!(!reason.contains("private-fixture"));
+        }
+        Ok(())
     }
 
     #[test]

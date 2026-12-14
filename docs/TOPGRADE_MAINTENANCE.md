@@ -87,13 +87,17 @@ GitHub CLI 对 Gemini 中已核对的旧版 `discovering-gcp-data-assets` 单独
 
 取消在当前步骤结束后生效。超时或无法证明子进程结束时，保留中断记录，暂停新的维护操作。先检查任务和现存变更，再在终端运行已安装 Topgrade 的 `--studio-acknowledge-interruption`。如果中断记录缺少可核验的进程组信息，先人工确认没有残余进程并核验更新器状态，再保留该记录作恢复依据。
 
-查询 Docker Hub 的官方 `library` 镜像标签与摘要时，使用临时空的凭据配置，避免调用系统凭据助手。其他镜像仍使用现有认证配置。限流和网络失败继续报告为未完成。
+查询 Docker Hub 的官方 `library` 镜像标签与摘要时，使用临时空的凭据配置，避免调用系统凭据助手。其他镜像仍使用现有认证配置。查询超时或连接中断时，最多尝试三次。限流或重试耗尽会报告未完成。Cargo 只在明确的临时网络故障且 Git 基线、工作区和依赖快照仍未改变时重试一次。日志仅记录错误类别，避免写入私有仓库地址和认证信息。
 
 Homebrew 公式步骤先刷新目录，再扫描并升级过期公式。所有 tap 干净时使用常规 `brew update`。存在本地改动时，公式步骤改用 Git 刷新 `homebrew/core` 和 tap 目录，并保留本地补丁。包含最新上游提交的 tap 直接报告当前，缺少的提交只在能快进且来件路径与本地改动不重叠时合入。分叉、路径重叠或缺少跟踪分支会延期，日志列出原因。这个分支的目录刷新使用 Git 中的公式，Homebrew 程序和 API 缓存由常规 `brew update` 刷新。仅指向自身的未跟踪 tap 显示为本地专用目录。官方 core 刷新失败时，公式升级停止。升级后再次核对本轮请求的公式。目录延期或仍有公式过期时，摘要显示“部分完成”并返回非零退出码。固定版本和独立管理的公式仍会列出排除原因。
 
 tap 负责构建配方和自定义参数。已经按 HEAD 安装的 `nyamiiko/tools/libavif` 由公式中的官方 Git `main` 和 Topgrade 的 `--fetch-HEAD` 跟踪。只有上游改动触及构建要求、依赖版本、自定义参数或验证时，才需要更新这份公式。
 
 ### 滚动更新的故障复盘与验收
+
+`nyamiiko/headfixes/opencv` 继续跟踪 `5.x`。Git 下载策略从实际检出的源码确定 HEAD，防止 GitHub 分支在下载与编译之间前移而写错安装目录。激活时，带完整 Git 提交记录的 HEAD 必须与安装目录中的短提交一致。
+
+若 Homebrew 已取消原 HEAD 的链接，恢复程序只在 `opt` 仍指向原目录、原配方和来源记录完整、提交一致且没有其他链接占位时调用 Homebrew 恢复，不覆盖已有文件。原升级错误仍会报告。需要单独执行恢复时，在临时配置的 `[commands]` 下添加 `"Recover Homebrew" = "@studio:brew_headsync_recover"`，运行 `topgrade --config <path> --only custom_commands --custom-commands "Recover Homebrew"`。该步骤使用常规事务锁，处理已有事务和链接记录，在刷新目录及启动新升级之前退出。
 
 LLVM 和 ExifTool 曾在计划阶段与编译阶段看到不同的 HEAD。另一次升级改变了 llhttp 的动态库版本，下一步使用的 Homebrew Cargo 随即无法启动。Zsh 的并行安装失败后，旧 keg 仍在磁盘上，公共命令却已消失。这些故障横跨两条命令，单独测试某个构建或只看最后的退出码都容易漏掉。
 

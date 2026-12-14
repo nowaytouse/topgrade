@@ -162,6 +162,10 @@ fn read_pipe(pipe: impl Read + Send + 'static) -> mpsc::Receiver<Result<String>>
     receive
 }
 
+#[derive(Debug, thiserror::Error)]
+#[error("Dependency command exceeded its time limit ({0:?})")]
+pub(super) struct CommandTimeout(Duration);
+
 pub(super) fn capture(mut command: Command, timeout: Duration) -> Result<Output> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
     let mut child = command.spawn_checked()?;
@@ -183,10 +187,7 @@ pub(super) fn capture(mut command: Command, timeout: Duration) -> Result<Output>
                 break status;
             }
             ensure!(!crate::ctrlc::interrupted(), "Dependency command interrupted");
-            ensure!(
-                started.elapsed() < timeout,
-                "Dependency command exceeded its time limit"
-            );
+            ensure!(started.elapsed() < timeout, CommandTimeout(timeout));
             thread::sleep(Duration::from_millis(100));
         };
         Ok(Output {

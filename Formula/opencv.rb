@@ -25,7 +25,9 @@ class Opencv < Formula
   end
 
   head do
-    url "https://github.com/opencv/opencv.git", branch: "5.x"
+    # Use the fetched checkout for the keg version. GitHub's branch tip can
+    # advance between the parent installer and the long-running build process.
+    url "https://github.com/opencv/opencv.git", using: :git, branch: "5.x"
 
     resource "contrib" do
       url "https://github.com/opencv/opencv_contrib.git", branch: "5.x"
