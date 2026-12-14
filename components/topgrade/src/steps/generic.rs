@@ -43,6 +43,8 @@ use crate::{
 
 #[cfg(target_os = "macos")]
 mod cursor_update;
+#[cfg(windows)]
+mod cursor_windows;
 
 #[cfg(target_os = "linux")]
 pub static IS_WSL: LazyLock<bool> = LazyLock::new(|| {
@@ -871,7 +873,13 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
     } else {
         command.status_checked()?;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if matches!(variant, VSCodeVariant::Cursor) {
+        cursor_windows::run(&mut command, ctx.config().verbose())?;
+    } else {
+        command.status_checked()?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     command.status_checked()?;
 
     if !ctx.config().vscode_cleanup_obsolete_extensions() {
