@@ -19,6 +19,38 @@ GitHub CLI 技能更新先读取原生 JSON 跟踪状态；未 pin 且缺少来�
 
 Windows 的 .NET daily SDK 和 dotnetup preview 由内置 Rust 步骤更新。旧配置中的标准启动命令会自动转入内置步骤。[Windows 配置与部署](../components/topgrade/profiles/windows/README.md)
 
+## Windows 原生维护任务
+
+在 Topgrade 的 `[commands]` 下按需加入任务。未配置的任务不会自动启用。先用 `topgrade --only custom_commands --custom-commands "Project indexes" --dry-run` 检查选择。运行后查阅桌面「设备维护与记录 / 软件更新日志」中的任务报告。Windows 原生任务接受 `--windows-profile-check-only`，此开关不约束普通自定义命令。
+
+```toml
+[commands]
+"Neovim Nightly" = "@studio:neovim_nightly"
+"SQLite trunk and Python" = "@studio:sqlite_trunk"
+"AI preview" = "@studio:ai_preview"
+"npm bundled security" = "@studio:npm_bundled_security"
+"Skills coverage" = "@studio:skills_coverage"
+"CLI versions" = "@studio:cli_versions"
+"Project indexes" = "@studio:project_indexes"
+"Rolling project review" = "@studio:rolling_projects"
+```
+
+在 `%LOCALAPPDATA%\Topgrade\windows-maintenance.toml` 指定受信任的本机路径。只填写已启用任务的字段。以下路径为示例。
+
+```toml
+projects = ['C:\Projects\sample']
+ai = 'C:\Tools\AI'
+sqlite = 'C:\Tools\SQLite-Trunk'
+vcvars = 'C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+```
+
+- 项目索引在 `%LOCALAPPDATA%\Topgrade\project-indexes` 保存 HEAD、时间、已筛选的路径和 Git 对象标识，不复制源码。按目录名区分项目。
+- 滚动审查只处理干净仓库中的根工作区 Cargo.lock 及 GitHub Actions 工作流。在临时目录解析兼容依赖，使用 Git 标签核对有完整版本注释的 SHA，拒绝移动的标签，用 pinact 离线检查。新补丁先经 `git apply --check` 再保存到 `%LOCALAPPDATA%\Topgrade\reviews\<仓库名>\<HEAD>\review.patch`。未提交的修改、待审补丁和核验失败会显示 PARTIAL。审查补丁后按项目流程合入，新 HEAD 将独立记录。自动维护不会向仓库应用补丁或推送。
+- SQLite 使用官方 Git 仓库的 master 和 Visual Studio x64 工具链。每次检验 CLI、DLL 和独立 Python 进程的源码标识与数据库读写。新构建验证后替换专用目录中的 bin，保留 previous。系统 SQLite 不变。
+- AI 任务只用于已有且可复原的独立 Python 虚拟环境。用 uv 选择二进制预览包，验证 OpenCV、ONNX 模型及两套 CPU 推理，失败时尝试按安装前版本恢复。可用 `ai_index` 指定 HTTPS 镜像。npm 任务向官方公告接口查询 npm 所带 undici、ip-address 的实际版本，发现公告时停止并提示更新。
+- Neovim 任务适用于 Scoop 本地清单安装的 x64 Nightly。清单须位于 `%LOCALAPPDATA%\Topgrade\manifests\neovim-nightly.json`，下载地址为官方 nightly 的 nvim-win64.zip。依据 GitHub 发布的 SHA-256 生成新清单，保留 Scoop 校验并回读版本。没有选择该渠道时，Scoop 仍会优先处理同批其他软件。
+- Skills 核对全局 skills 锁文件和 GitHub CLI 清单。只更新有锁文件的全局安装，不为未知文件推断来源。Claude Code 延用现有插件更新步骤。CLI 版本任务记录可用命令的实际输出。
+
 ## Windows ClamAV 病毒库更新
 
 如果已经在 `%LOCALAPPDATA%\ClamAV\freshclam.conf` 配置了可用的 FreshClam，可以在现有的 `[windows]` 段加入 `clamav_user_config = true`。确保 `freshclam.exe` 在 PATH 中，并启用原生 `clam_av_db` 步骤。迁移时可移除同一病毒库的自定义更新入口，以免重复运行。先用 `topgrade --only clam_av_db --dry-run` 核对配置及调度范围，预演不会更新病毒库。

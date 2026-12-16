@@ -58,8 +58,15 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
     print_separator("gcloud");
     let mut delays = [2, 8].into_iter();
     let mut alternate = false;
+    // Windows cannot update its own in-use interpreter in quiet mode.
+    #[cfg(windows)]
+    let mut copied: Option<(tempfile::TempDir, std::path::PathBuf)> = None;
     loop {
         let mut command = mode.execute(gcloud);
+        #[cfg(windows)]
+        if let Some((_, python)) = &copied {
+            command.env("CLOUDSDK_PYTHON", python);
+        }
         if alternate {
             eprintln!("Retrying the rapid-channel manifest through dl-ssl.google.com");
             command.env(
@@ -74,6 +81,22 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
         else {
             return Ok(());
         };
+        #[cfg(windows)]
+        if copied.is_none()
+            && !output.status.success()
+            && bundled_refusal(&format!(
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            ))
+        {
+            copied = Some(
+                copy_bundled(mode, gcloud)
+                    .wrap_err(NoAutomaticRetry("Failed to prepare gcloud's temporary Python".into()))?,
+            );
+            println!("Using a temporary copy of Google Cloud CLI's bundled Python for this update.");
+            continue;
+        }
         display_output(&output).wrap_err(NoAutomaticRetry(
             "Could not display the gcloud component update result".into(),
         ))?;
@@ -109,8 +132,60 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
     }
 }
 
+#[cfg(windows)]
+fn bundled_refusal(text: &str) -> bool {
+    let Some((before, after)) =
+        text.split_once("ERROR: Cannot use bundled Python installation to update Google Cloud CLI in")
+    else {
+        return false;
+    };
+    before.trim() == START
+        && after.trim_start().starts_with("non-interactive mode.")
+        && after.contains("components copy-bundled-python")
+        && !after.contains("ERROR:")
+}
+#[cfg(windows)]
+fn copy_bundled(mode: RunType, gcloud: &std::path::Path) -> Result<(tempfile::TempDir, std::path::PathBuf)> {
+    use color_eyre::eyre::ensure;
+    let dir = tempfile::tempdir()?;
+    let ExecutorOutput::Wet(out) = mode
+        .execute(gcloud)
+        .env("TEMP", dir.path())
+        .env("TMP", dir.path())
+        .env("TMPDIR", dir.path())
+        .args(["components", "copy-bundled-python"])
+        .output()?
+    else {
+        unreachable!()
+    };
+    ensure!(
+        out.status.success(),
+        "gcloud copy-bundled-python failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let path = std::path::PathBuf::from(String::from_utf8(out.stdout)?.trim());
+    ensure!(
+        path.is_absolute()
+            && path.ends_with("python/python.exe")
+            && path.is_file()
+            && path.canonicalize()?.starts_with(dir.path().canonicalize()?),
+        "Unexpected gcloud temporary interpreter"
+    );
+    Ok((dir, path))
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    #[cfg(windows)]
+    fn only_retry_before_installation_on_bundled_refusal() {
+        let refusal = format!(
+            "{START}\r\n\r\nERROR: Cannot use bundled Python installation to update Google Cloud CLI in\r\nnon-interactive mode. Please run again in interactive mode.\r\n components copy-bundled-python"
+        );
+        assert!(bundled_refusal(&refusal));
+        assert!(!bundled_refusal(&format!("Installing...\n{refusal}")));
+        assert!(!bundled_refusal(&format!("{refusal}\nERROR: failed")));
+    }
     use super::*;
 
     #[cfg(unix)]

@@ -11,8 +11,13 @@ serde.workspace = true
 serde_json.workspace = true
 jsonc-parser = { version = "0.34.0", default-features = false, features = ["cst", "serde"] }
 studio-core.workspace = true
-studio-maintenance-protocol.workspace = true
 studio-platform.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+studio-maintenance-protocol.workspace = true
+
+[dev-dependencies]
+studio-maintenance-protocol.workspace = true
 
 [target.'cfg(windows)'.dependencies]
 winreg = "0.56"

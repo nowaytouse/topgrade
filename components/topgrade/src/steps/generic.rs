@@ -1629,8 +1629,10 @@ pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> 
     if let Some(id) = command.strip_prefix("@studio:") {
         #[cfg(target_os = "macos")]
         return crate::studio::run_native_profile(id, ctx.run_type());
-        #[cfg(not(target_os = "macos"))]
-        bail!("Studio native task {id} is available only on macOS");
+        #[cfg(windows)]
+        return crate::steps::os::windows::profile::automation::run(ctx, id);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        bail!("Studio native task {id} is unavailable on this platform");
     }
 
     #[cfg(unix)]

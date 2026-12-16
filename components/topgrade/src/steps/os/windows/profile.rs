@@ -10,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod automation;
 mod creative;
 mod legacy;
 mod ollama;

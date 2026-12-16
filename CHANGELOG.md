@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows 修复 gcloud 静默更新、过期 uv 目录误降级和 Neovim Nightly 阻塞其他 Scoop 更新的问题。新增可选项目索引、滚动依赖补丁审查、Skills 覆盖检查、npm 内置依赖检查、SQLite trunk、独立 AI 环境和命令版本核验。
+
 - macOS 的 Skills 更新按 GitHub 地址及修订共享检出目录，临时网络故障只重试下载一次，单个技能路径失效不再阻止同源其他技能更新。
 - 预览应用签名校验会指出异常资源。已安装的 Krita 校验失败时停止该步骤，避免重复尝试。
 
