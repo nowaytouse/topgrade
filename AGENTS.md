@@ -13,3 +13,7 @@
 - Do not monitor CI unless the user requests it.
 - Keep changes under Unreleased and do not bump package versions, create tags or publish releases for each task or conversation turn. Choose a version only at an explicitly authorized release checkpoint; follow docs/RELEASING.md.
 - Topgrade is the product name. topgrade is the update CLI, topgrade-gui is the desktop launcher, and devenv-studio remains the automation interface. Preserve intentional legacy CLI aliases, storage locations, bundle identity, schema fields, catalog IDs and authenticated history unless a separately reviewed migration requires changing them.
+
+## Commit attribution
+
+When Codex contributes to a change, include `Co-authored-by: Codex <267193182+codex@users.noreply.github.com>` once in the commit trailers. Omit it for changes made without Codex. Preserve existing authors and co-authors.
