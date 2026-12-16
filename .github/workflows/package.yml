@@ -22,9 +22,10 @@ jobs:
       - name: Build and verify desktop binaries
         shell: bash
         run: |
-          revision=$(tr -d '\r\n' < SmartBuild.lock)
+          revision=$(tr -d '\r\n' < .github/smart-build-revision)
           [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
           cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$revision" smart-build
+          [[ "$(smart-build --version)" == *"($revision)" ]]
           smart-build --config packaging/desktop-binaries.toml
           smart-build --config packaging/desktop-binaries.toml --check
       - name: Upload desktop executable

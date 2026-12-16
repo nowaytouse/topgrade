@@ -1,8 +1,9 @@
+minimum_smart_build = "0.6.0"
 packages = ["devenv-studio"]
 bins = ["topgrade-gui"]
 jobs = 2
 target_dir = "target"
-inputs = ["Cargo.toml", "Cargo.lock", "SmartBuild.lock", "rust-toolchain.toml", "crates"]
+inputs = ["Cargo.toml", "Cargo.lock", "rust-toolchain.toml", "crates"]
 
 [app]
 name = "Topgrade"

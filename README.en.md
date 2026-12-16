@@ -23,10 +23,10 @@ Use the repository's rolling nightly Rust toolchain. On Windows x64, open PowerS
 cargo run --locked -p devenv-studio --bin topgrade-gui
 ```
 
-Install the pinned [Smart Build](https://github.com/nowaytouse/smart-build) with Bash or Git Bash once per lock revision.
+Install [Smart Build](https://github.com/nowaytouse/smart-build) 0.6.0 or newer for local builds. Packaging CI uses the tested revision in `.github/smart-build-revision`.
 
 ```sh
-cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
+cargo install --git https://github.com/nowaytouse/smart-build.git smart-build
 smart-build --config packaging/desktop-binaries.toml
 smart-build --config packaging/desktop-binaries.toml --check
 ```

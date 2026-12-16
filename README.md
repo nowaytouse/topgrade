@@ -213,13 +213,13 @@ sudo apt-get install libxkbcommon-dev libwayland-dev libegl1-mesa-dev libfontcon
 
 ## 开发与交付
 
-首次使用或 `SmartBuild.lock` 更新后，在 Bash 或 Git Bash 下安装固定的 [Smart Build](https://github.com/nowaytouse/smart-build)。
+本地安装 [Smart Build](https://github.com/nowaytouse/smart-build) 0.6.0 或更高版本。发布任务单独使用 `.github/smart-build-revision` 中的提交。
 
 ```sh
 cargo fmt --all -- --check
 cargo test --workspace --locked
 cargo clippy --workspace --all-targets --locked -- -D warnings
-cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$(cat SmartBuild.lock)" smart-build
+cargo install --git https://github.com/nowaytouse/smart-build.git smart-build
 smart-build --config packaging/desktop-binaries.toml
 smart-build --config packaging/desktop-binaries.toml --check
 ```
