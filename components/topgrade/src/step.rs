@@ -70,6 +70,7 @@ pub enum Step {
     Dotnet,
     DotnetDaily,
     DotnetupPreview,
+    DriverCheck,
     WindowsKritaNext,
     WindowsPowerToysPreview,
     WindowsScoopRolling,
@@ -421,6 +422,10 @@ impl Step {
                 })?
             }
             Dotnet => runner.execute(*self, ".NET", || generic::run_dotnet_upgrade(ctx))?,
+            DriverCheck => {
+                #[cfg(windows)]
+                runner.execute(*self, "DriverCheck", || windows::driver_check::run(ctx))?;
+            }
             DotnetDaily =>
             {
                 #[cfg(windows)]
@@ -900,6 +905,7 @@ pub(crate) fn default_steps() -> Vec<Step> {
         Chocolatey,
         Scoop,
         Winget,
+        DriverCheck,
         System,
         MicrosoftStore,
         Zerobrew,

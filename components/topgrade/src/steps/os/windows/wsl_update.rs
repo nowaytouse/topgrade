@@ -11,6 +11,7 @@ use crate::step::Step;
 use crate::terminal::print_warning;
 use crate::utils::which;
 
+use super::decode_text;
 use super::winget::{self, UPDATE_NOT_APPLICABLE};
 
 pub(super) fn run(ctx: &ExecutionContext, wsl: &Path) -> Result<()> {
@@ -83,23 +84,6 @@ fn stable_fallback_status(pre_release: bool, output: &Output) -> Option<u16> {
             None
         }
     })
-}
-
-fn decode_text(bytes: &[u8]) -> String {
-    if bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0) {
-        let words: Vec<u16> = bytes
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .copied()
-            .map(u16::from_le_bytes)
-            .collect();
-        String::from_utf16_lossy(&words)
-            .trim_start_matches('\u{feff}')
-            .to_owned()
-    } else {
-        String::from_utf8_lossy(bytes).into_owned()
-    }
 }
 
 fn replay(output: &Output) -> Result<()> {

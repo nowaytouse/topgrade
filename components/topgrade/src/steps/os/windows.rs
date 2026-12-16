@@ -16,10 +16,28 @@ use crate::utils::{require, which};
 use crate::{error::SkipStep, steps::git::RepoStep};
 
 pub(crate) mod dotnetup;
+pub(crate) mod driver_check;
 pub(crate) mod profile;
 mod scoop;
 mod winget;
 mod wsl_update;
+
+fn decode_text(bytes: &[u8]) -> String {
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.contains(&0) {
+        let words: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .copied()
+            .map(u16::from_le_bytes)
+            .collect();
+        String::from_utf16_lossy(&words)
+            .trim_start_matches('\u{feff}')
+            .to_owned()
+    } else {
+        String::from_utf8_lossy(bytes).into_owned()
+    }
+}
 
 pub fn run_chocolatey(ctx: &ExecutionContext) -> Result<()> {
     let choco = require("choco")?;

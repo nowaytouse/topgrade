@@ -307,6 +307,12 @@
 # fallback_to_fetch_default = false
 
 [windows]
+# Native, read-only device checks. Online discovery never installs drivers.
+# driver_check = true
+# driver_check_online = true
+# Optional absolute paths. See docs/windows-driver-check.md.
+# driver_check_baseline = 'C:\Maintenance\drivers.json'
+# driver_check_report_dir = 'C:\Maintenance'
 # Update the isolated daily SDK and its preview manager with dotnetup
 # dotnet_daily = true
 # dotnetup_preview = true

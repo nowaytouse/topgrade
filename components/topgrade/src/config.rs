@@ -114,6 +114,10 @@ pub enum UpdatesAutoReboot {
 #[serde(deny_unknown_fields)]
 pub struct Windows {
     profile_steps: Option<Vec<Step>>,
+    driver_check: Option<bool>,
+    driver_check_online: Option<bool>,
+    driver_check_baseline: Option<PathBuf>,
+    driver_check_report_dir: Option<PathBuf>,
     dotnet_daily: Option<bool>,
     dotnetup_preview: Option<bool>,
     accept_all_updates: Option<bool>,
@@ -932,6 +936,21 @@ pub struct CommandLineArgs {
     #[arg(long = "only", value_name = "STEP", value_enum, num_args = 1..)]
     only: Vec<Step>,
 
+    /// Include all present device drivers in the driver_check report
+    #[cfg(windows)]
+    #[arg(long, requires = "only")]
+    driver_check_inventory: bool,
+
+    /// Include read-only Windows Update driver discovery in driver_check
+    #[cfg(windows)]
+    #[arg(long, conflicts_with = "driver_check_offline")]
+    driver_check_online: bool,
+
+    /// Only inspect local devices, even when online driver discovery is configured
+    #[cfg(windows)]
+    #[arg(long)]
+    driver_check_offline: bool,
+
     /// Verify the installed daily SDK without contacting its update feed (use with --only dotnet_daily)
     #[cfg(windows)]
     #[arg(long, requires = "only")]
@@ -1258,6 +1277,16 @@ impl Config {
             config_file,
             &config_directory(),
         );
+        if !opt.only.contains(&Step::DriverCheck)
+            && !config_file
+                .misc
+                .as_ref()
+                .and_then(|m| m.only.as_ref())
+                .is_some_and(|v| v.contains(&Step::DriverCheck))
+            && config_file.windows.as_ref().and_then(|w| w.driver_check) != Some(true)
+        {
+            enabled_steps.retain(|s| *s != Step::DriverCheck);
+        }
         let profile = config_file.windows.as_ref().and_then(|w| w.profile_steps.as_ref());
         enabled_steps.retain(|s| {
             !s.is_windows_profile()
@@ -1330,7 +1359,7 @@ impl Config {
 
     /// Get the auto retry count for failed steps
     pub fn auto_retry(&self, step: Step, name: &str) -> u16 {
-        if step.is_windows_profile() || matches!(step, Step::DotnetDaily | Step::DotnetupPreview) {
+        if step.is_windows_profile() || matches!(step, Step::DotnetDaily | Step::DotnetupPreview | Step::DriverCheck) {
             return 0;
         }
         if step == Step::CustomCommands
@@ -1489,6 +1518,22 @@ impl Config {
             .as_ref()
             .and_then(|misc| misc.bashit_branch.as_deref())
             .unwrap_or("stable")
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn driver_check_inventory(&self) -> bool {
+        self.opt.driver_check_inventory
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn driver_check_options(&self) -> (bool, Option<&Path>, Option<&Path>) {
+        let w = self.config_file.windows.as_ref();
+        (
+            !self.opt.driver_check_offline
+                && (self.opt.driver_check_online || w.and_then(|w| w.driver_check_online).unwrap_or(false)),
+            w.and_then(|w| w.driver_check_baseline.as_deref()),
+            w.and_then(|w| w.driver_check_report_dir.as_deref()),
+        )
     }
 
     /// Whether to accept all Windows updates
@@ -2649,6 +2694,20 @@ mod test {
         let mut config = config();
         config.opt = CommandLineArgs::parse_from(["topgrade", "--remote-host-limit", "other_hostname"]);
         assert!(!config.should_execute_remote(Ok("hostname".to_string()), "user@remote_hostname"));
+    }
+
+    #[test]
+    fn driver_check_is_opt_in() {
+        let args = |extra: &[&str]| CommandLineArgs::parse_from(["topgrade"].into_iter().chain(extra.iter().copied()));
+        let file = ConfigFile::default();
+        assert!(!Config::allowed_steps(&args(&[]), &file).contains(&Step::DriverCheck));
+        assert_eq!(
+            Config::allowed_steps(&args(&["--only", "driver_check"]), &file),
+            [Step::DriverCheck]
+        );
+        let file: ConfigFile = toml::from_str("[windows]\ndriver_check=true").unwrap();
+        assert!(Config::allowed_steps(&args(&[]), &file).contains(&Step::DriverCheck));
+        assert!(!Config::allowed_steps(&args(&["--disable", "driver_check"]), &file).contains(&Step::DriverCheck));
     }
 
     #[test]
