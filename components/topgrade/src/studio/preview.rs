@@ -243,7 +243,8 @@ fn bundle(app: &Path, expected: &str) -> Result<Value> {
 
 fn signature(app: &Path, requirement: Option<&str>) -> Result<()> {
     let mut command = tool_command(Path::new("/usr/bin/codesign"))?;
-    command.args(["--verify", "--deep", "--strict"]);
+    // Level 1 identifies added or modified resources without dumping nested signatures.
+    command.args(["--verify", "--deep", "--strict", "--verbose=1"]);
     if let Some(requirement) = requirement {
         command.args(["-R", requirement]);
     }

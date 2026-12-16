@@ -146,10 +146,43 @@ wellKnown = replaceOnce(wellKnown,
 wellKnown = replaceOnce(wellKnown, "\t\tchanged\n", "\t\tchanged,\n\t\twarningCount\n");
 source = source.slice(0, wellKnownStart) + wellKnown + source.slice(wellKnownEnd);
 
+// Pool only GitHub clones in the global install phase. Keep the upstream blob
+// path, discovery rules and per-skill placement. Shared roots outlive releaseSource.
+const resolveStart = source.indexOf("async function resolveSkills(parsed, options, spinner) {");
+const resolveEnd = source.indexOf("function isWellKnownSourceSkill(", resolveStart);
+if (resolveStart < 0 || resolveEnd < 0) throw new Error("Missing pinned skill resolver");
+let resolver = source.slice(resolveStart, resolveEnd);
+resolver = replaceOnce(resolver, "\tlet tempDir = null;", [
+  "\tlet tempDir = null;",
+  "\tconst checkout = async () => {",
+  "\t\tif (parsed.type === 'github' && options.pool) return options.pool.get(parsed.url, parsed.ref);",
+  "\t\ttempDir = await cloneRepo(parsed.url, parsed.ref);",
+  "\t\treturn tempDir;",
+  "\t};",
+].join("\n"));
+for (const indent of ["\t\t\t", "\t\t\t\t"]) {
+  resolver = replaceOnce(resolver, "\n" + indent + "tempDir = await cloneRepo(parsed.url, parsed.ref);\n" +
+    indent + 'spinner.stop("Repository cloned");', "\n" + indent + "const root = await checkout();\n" +
+    indent + 'spinner.stop("Repository cloned");');
+  resolver = replaceOnce(resolver, "\n" + indent + "skills = await discover(tempDir);",
+    "\n" + indent + "skills = await discover(root);");
+}
+source = source.slice(0, resolveStart) + resolver + source.slice(resolveEnd);
+source = replaceOnce(source, "async function fetchSource({ parsed, skills, fullDepth }) {",
+  globalCheckouts.toString() + "\nasync function fetchSource({ parsed, skills, fullDepth, pool }) {");
+source = replaceOnce(source, "\t\t\t\trequestedSkills: skills\n\t\t\t}, silentSpinner)",
+  "\t\t\t\trequestedSkills: skills, pool\n\t\t\t}, silentSpinner)");
+
 const globalStart = source.indexOf("async function updateGlobalSkills(");
 const globalEnd = source.indexOf("async function updateProjectSkills(", globalStart);
 if (globalStart < 0 || globalEnd < 0) throw new Error("Missing pinned global updater");
 let global = source.slice(globalStart, globalEnd);
+global = replaceOnce(global, "\tconst fetched = await fetchSources(installable.map(({ entry, name, installUrl }) => ({",
+  "\tconst pool = globalCheckouts(cloneRepo, cleanupTempDir);\n\ttry {\n" +
+  "\tconst fetched = await mapConcurrent(installable, ({ entry, name, installUrl }) => fetchSource({ pool,");
+global = replaceOnce(global, "\t})));\n\tconst placementFor", "\t}));\n\tconst placementFor");
+global = replaceOnce(global, "\t\telse failCount++;\n\t}\n\tprintSkippedSkills(skipped);",
+  "\t\telse failCount++;\n\t}\n\t} finally { await pool.close(); }\n\tprintSkippedSkills(skipped);");
 global = replaceOnce(global, "changed: wkChanged }", "changed: wkChanged, warningCount: wkWarnings }");
 global = replaceOnce(global, "\tconst onDisk = await installedSkillNames(true);", [
   "\tconsole.log('Reading installed global skills…');",
@@ -233,8 +266,7 @@ global = replaceOnce(global,
     "\t\t\tif (unresolved.length) {",
     "\t\t\t\twarningCount++;",
     "\t\t\t\tconsole.warn('Warning: ' + sanitizeMetadata(source) + ' — missing or ambiguous paths for ' + unresolved.map(sanitizeMetadata).join(', ') + '; update deferred');",
-    "\t\t\t\toptions.defer(source, itemsForSource.map(({ name }) => name));",
-    "\t\t\t\tcontinue;",
+    "\t\t\t\toptions.defer(source, unresolved);",
     "\t\t\t}",
     "\t\t\tfor (const { name: skillName, entry } of itemsForSource) {",
   ].join("\n"));
@@ -244,7 +276,7 @@ global = replaceOnce(global, "\t\t} catch (error) {\n\t\t\tfailCount++;",
 global = replaceOnce(global,
   "\tif (checkable.length === 0 && skipped.length === 0 && wellKnownCount === 0) {",
   "\tif (failCount > 0) {\n\t\tprocess.exitCode = 1;\n\t\treturn { successCount, failCount, checkedCount };\n\t}\n" +
-  "\tif (warningCount > 0) console.log('Skill source checks finished with warnings: ' + warningCount + ' source(s) skipped');\n" +
+  "\tif (warningCount > 0) console.log('Skill source checks finished with warnings: ' + warningCount + ' source(s) affected');\n" +
   "\tif (checkable.length === 0 && skipped.length === 0 && wellKnownCount === 0) {");
 global = global.replaceAll("if (!wkChanged) console.log", "if (!wkChanged && warningCount === 0) console.log");
 source = source.slice(0, globalStart) + global + source.slice(globalEnd);
