@@ -36,16 +36,17 @@ pub(super) fn run(id: &str, mode: RunType) -> Result<()> {
     action()
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct MasRow {
+    name: Option<String>,
     #[serde(rename = "adamID")]
     adam_id: u64,
     version: String,
     new_version: String,
 }
 
-fn mas_ids(stdout: &str, allowed: Option<&BTreeSet<u64>>) -> Result<Vec<u64>> {
+fn mas_rows(stdout: &str, allowed: Option<&BTreeSet<u64>>) -> Result<Vec<MasRow>> {
     let mut seen = BTreeSet::new();
     stdout
         .lines()
@@ -67,7 +68,7 @@ fn mas_ids(stdout: &str, allowed: Option<&BTreeSet<u64>>) -> Result<Vec<u64>> {
                 "Unselected MAS candidate {}",
                 row.adam_id
             );
-            Ok(row.adam_id)
+            Ok(row)
         })
         .collect()
 }
@@ -83,7 +84,12 @@ fn mas_lookup_pending(status: Option<i32>, stdout: &str, stderr: &str, ids: &BTr
 }
 
 fn mas_query(mode: &str, ids: Option<&[u64]>, after_upgrade: bool) -> Result<Vec<u64>> {
-    mas_query_at(Path::new(MAS), mode, ids, after_upgrade, Duration::from_secs(90))
+    Ok(
+        mas_query_at(Path::new(MAS), mode, ids, after_upgrade, Duration::from_secs(90))?
+            .into_iter()
+            .map(|row| row.adam_id)
+            .collect(),
+    )
 }
 
 fn mas_query_at(
@@ -92,7 +98,7 @@ fn mas_query_at(
     ids: Option<&[u64]>,
     after_upgrade: bool,
     timeout: Duration,
-) -> Result<Vec<u64>> {
+) -> Result<Vec<MasRow>> {
     let allowed = ids.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
     let delays = if after_upgrade { &[1, 2, 4, 8][..] } else { &[] };
     for attempt in 0..=delays.len() {
@@ -109,7 +115,7 @@ fn mas_query_at(
         let stderr = std::str::from_utf8(&output.err)?;
         if output.status.success() {
             std::io::stderr().write_all(&output.err)?;
-            return mas_ids(stdout, allowed.as_ref());
+            return mas_rows(stdout, allowed.as_ref());
         }
         ensure!(
             attempt < delays.len()
@@ -126,7 +132,47 @@ fn mas_query_at(
     bail!("MAS verification did not complete")
 }
 
+// On this build the two CommerceKit services require "anchor apple".
+// mas 7 waits for a callback after the XPC rejection (4097). Even an
+// inaccurate upgrade still needs the rejected purchase service.
+pub(crate) fn mas_catalog_fallback(executable: &Path) -> Result<bool> {
+    let crate::executor::Executor::Wet(mut command) = RunType::Wet.execute(executable) else {
+        bail!("MAS configuration requires a live executor");
+    };
+    let config = super::capture(command.args(["config", "--json"]), Duration::from_secs(5), 64 * 1024)?;
+    // Older mas releases do not support config --json.
+    if !config.status.success() {
+        return Ok(false);
+    }
+    let info: serde_json::Value = serde_json::from_slice(&config.out)?;
+    if info["macos"] != "27.4 (26D5036g)" || !matches!(info["mas"].as_str(), Some("7.0.0" | "7.0.0+")) {
+        return Ok(false);
+    }
+    let rows = mas_query_at(executable, "--inaccurate", None, false, Duration::from_secs(90))
+        .wrap_err(crate::error::NoAutomaticRetry("MAS catalog query failed".into()))?;
+    if rows.is_empty() {
+        println!("MAS: no catalog candidates (CommerceKit verification unavailable)");
+        return Ok(true);
+    }
+    for row in &rows {
+        println!(
+            "MAS candidate {:?} ({}): {:?} -> {:?}",
+            row.name.as_deref().unwrap_or("Unknown app"),
+            row.adam_id,
+            row.version,
+            row.new_version
+        );
+    }
+    Err(crate::error::PartialStep(format!(
+        "macOS 27.4 (26D5036g) rejects mas 7.0.0 via CommerceKit signing checks. Check {} candidate(s) in App Store > Updates. No installation attempted.",
+        rows.len()
+    )).into())
+}
+
 fn mas() -> Result<()> {
+    if mas_catalog_fallback(Path::new(MAS))? {
+        return Ok(());
+    }
     let candidates = mas_query("--inaccurate", None, false).wrap_err(crate::error::NoAutomaticRetry(
         "MAS inventory unavailable; no upgrade attempted".into(),
     ))?;
@@ -175,6 +221,47 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rejected_commercekit_never_starts_a_purchase_or_accurate_probe() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("mas");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$@" >> calls
+case "$*" in
+  "config --json") cat config ;;
+  "outdated --inaccurate --json") cat candidates ;;
+  *) exit 42 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let config = dir.path().join("config");
+        let candidates = dir.path().join("candidates");
+        fs::write(&config, r#"{"mas":"7.0.0+","macos":"27.4 (26D5036g)"}"#)?;
+        fs::write(
+            &candidates,
+            r#"{"adamID":42,"name":"Example","version":"1","newVersion":"2"}"#,
+        )?;
+        let error = mas_catalog_fallback(&script).unwrap_err();
+        assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
+        fs::write(&candidates, "")?;
+        assert!(mas_catalog_fallback(&script)?);
+        fs::write(&config, r#"{"mas":"7.0.1","macos":"27.4 (26D5036g)"}"#)?;
+        assert!(!mas_catalog_fallback(&script)?);
+        fs::write(&config, r#"{"mas":"7.0.0+","macos":"27.4 (other)"}"#)?;
+        assert!(!mas_catalog_fallback(&script)?);
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls"))?,
+            "config --json\noutdated --inaccurate --json\nconfig --json\noutdated --inaccurate --json\nconfig --json\nconfig --json\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn stalled_mas_pipeline_is_reaped_without_replaying_or_accepting_partial_output() -> Result<()> {
         use std::{fs, os::unix::fs::PermissionsExt};
 
@@ -210,11 +297,11 @@ wait
     #[test]
     fn mas_rejects_duplicate_equal_and_unselected_candidates() {
         let line = r#"{"adamID":42,"version":"1","newVersion":"2"}"#;
-        assert_eq!(mas_ids(line, Some(&BTreeSet::from([42]))).unwrap(), [42]);
-        assert!(mas_ids(line, Some(&BTreeSet::from([43]))).is_err());
-        assert!(mas_ids(&format!("{line}\n{line}"), None).is_err());
-        assert!(mas_ids(&line.replace("\"2\"", "\"1\""), None).is_err());
-        assert!(mas_ids(&line.replace("42", "true"), None).is_err());
+        assert_eq!(mas_rows(line, Some(&BTreeSet::from([42]))).unwrap()[0].adam_id, 42);
+        assert!(mas_rows(line, Some(&BTreeSet::from([43]))).is_err());
+        assert!(mas_rows(&format!("{line}\n{line}"), None).is_err());
+        assert!(mas_rows(&line.replace("\"2\"", "\"1\""), None).is_err());
+        assert!(mas_rows(&line.replace("42", "true"), None).is_err());
     }
 
     #[test]

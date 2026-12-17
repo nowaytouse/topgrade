@@ -40,6 +40,7 @@ mod skills_profile;
 mod sqlite;
 mod strict_json;
 mod terminal_profile;
+pub(crate) use terminal_profile::mas_catalog_fallback;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tldr;

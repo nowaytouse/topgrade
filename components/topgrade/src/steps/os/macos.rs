@@ -45,6 +45,9 @@ pub fn run_mas(ctx: &ExecutionContext) -> Result<()> {
     let mas = require("mas")?;
     print_separator(t!("Mac App Store"));
 
+    if !ctx.run_type().dry() && crate::studio::mas_catalog_fallback(&mas)? {
+        return Ok(());
+    }
     ctx.execute(mas).arg("upgrade").status_checked()
 }
 
