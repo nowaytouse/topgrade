@@ -340,6 +340,10 @@
 
 # wsl_update_use_web_download = true
 
+# Prefer the exact Microsoft.WSL package on WinGet for stable updates.
+# Pre-release updates always use wsl.exe. Without WinGet, use wsl.exe as usual.
+# wsl_update_prefer_winget = true
+
 # The default for winget_silent_install is true,
 # this example turns off silent installation.
 # winget_silent_install = false

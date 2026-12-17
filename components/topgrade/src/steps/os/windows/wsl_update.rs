@@ -14,8 +14,19 @@ use crate::utils::which;
 use super::decode_text;
 use super::winget::{self, UPDATE_NOT_APPLICABLE};
 
+fn prefer_winget(pre_release: bool, enabled: bool) -> bool {
+    enabled && !pre_release
+}
+
 pub(super) fn run(ctx: &ExecutionContext, wsl: &Path) -> Result<()> {
     let pre_release = ctx.config().wsl_update_pre_release();
+    if prefer_winget(pre_release, ctx.config().wsl_update_prefer_winget()) {
+        if let Some(winget) = which("winget")? {
+            println!("Checking Microsoft.WSL stable via WinGet.");
+            return update_stable(ctx, &winget);
+        }
+        print_warning("WinGet unavailable. Using wsl --update.");
+    }
     let ExecutorOutput::Wet(output) = ctx
         .execute(wsl)
         .arg("--update")
@@ -42,10 +53,14 @@ pub(super) fn run(ctx: &ExecutionContext, wsl: &Path) -> Result<()> {
     print_warning(format!(
         "WSL update service returned HTTP {status}. Checking Microsoft.WSL stable via WinGet."
     ));
+    update_stable(ctx, &winget)
+}
+
+fn update_stable(ctx: &ExecutionContext, winget: &Path) -> Result<()> {
     let mut command = if ctx.config().winget_use_sudo() {
-        ctx.require_sudo()?.execute(ctx, &winget)?
+        ctx.require_sudo()?.execute(ctx, winget)?
     } else {
-        ctx.execute(&winget)
+        ctx.execute(winget)
     };
     let ExecutorOutput::Wet(fallback) = command
         .args([
@@ -65,7 +80,7 @@ pub(super) fn run(ctx: &ExecutionContext, wsl: &Path) -> Result<()> {
     };
     replay(&fallback)?;
     verify_fallback(&fallback)?;
-    winget::verify_exact_after_upgrade(ctx, &winget, "Microsoft.WSL")
+    winget::verify_exact_after_upgrade(ctx, winget, "Microsoft.WSL")
 }
 
 fn stable_fallback_status(pre_release: bool, output: &Output) -> Option<u16> {
@@ -126,6 +141,14 @@ mod tests {
     use super::*;
     use std::os::windows::process::ExitStatusExt;
     use std::process::ExitStatus;
+
+    #[test]
+    fn winget_first_requires_opt_in_and_a_stable_channel() {
+        assert!(prefer_winget(false, true));
+        assert!(!prefer_winget(false, false));
+        assert!(!prefer_winget(true, false));
+        assert!(!prefer_winget(true, true));
+    }
 
     fn output(code: u32, stdout: Vec<u8>) -> Output {
         Output {

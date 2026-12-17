@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows 可通过 `[windows].wsl_update_prefer_winget` 优先用 WinGet 更新并核验稳定版 WSL。预览版仍使用 WSL 原生通道。
+
 - Windows 新增可选的原生 `windows_krita_resources` 步骤，校验并更新已安装的 Krita 6 插件和笔刷，保护本地修改、预设、标签和共享素材。
 
 - Windows 新增可选的原生 [DriverCheck](docs/windows-driver-check.md)，检查设备问题码、触控板驱动链和可选基线，支持只读查询驱动更新。

@@ -128,6 +128,7 @@ pub struct Windows {
     open_remotes_in_new_terminal: Option<bool>,
     wsl_update_pre_release: Option<bool>,
     wsl_update_use_web_download: Option<bool>,
+    wsl_update_prefer_winget: Option<bool>,
     winget_silent_install: Option<bool>,
     winget_use_sudo: Option<bool>,
 }
@@ -1597,6 +1598,15 @@ impl Config {
             .windows
             .as_ref()
             .and_then(|w| w.wsl_update_use_web_download)
+            .unwrap_or(false)
+    }
+
+    #[cfg(windows)]
+    pub fn wsl_update_prefer_winget(&self) -> bool {
+        self.config_file
+            .windows
+            .as_ref()
+            .and_then(|w| w.wsl_update_prefer_winget)
             .unwrap_or(false)
     }
 
