@@ -649,7 +649,7 @@ mod tests {
         out.set_read_timeout(Some(Duration::from_secs(5)))?;
         err.set_read_timeout(Some(Duration::from_secs(5)))?;
         let arg = resume.clone();
-        let worker = thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             capture_with(
                 crate::studio::command(Path::new("/bin/sh"))
                     .args([

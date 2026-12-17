@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Mac App Store 每次清单查询限时 90 秒，超时后回收查询进程组并报告未验证。安装及其后续核验失败不会自动重复安装。
+
+- macOS 在批量升级前单独串行预取第三方 tap 的稳定版，降低下载临时文件冲突的风险。只重试下载，保留原有 HEAD 策略和升级失败检查。
+
 - Windows 可通过 `[windows].wsl_update_prefer_winget` 优先用 WinGet 更新并核验稳定版 WSL。预览版仍使用 WSL 原生通道。
 
 - Windows 新增可选的原生 `windows_krita_resources` 步骤，校验并更新已安装的 Krita 6 插件和笔刷，保护本地修改、预设、标签和共享素材。

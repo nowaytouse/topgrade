@@ -353,7 +353,7 @@ impl Headsync {
                 if !pending.is_empty() {
                     println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
                     let prefix = command_path(self.brew(&["--prefix"]))?;
-                    self.fetch_active_heads(&prefix, &pending)?;
+                    self.prefetch_formulae(&prefix, &pending)?;
                     self.apply_formula_batch(
                         &prefix,
                         &[libgit2],
@@ -980,10 +980,11 @@ impl Headsync {
             .wrap_err("invalid Homebrew outdated result")
     }
 
-    fn fetch_active_heads<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
+    fn prefetch_formulae<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
         // A stable release bump can mark a HEAD keg outdated before Brew refreshes its
         // cached checkout. Plan in a fresh Brew process after fetching the selected HEADs.
         let mut heads = Vec::new();
+        let mut tap_releases = Vec::new();
         for formula in outdated {
             match fs::read_link(prefix.join("opt").join(basename(formula))) {
                 Ok(target)
@@ -994,6 +995,9 @@ impl Headsync {
                 {
                     heads.push(formula.as_str());
                 }
+                Ok(_) if formula.contains('/') && !formula.starts_with("homebrew/core/") => {
+                    tap_releases.push(formula.as_str());
+                }
                 Ok(_) => {}
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error).wrap_err_with(|| format!("Inspect active Homebrew keg for {formula}")),
@@ -1002,6 +1006,17 @@ impl Headsync {
         if !heads.is_empty() {
             status(self.brew(&["fetch", "--formula", "--HEAD"]).args(&heads))
                 .wrap_err("Fetch active HEAD sources before planning formula upgrades")?;
+        }
+        // Warm direct tap downloads before the bulk upgrade can contend for
+        // the same .incomplete file. Only fetch may retry, never the upgrade.
+        if !tap_releases.is_empty() {
+            interrupted()?;
+            status(
+                self.brew(&["fetch", "--formula", "--retry"])
+                    .env("HOMEBREW_DOWNLOAD_CONCURRENCY", "1")
+                    .args(&tap_releases),
+            )
+            .wrap_err("Prefetch third-party releases before formula upgrades")?;
         }
         Ok(heads)
     }
@@ -1046,7 +1061,7 @@ impl Headsync {
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
         let zsh_head = self
-            .fetch_active_heads(&prefix, outdated)?
+            .prefetch_formulae(&prefix, outdated)?
             .into_iter()
             .find(|f| matches!(*f, "zsh" | "homebrew/core/zsh"));
         let z3 = outdated

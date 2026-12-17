@@ -83,30 +83,42 @@ fn mas_lookup_pending(status: Option<i32>, stdout: &str, stderr: &str, ids: &BTr
 }
 
 fn mas_query(mode: &str, ids: Option<&[u64]>, after_upgrade: bool) -> Result<Vec<u64>> {
+    mas_query_at(Path::new(MAS), mode, ids, after_upgrade, Duration::from_secs(90))
+}
+
+fn mas_query_at(
+    executable: &Path,
+    mode: &str,
+    ids: Option<&[u64]>,
+    after_upgrade: bool,
+    timeout: Duration,
+) -> Result<Vec<u64>> {
     let allowed = ids.map(|ids| ids.iter().copied().collect::<BTreeSet<_>>());
     let delays = if after_upgrade { &[1, 2, 4, 8][..] } else { &[] };
     for attempt in 0..=delays.len() {
         ensure!(!crate::ctrlc::interrupted(), "MAS verification interrupted");
-        let output = RunType::Wet
-            .execute(Path::new(MAS))
+        let crate::executor::Executor::Wet(mut command) = RunType::Wet.execute(executable) else {
+            bail!("MAS query requires a live executor");
+        };
+        command
             .args(["outdated", mode, "--json"])
-            .args(ids.into_iter().flatten().map(u64::to_string))
-            .output_checked_with_utf8(|output| {
-                if output.status.success()
-                    || (attempt < delays.len()
-                        && allowed.as_ref().is_some_and(|allowed| {
-                            mas_lookup_pending(output.status.code(), &output.stdout, &output.stderr, allowed)
-                        }))
-                {
-                    Ok(())
-                } else {
-                    Err(())
-                }
-            })?;
+            .args(ids.into_iter().flatten().map(u64::to_string));
+        let output = super::capture(&mut command, timeout, super::DATA_LIMIT)
+            .wrap_err_with(|| format!("MAS {mode} inventory could not be verified"))?;
+        let stdout = std::str::from_utf8(&output.out)?;
+        let stderr = std::str::from_utf8(&output.err)?;
         if output.status.success() {
-            std::io::stderr().write_all(output.stderr.as_bytes())?;
-            return mas_ids(&output.stdout, allowed.as_ref());
+            std::io::stderr().write_all(&output.err)?;
+            return mas_ids(stdout, allowed.as_ref());
         }
+        ensure!(
+            attempt < delays.len()
+                && allowed
+                    .as_ref()
+                    .is_some_and(|allowed| { mas_lookup_pending(output.status.code(), stdout, stderr, allowed) }),
+            "MAS {mode} inventory failed ({}): {stderr}",
+            output.status
+        );
         let delay = delays[attempt];
         println!("MAS: App Store inventory has not caught up; checking again in {delay}s");
         thread::sleep(Duration::from_secs(delay));
@@ -115,28 +127,45 @@ fn mas_query(mode: &str, ids: Option<&[u64]>, after_upgrade: bool) -> Result<Vec
 }
 
 fn mas() -> Result<()> {
-    let candidates = mas_query("--inaccurate", None, false)?;
+    let candidates = mas_query("--inaccurate", None, false).wrap_err(crate::error::NoAutomaticRetry(
+        "MAS inventory unavailable; no upgrade attempted".into(),
+    ))?;
     if candidates.is_empty() {
         println!("MAS: current (inaccurate catalog found no candidates)");
         return Ok(());
     }
-    let verified = mas_query("--accurate", Some(&candidates), false)?;
+    // Accurate lookup can initiate a download and show an authorization dialog.
+    println!(
+        "MAS: verifying {} candidate(s). Check App Store for a pending dialog.",
+        candidates.len()
+    );
+    let verified = mas_query("--accurate", Some(&candidates), false).wrap_err(crate::error::NoAutomaticRetry(
+        "MAS accurate check failed before installation; check App Store before retrying".into(),
+    ))?;
     if verified.is_empty() {
         println!("MAS: current after accurate App Store verification");
         return Ok(());
     }
     println!("MAS: accurately confirmed update candidates: {verified:?}");
     std::io::stdout().flush()?;
-    RunType::Wet
-        .execute(Path::new(MAS))
-        .args(["upgrade", "--accurate"])
-        .args(verified.iter().map(u64::to_string))
-        .status_checked()?;
-    let remaining = mas_query("--accurate", Some(&verified), true)?;
-    ensure!(
-        remaining.is_empty(),
-        "MAS exited successfully but these updates remain: {remaining:?}"
-    );
+    crate::error::run_package_batch(
+        || {
+            RunType::Wet
+                .execute(Path::new(MAS))
+                .args(["upgrade", "--accurate"])
+                .args(verified.iter().map(u64::to_string))
+                .status_checked()?;
+            Ok(())
+        },
+        || {
+            let remaining = mas_query("--accurate", Some(&verified), true)?;
+            ensure!(
+                remaining.is_empty(),
+                "MAS exited successfully but these updates remain: {remaining:?}"
+            );
+            Ok(())
+        },
+    )?;
     println!("MAS: verified current after accurate update");
     Ok(())
 }
@@ -144,6 +173,39 @@ fn mas() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stalled_mas_pipeline_is_reaped_without_replaying_or_accepting_partial_output() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("mas");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$@" >> calls
+echo '{"adamID":42,"version":"1","newVersion":"2"}'
+sleep 30 &
+echo $! > pid
+wait
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let error = mas_query_at(&script, "--accurate", Some(&[42]), true, Duration::from_secs(1)).unwrap_err();
+        assert!(format!("{error:#}").contains("MAS --accurate"), "{error:#}");
+        assert!(format!("{error:#}").contains("timed out"), "{error:#}");
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls"))?,
+            "outdated --accurate --json 42\n"
+        );
+        let pid = fs::read_to_string(dir.path().join("pid"))?.trim().parse()?;
+        assert_eq!(
+            nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), None),
+            Err(nix::errno::Errno::ESRCH)
+        );
+        Ok(())
+    }
 
     #[test]
     fn mas_rejects_duplicate_equal_and_unselected_candidates() {

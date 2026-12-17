@@ -9,6 +9,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -533,6 +534,79 @@ fn signal_group(pgid: i32, signal: Option<Signal>) -> Result<bool> {
         Err(Errno::ESRCH) => Ok(false),
         Err(error) => Err(error.into()),
     }
+}
+
+const DATA_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    let mut bytes = Vec::new();
+    reader.take(limit + 1).read_to_end(&mut bytes)?;
+    ensure!(bytes.len() as u64 <= limit, "Input exceeded its size limit");
+    Ok(bytes)
+}
+
+struct Captured {
+    status: ExitStatus,
+    out: Vec<u8>,
+    err: Vec<u8>,
+}
+
+fn capture(command: &mut Command, timeout: Duration, limit: u64) -> Result<Captured> {
+    capture_with(command, timeout, limit, |reader, limit, _| bounded(reader, limit))
+}
+
+fn capture_with(
+    command: &mut Command,
+    timeout: Duration,
+    limit: u64,
+    read: impl Fn(&mut dyn Read, u64, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
+) -> Result<Captured> {
+    fn pipe(
+        mut reader: impl Read + Send + 'static,
+        read: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
+    ) -> mpsc::Receiver<Result<Vec<u8>>> {
+        let (sender, receiver) = mpsc::channel();
+        thread::spawn(move || {
+            let _ = sender.send(read(&mut reader));
+        });
+        receiver
+    }
+
+    let mut child = command
+        .process_group(0)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn_checked()?;
+    let pgid = i32::try_from(child.id())?;
+    let result = (|| {
+        let read = Arc::new(read);
+        let stdout = Arc::clone(&read);
+        let out = pipe(child.stdout.take().context("Missing command stdout")?, move |reader| {
+            stdout(reader, limit, false)
+        });
+        let err = pipe(child.stderr.take().context("Missing command stderr")?, move |reader| {
+            read(reader, DATA_LIMIT, true)
+        });
+        let deadline = Instant::now() + timeout;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            ensure!(!crate::ctrlc::interrupted(), "Command interrupted");
+            ensure!(Instant::now() < deadline, "Command timed out after {timeout:?}");
+            thread::sleep(Duration::from_millis(50));
+        };
+        let deadline = Instant::now() + Duration::from_secs(2);
+        Ok(Captured {
+            status,
+            out: out.recv_timeout(deadline.saturating_duration_since(Instant::now()))??,
+            err: err.recv_timeout(deadline.saturating_duration_since(Instant::now()))??,
+        })
+    })();
+    if result.is_err() {
+        terminate_group(&mut child, pgid)?;
+    }
+    result
 }
 
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<Option<ExitStatus>> {

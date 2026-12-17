@@ -116,6 +116,11 @@ elif args[:3] == ["fetch", "--formula", "--HEAD"]:
  assert (root/"var/homebrew/pinned/llvm").is_symlink()
  if os.environ.get("TEST_HEAD_FETCH_FAIL"): sys.exit(45)
  (root/"prefetched-heads").write_text("\n".join(args[3:]))
+elif args[:3] == ["fetch", "--formula", "--retry"]:
+ assert (root/"var/homebrew/pinned/llvm").is_symlink()
+ assert os.environ["HOMEBREW_DOWNLOAD_CONCURRENCY"] == "1"
+ assert args[3:] == ["vendor/tools/widget"]
+ if os.environ.get("TEST_TAP_FETCH_FAIL"): sys.exit(46)
 elif args[:1] == ["upgrade"]:
  if os.environ.get("HOMEBREW_NO_INSTALL_CLEANUP") != "1":
   print("missing cleanup protection", file=sys.stderr); sys.exit(31)
@@ -945,6 +950,29 @@ def active_head_fetch_precedes_bulk_plan(f, fail=False):
     f.assert_restored()
 
 
+def tap_fetch_before_upgrade(f, fail=False):
+    for short, version in (("widget", "1.0"), ("custom", "HEAD-deadbee"), ("gh", "1.0")):
+        keg = f.root / "Cellar" / short / version
+        keg.mkdir(parents=True)
+        (f.root / "opt" / short).symlink_to(keg)
+    result = f.run(TEST_INSTALLED="llvm\nvendor/tools/widget\nvendor/tools/custom\ngh",
+                   TEST_OUTDATED="widget\ncustom\ngh", TEST_TAP_FETCH_FAIL="1" if fail else "",
+                   HOMEBREW_DOWNLOAD_CONCURRENCY="4")
+    events = f.events()
+    fetch = "brew fetch --formula --retry vendor/tools/widget"
+    assert events.count(fetch) == 1, result.stdout
+    plan = "brew upgrade --dry-run --formula --fetch-HEAD vendor/tools/widget vendor/tools/custom gh"
+    apply = plan.replace(" --dry-run", "")
+    if fail:
+        assert result.returncode and plan not in events and apply not in events, result.stdout
+    else:
+        assert result.returncode == 0 and events.index(fetch) < events.index(plan) < events.index(apply), result.stdout
+        assert events.count(apply) == 1
+        assert (f.root / "prefetched-heads").read_text() == "vendor/tools/custom"
+    assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
+    f.assert_restored()
+
+
 def zsh_head_build_jobs(f, drift=False):
     (f.root / "Cellar/zsh/HEAD-deadbee").mkdir(parents=True)
     (f.root / "opt/zsh").symlink_to(f.root / "Cellar/zsh/HEAD-deadbee")
@@ -1453,6 +1481,8 @@ if native:
         ("an explicitly pinned libgit2 remains untouched when Cargo is broken", lambda f: cargo_linkage_before_llvm(f, True)),
         ("only active HEAD sources are fetched before the bulk plan", active_head_fetch_precedes_bulk_plan),
         ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
+        ("prefetch third-party stable releases separately from active HEADs", tap_fetch_before_upgrade),
+        ("failed tap download prevents bulk writes", lambda f: tap_fetch_before_upgrade(f, True)),
         ("only Zsh HEAD uses a single make job in mixed formula upgrades", zsh_head_build_jobs),
         ("an intervening write invalidates the second batch's dry-run", lambda f: zsh_head_build_jobs(f, True)),
         ("a successful upgrade must retain an exposed command", lambda f: lost_activation(f, "bin/tool")),
