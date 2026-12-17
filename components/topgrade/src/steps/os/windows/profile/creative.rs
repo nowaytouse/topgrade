@@ -59,26 +59,26 @@ fn build_matches(version: &str, build: &str) -> bool {
         .captures(version)
         .is_some_and(|c| build.starts_with(&c[1]))
 }
-fn krita_closed() -> Result<()> {
+pub(super) fn krita_running() -> Result<bool> {
     let mut system = sysinfo::System::new()?;
     system.refresh_processes_specifics(
         sysinfo::ProcessesToUpdate::All,
         true,
         sysinfo::ProcessRefreshKind::nothing(),
     );
-    ensure!(
-        !system
-            .processes()
-            .values()
-            .any(|p| p.name().eq_ignore_ascii_case("krita.exe")),
-        "Save and close Krita before updating"
-    );
+    Ok(system
+        .processes()
+        .values()
+        .any(|p| p.name().eq_ignore_ascii_case("krita.exe")))
+}
+pub(super) fn krita_closed() -> Result<()> {
+    ensure!(!krita_running()?, "Save and close Krita before updating");
     Ok(())
 }
-fn plain(path: &Path) -> Result<()> {
+pub(super) fn plain(path: &Path) -> Result<()> {
     ensure!(
         fs::symlink_metadata(path)?.file_attributes() & 0x400 == 0,
-        "Redirected installer staging path"
+        "Refusing a redirected application or resource path"
     );
     Ok(())
 }
@@ -94,7 +94,7 @@ fn staging() -> Result<PathBuf> {
     }
     Ok(base.join("KritaNext-Installers"))
 }
-pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
+pub(super) fn verified_krita() -> Result<PathBuf> {
     let root = env_path("ProgramFiles")?.join("Krita (x64)");
     let installed = LOCAL_MACHINE
         .options()
@@ -108,6 +108,11 @@ pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
     );
     let exe = root.join("bin/krita.exe");
     verify_publisher(&exe, KDE)?;
+    Ok(root)
+}
+pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
+    let root = verified_krita()?;
+    let exe = root.join("bin/krita.exe");
     let before = win32::version(&exe, "ProductVersion")?;
     let re = Regex::new(r#"href="(krita-x64-[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?-([a-f0-9]{7,40})-setup\.exe)""#)?;
     let html = page(INDEX)?;

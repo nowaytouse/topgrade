@@ -35,7 +35,7 @@ The Windows x64 profile can maintain eight additional steps. Add the selected na
 ~~~toml
 [windows]
 profile_steps = [
-    "windows_krita_next", "windows_power_toys_preview", "windows_scoop_rolling",
+    "windows_krita_next", "windows_krita_resources", "windows_power_toys_preview", "windows_scoop_rolling",
     "windows_nushell_plugins", "windows_ollama_models", "windows_python_preview",
     "windows_python_launcher", "windows_rake",
 ]
@@ -44,6 +44,7 @@ profile_steps = [
 | Step | Managed installation and checks |
 | --- | --- |
 | Krita Next | Official KDE CI x64 build, signed installer, build revision, closed application and preference backup. Removes verified preference backups after a successful update; preserves them on verification failure. Retains the verified installer on the staging drive. |
+| Krita Plugins and Brushes | [Verified updates for installed Krita 6 forks and brushes](#krita-plugins-and-brushes), including shared preset packs. |
 | PowerToys preview | Official per-user x64 release, preview policy, release checksum, Microsoft signature and module preferences. |
 | Scoop rolling | Existing, unheld versions-bucket Node nightly and Bun canary, package checksums, downgrade guard and runtime readback. |
 | Ruby tools (Rake) | Replace the custom `gem.cmd update rake --no-document` entry with `windows_rake` if Rake is already installed and RubyGems.org is the only configured source. Queries the individual release, checks its SHA-256 before a single local install, then verifies the loaded version. Only remote reads can retry. |
@@ -57,3 +58,13 @@ Bun Canary uses moving download URLs. Before a pending update, Topgrade checks t
 For an installed Bun revision that differs from its label while a newer build is pending, Topgrade requires a matching manifest in the last 16 local Versions changes to that package, a pinned ZIP, and an identical executable inside it. Missing proof fails verification. Check-only mode inspects the installed runtime without contacting the release service.
 
 Run one or more steps with `topgrade --only <step> -y`. Add `--windows-profile-check-only` to inspect version, inventory or registration and save a local report. The Ollama inventory check may start a temporary loopback server. Use `--dry-run` to preview the selected steps without accessing services or writing reports. Normal runs write status and errors to the desktop maintenance folders. The Scoop, uv and Nushell installations retain ownership of their files.
+
+## Krita plugins and brushes
+
+Use `topgrade --only windows_krita_resources --windows-profile-check-only` to preview a run. Run `topgrade --only windows_krita_resources -y` once to register matching files. Add `"windows_krita_resources"` to the existing `[windows].profile_steps` array for subsequent `topgrade -y` runs. The native Rust step shares its lock with Krita Next. It needs neither a checkout nor a script interpreter. The first verification may download several hundred MB, including Pigment.O. Check-only still writes the normal Topgrade report, but leaves the resource library and registration untouched.
+
+The step manages existing files in the default Windows library at `%APPDATA%\krita`. It verifies the [Krita 6 forks](https://github.com/nowaytouse/krita-plugins/releases/latest) against both GitHub attachment digests and SHA256SUMS. It registers exact matches, preserves unknown or edited copies, and rejects older releases or a changed ZIP at the same version. It never runs plugin code or edits kritarc.
+
+The [reviewed source list](../../src/steps/os/windows/profile/krita/sources.json) derives from [krita-plugins at 588a97b](https://github.com/nowaytouse/krita-plugins/blob/588a97b82c4a84682f962cd9b3a4a6ffb921f6eb/brushes.json) under GPL-3.0. Each run resolves main to a commit before reading the catalog. Only approved origins, filenames and archive members are accepted. Shipped bundles come from the registered KDE installation after publisher verification. Existing resources and tags must survive updates. New filenames cannot collide with loose files or other packs. Split presets retain their shared links. Topgrade checks the shared pool and reads its SQLite index without changing it.
+
+For a manual update, place a complete same-name bundle in `%APPDATA%\krita-plugin-maintenance\incoming`. Only matching installed packs are eligible. A successfully processed input is recorded by hash. Do not put Krita_Shared.bundle here. Close Krita before applying updates. Topgrade stages replacements and installed.json together, verifies readback and rolls back on failure. If a crash leaves `pending-update`, inspect journal.json and the numbered originals before recovering the library and receipt. The next run stops until the journal directory is resolved.

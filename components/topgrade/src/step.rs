@@ -72,6 +72,7 @@ pub enum Step {
     DotnetupPreview,
     DriverCheck,
     WindowsKritaNext,
+    WindowsKritaResources,
     WindowsPowerToysPreview,
     WindowsScoopRolling,
     WindowsRake,
@@ -230,6 +231,7 @@ impl Step {
         matches!(
             self,
             Self::WindowsKritaNext
+                | Self::WindowsKritaResources
                 | Self::WindowsPowerToysPreview
                 | Self::WindowsScoopRolling
                 | Self::WindowsRake
@@ -408,6 +410,7 @@ impl Step {
                 runner.execute(*self, "DMS Plugins", || linux::run_dms_plugins(ctx))?
             }
             WindowsKritaNext
+            | WindowsKritaResources
             | WindowsPowerToysPreview
             | WindowsScoopRolling
             | WindowsRake
@@ -1102,6 +1105,7 @@ pub(crate) fn default_steps() -> Vec<Step> {
         //  by falconf.
         Falconf,
         WindowsKritaNext,
+        WindowsKritaResources,
         WindowsPowerToysPreview,
         WindowsScoopRolling,
         WindowsRake,

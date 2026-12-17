@@ -12,6 +12,7 @@ use std::{
 
 pub(crate) mod automation;
 mod creative;
+mod krita;
 mod legacy;
 mod ollama;
 mod python;
@@ -24,6 +25,7 @@ const FRONTIER: &str = r"设备维护与记录\前沿生态改进-20261115";
 pub(crate) fn name(step: Step) -> &'static str {
     match step {
         Step::WindowsKritaNext => "Krita Next",
+        Step::WindowsKritaResources => "Krita Plugins and Brushes",
         Step::WindowsPowerToysPreview => "PowerToys preview",
         Step::WindowsPythonPreview => "Python preview (uv)",
         Step::WindowsPythonLauncher => "Python launcher registrations",
@@ -46,7 +48,9 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     let dir = env_path("LOCALAPPDATA")?.join("Topgrade/locks");
     fs::create_dir_all(&dir)?;
     // Python preview verifies the same registration as the launcher step.
-    let lock_name = if step == Step::WindowsPythonPreview {
+    let lock_name = if step == Step::WindowsKritaResources {
+        Step::WindowsKritaNext
+    } else if step == Step::WindowsPythonPreview {
         Step::WindowsPythonLauncher
     } else {
         step
@@ -60,6 +64,7 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     lock.try_lock()
         .wrap_err("Another Windows profile operation is active")?;
     let (outcome, receipt) = match step {
+        Step::WindowsKritaResources => (krita::run(check), Path::new(LOG).join("KritaResources-latest.json")),
         Step::WindowsKritaNext => (
             creative::krita(mode, check),
             Path::new(LOG).join("KritaNext-latest.json"),

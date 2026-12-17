@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows 新增可选的原生 `windows_krita_resources` 步骤，校验并更新已安装的 Krita 6 插件和笔刷，保护本地修改、预设、标签和共享素材。
+
 - Windows 新增可选的原生 [DriverCheck](docs/windows-driver-check.md)，检查设备问题码、触控板驱动链和可选基线，支持只读查询驱动更新。
 
 - Windows 修复 gcloud 静默更新、过期 uv 目录误降级和 Neovim Nightly 阻塞其他 Scoop 更新的问题。新增可选项目索引、滚动依赖补丁审查、Skills 覆盖检查、npm 内置依赖检查、SQLite trunk、独立 AI 环境和命令版本核验。

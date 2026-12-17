@@ -1,0 +1,195 @@
+{
+  "(V2)_NalNel_Brush_Pack.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/5-3-1-nalnel-brush-pack-a-4-brush-recreation-set/182077",
+    "download": "https://file.garden/aaZBX2ul0l6TtsN_/(V2)_NalNel_Brush_Pack.bundle",
+    "member": "",
+    "sha256": "a3d1242838469c4f67644fd7b332ff96f816957585f2748bdcf094b80b0d8cb1",
+    "content": "25faeb99e952a9f26400bd4efc80866c8cf6c91ab8071a48305b3b5f465b858c"
+  },
+  "Chalks_for_Children.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/dirty-chalk-for-children-free/39643",
+    "download": "https://drive.usercontent.google.com/download?export=download&id=1ZnKa7XhjcvR8YPRlmUTYIfjvwQAGgzPJ",
+    "member": "",
+    "sha256": "80fa982f633bccc6cc4088c17b1df11ec5b7c6a9485beb7d24c29296f539d816",
+    "content": "24e835bb6f96965a1057c8fa709f488ef9e8a0d1a6d1e438640ab4a546455f7e"
+  },
+  "Charcoal_KA.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/charcoal-ka-best-charcoals-ever-created-for-krita-by-their-community/11749",
+    "download": "https://files.kde.org/krita/extras/charcoal/Charcoal_KA.bundle",
+    "member": "",
+    "sha256": "5fa869fec5b73e31868ae71271ff3d9ac9c1f8c43692d09e247119ea3bd390cd",
+    "content": "deae4e5ebf7ac6bd90f128b69d452e1c731d7ae45c3e74238fb0570a5ed30cf1"
+  },
+  "deevad-bundle_25.01.bundle": {
+    "kind": "web",
+    "url": "https://www.davidrevoy.com/article1060/krita-brushes-2025-01-bundle",
+    "download": "https://www.peppercarrot.com/extras/resources/deevad-bundle_25.01.zip",
+    "member": "Deevad_25.01.bundle",
+    "sha256": "3ffb70e88bd9c71e436a1fa77eeea9f40b178352ca5e441424a8b00fdc2a1c43",
+    "content": "0a7d0be8005ca8c661e3f65d97255be766f93fdd2088ec95dc0cd36c2f530660"
+  },
+  "Deevad-duo-brush-preset.bundle": {
+    "kind": "web",
+    "url": "https://www.davidrevoy.com/article342/brush-preset-duo-bundle-for-krita",
+    "download": "https://www.peppercarrot.com/extras/resources/2018-11-09_Deevad-duo-brush-preset.zip",
+    "member": "Deevad-duo-brush-preset.bundle",
+    "sha256": "62a6bbf49b0da5f7c4c64d47ff9d87cec47608ac20418b820519721b7f509750",
+    "content": "ca2a6b7865f6598c708d76c32a53aaf1d190e005ed69ad3ec853d0dde1aa3b21"
+  },
+  "Eo_Bundle_v3.bundle": {
+    "kind": "head",
+    "repo": "EyeOdin/eo_bundle",
+    "revision": "b5e3180061ca897cdc91fcfc8ae5434de5d2b170",
+    "sha256": "52c07466977ae3bf43c485971667bbb2ed19c750ee5f976ad0f481db7e9fb6ba"
+  },
+  "GDquest_lite_v7.bundle": {
+    "kind": "release",
+    "repo": "GDQuest/krita-free-brushes",
+    "tag": "v7",
+    "asset": 5027193,
+    "sha256": "67c66c076f3d1e4f69ca15ba1ed5ab98d74d344f1a077f1f936b51bcaa087458"
+  },
+  "Ink_Pro_Artist.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/ink-brushes-perfect-for-comic-and-realism/68857",
+    "download": "https://files.kde.org/krita/extras/Ink_Pro_Artist.bundle",
+    "member": "",
+    "sha256": "c85ad9265b4a8aa3e116c262a5f7ee5adc8f7cfd8123e4f80fb999b024bf8691",
+    "content": "3fa8f97e405d1fe05df4439bc842642525b85efa7e332ac40a3bd99f87a25c28"
+  },
+  "inkT.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/ink-brushes-perfect-for-comic-and-realism/68857",
+    "download": "https://files.kde.org/krita/extras/inkT.bundle",
+    "member": "",
+    "sha256": "f9393cafe17d3cd1683bd6023f20c69f28ce61a1fe85658ea666afe84a993997",
+    "content": "c802acde4aa95dead9f71ea3cd3815d150a033b5bee55340f1dc03d2c23aaa92"
+  },
+  "Krita_3_Default_Resources.bundle": {
+    "kind": "shipped",
+    "sha256": "60f472f2c05c17f1dc56961a0d524aebb3aa06578c70dc8f2d95c84f7939dd0b"
+  },
+  "Krita_4_Default_Resources.bundle": {
+    "kind": "shipped",
+    "sha256": "4180f474052305e9de6eaac1d832c1ddeb0654142bcde2eb2460629cf23796d0"
+  },
+  "Krita_Artists_SeExpr_examples.bundle": {
+    "kind": "shipped",
+    "sha256": "5e0a5a97fb31ab1b8840e3df03c64bb410d61166e5824d8b46d168bdc109a15c"
+  },
+  "Muses.bundle": {
+    "kind": "web",
+    "url": "https://www.ramonmiranda.com/pinceles-recursos/",
+    "download": "https://drive.usercontent.google.com/download?export=download&id=1hrH4xzMRwzV0SBEt2K8faqZ_YUX-AdyJ",
+    "member": "Muses 2019 Release/Muses.bundle",
+    "sha256": "3a5ecd03f59a005e118de4ffa28499907a4c4f3c32e5d7841bcf848760b21640",
+    "content": "5b8e07994d369f04d9456b781abbd7b88a57969e012bc41ae8aedf5d4779b40a"
+  },
+  "NekoT_line_brush_2.0.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/nekot-line-brush-2-0/84120",
+    "download": "https://drive.usercontent.google.com/download?export=download&id=13eTLv8yHcUKA9mWVM7MwLv-TFFeMcr-C",
+    "member": "",
+    "sha256": "2da65fb171a4c9b154cf73dd77ec3887c3f5e059f50302371a4d44b9958d6d74",
+    "content": "6d91e8f0c1e122ccc31995ce51426ac6e7cc53bf2f4ba73a871e1f2827101412"
+  },
+  "nylnook-v2-art.bundle": {
+    "kind": "head",
+    "repo": "nylnook/nylnook-krita-brushes",
+    "revision": "ce681ee97a948cda787f2e30321014e140a964ae",
+    "sha256": "2717ce7f3e4c8e8690903a7530749379d349db84fd25334f8edc83299dc01998"
+  },
+  "Outer_Mind_line_and_watercolor_minipack.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/small-watercolor-and-lineart-bundle/39792",
+    "download": "https://drive.usercontent.google.com/download?export=download&id=17RgXd1HD4rDKa1lHFxBTkUQnPw_39Da9",
+    "member": "",
+    "sha256": "1d40b9ba51b6a98cd139105255b60883e5e964387b0102ab80a85ad7fb467f23",
+    "content": "f0019e45647a48d6b1414fb622648f5b55ef2669e49b8977a031c1dd631c2316"
+  },
+  "Outline_brushes.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/outline-brushes/95656",
+    "download": "https://www.dropbox.com/scl/fi/7q9v4svm7ce775jxg6hlv/Outline-brushes.zip",
+    "member": "Outline_brushes.bundle",
+    "sha256": "81e0c653b69fedde7996878bae403673ab2e004b8e2a8b7b49e701cf48f82f6d",
+    "content": "fde5571227f75d15da63e18cb0d14d7c2f4faa2ad946064943841f1b0d263b17"
+  },
+  "Raghukamath-Brush-Pack.bundle": {
+    "kind": "web",
+    "url": "https://gitlab.com/raghukamath/krita-brush-presets/-/releases",
+    "download": "https://gitlab.com/raghukamath/krita-brush-presets/-/raw/master/bundles/Raghukamath-Brush-Pack.bundle",
+    "member": "",
+    "sha256": "fd38793995fa0ae5857279414e56f31375ec0eddbddb95546da959369c75a642",
+    "content": "7fa15ddb64d162d4026c38d73109cc2452028f80205c86ef497e9be72e95a5e2"
+  },
+  "Rakurri_Brush_Set_V2.1.bundle": {
+    "kind": "release",
+    "repo": "Rakurri/rakurri-brush-set-for-krita",
+    "tag": "V2.1",
+    "asset": 89481329,
+    "sha256": "57e93e2d5568f44ef55be8d632cf57539cd87309b4561bd18a5655018777f22d"
+  },
+  "RazcoreRad.bundle": {
+    "kind": "release",
+    "repo": "razcore-rad/krita-resources",
+    "tag": "0.5.1-beta",
+    "asset": 74766041,
+    "sha256": "566c6d9e863d6f33808cab758c385093f448552d15aff666a70e56729b8b1f4f"
+  },
+  "RGBA_brushes.bundle": {
+    "kind": "shipped",
+    "sha256": "b3eb46d7b71de1ec3aeecc0c2b522b9666c75d83f063722615cf6182eeddd0f0"
+  },
+  "SK_V1.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/sk-sketching-in-krita-v1/45795",
+    "download": "https://files.kde.org/krita/extras/SK-V1-Bundle-with-TILT.zip",
+    "member": "SK V1 Bundle with TILT/SK_V1.bundle",
+    "sha256": "245368a74ec39b4da66f75cc0b375e2d396fc329231311cbb7dd74745ccb3046",
+    "content": "2c719e8b10c1ace342f9a4a01baac29279196d36eeaab72359b8a175dcd3c6dd"
+  },
+  "SK_V1_.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/sk-sketching-in-krita-v1/45795",
+    "download": "https://files.kde.org/krita/extras/SK-V1-Bundle-without-TILT.zip",
+    "member": "SK V1 Bundle without TILT/SK_V1_.bundle",
+    "sha256": "85a32a0e848da4f29ca64a2d5767656d6675309feb9b0b6ac07e42cb20ec926f",
+    "content": "800e9d6ec54de48c105632c27eb5a7d8ffea407cc409774ba53bb1094fe62f1c"
+  },
+  "Venu_Brush_Pack(OLD).bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/venu-brush-pack/72113",
+    "download": "https://drive.usercontent.google.com/download?export=download&id=1LPRmFhTyXchZePhSOT3bD41HWNk6R1zs",
+    "member": "",
+    "sha256": "73611c7fe08c33b562f925c7017f2c11456abf85fe1670971db5dfe0408347a7",
+    "content": "f61ee21fa081af7e4dae8b660beb7bb0102e58cc3fcc14b991eb018eafcd91aa"
+  },
+  "wojtryb-v6-normal-anyHand.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/version-6-0-of-wojtrybs-wont-teach-you-to-draw-brushpack-relased/13299",
+    "download": "https://www.dropbox.com/s/nconrhjb6ltai8f/wont_teach_you_to_draw_brushpack_v6.0.zip?dl=1",
+    "member": "wont_teach_you_to_draw_v6_brushpack/wojtryb-v6-normal-anyHand.bundle",
+    "sha256": "6f9f4637e8ea0714553f9b6d9e6d8131123b3b9b556fac6e2f5b8729bd44c79b",
+    "content": "2e3d2f1a658373d833df4a5422bf0536bf781b1790f8612003d23cbcd9112823"
+  },
+  "wojtryb-v6-tilt-leftHand.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/version-6-0-of-wojtrybs-wont-teach-you-to-draw-brushpack-relased/13299",
+    "download": "https://www.dropbox.com/s/nconrhjb6ltai8f/wont_teach_you_to_draw_brushpack_v6.0.zip?dl=1",
+    "member": "wont_teach_you_to_draw_v6_brushpack/wojtryb-v6-tilt-leftHand.bundle",
+    "sha256": "e99b296f2d208c27c865b88a1921b94a85a3245502f0951f601e628fbe5788e2",
+    "content": "9ea798663b450023bfc531370d395c6ddd0195ca7a8f437933e559f53372d5a2"
+  },
+  "wojtryb-v6-tilt-rightHand.bundle": {
+    "kind": "web",
+    "url": "https://krita-artists.org/t/version-6-0-of-wojtrybs-wont-teach-you-to-draw-brushpack-relased/13299",
+    "download": "https://www.dropbox.com/s/nconrhjb6ltai8f/wont_teach_you_to_draw_brushpack_v6.0.zip?dl=1",
+    "member": "wont_teach_you_to_draw_v6_brushpack/wojtryb-v6-tilt-rightHand.bundle",
+    "sha256": "5aa3d896ebe871ffbddefebc76a000fd8e6fcb69e8f1493a0f6f0a1f097f881d",
+    "content": "e799ce7ccfca6383f6a219e68e952f6dbaea10c975c20cf74e16d03d8b17737c"
+  }
+}
