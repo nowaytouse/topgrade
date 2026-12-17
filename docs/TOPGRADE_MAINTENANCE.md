@@ -85,7 +85,11 @@ LLVM 预览版的工作进程失败且事务恢复已确认时，本轮显示“
 
 macOS 批量升级前，Topgrade 先按已激活的版本区分 HEAD 和稳定版。第三方 tap 的稳定版通过 `brew fetch --formula --retry` 串行预取，失败时停止该批安装。不会自动重放部分完成的升级，也不会清空共享下载缓存。
 
-macOS 27.4 构建 `26D5036g` 的下载和交易服务要求 Apple 签名。已确认 `mas 7.0.0` 和 `7.0.0+` 无法使用此通道。内置 `mas` 和 `@studio:mas_verified` 根据 `mas config --json` 识别这组版本，仅执行 `outdated --inaccurate --json`。有候选时显示版本差异并报告部分完成，请在 App Store 的“更新”页确认。不会尝试通过 `upgrade --inaccurate` 安装，它仍需要交易服务。系统构建号或工具版本变化后重新走正常流程。
+内置 `mas` 步骤在客户端支持精确 JSON 查询时，与 `@studio:mas_verified` 共用检查和升级流程。先从目录筛选候选，再向 App Store 精确核对，仅升级确认过的 ID，最后复查。旧客户端仍可由内置步骤调用原生升级命令。预演不访问商店。
+
+精确查询停滞时，Topgrade 仅检查该查询进程组中 mas 的下载和交易服务中断记录。两项均出现 XPC 4097 时终止本次查询，安装前列出目录候选和可读的系统自动更新设置，报告部分完成并继续下一步。一次中断不足以判断签名被拒。诊断不可用时仍受查询时限保护。每轮都重新核对，无需维护系统构建号或工具版本清单。详见 [mas #1375](https://github.com/mas-cli/mas/issues/1375)。
+
+系统的 [App Store 自动更新](https://support.apple.com/guide/app-store/mchlp2257/mac) 由 macOS 独立调度。Topgrade 不更改该设置，也不会据此将应用标记为已安装。
 
 Mac App Store 每次清单查询最多等待 90 秒。精确查询可能触发短暂下载或授权对话框，超时后回收该查询的进程组，报告未验证并禁止自动重跑整步。安装本身不受此查询时限影响。遇到超时请先检查 App Store 中的授权和下载状态。
 

@@ -40,7 +40,7 @@ mod skills_profile;
 mod sqlite;
 mod strict_json;
 mod terminal_profile;
-pub(crate) use terminal_profile::mas_catalog_fallback;
+pub(crate) use terminal_profile::run_mas;
 #[cfg(test)]
 mod tests;
 pub(crate) mod tldr;
@@ -562,6 +562,16 @@ fn capture_with(
     limit: u64,
     read: impl Fn(&mut dyn Read, u64, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
 ) -> Result<Captured> {
+    capture_observed(command, timeout, limit, read, |_, _| Ok(()))
+}
+
+fn capture_observed(
+    command: &mut Command,
+    timeout: Duration,
+    limit: u64,
+    read: impl Fn(&mut dyn Read, u64, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
+    mut observe: impl FnMut(i32, Duration) -> Result<()>,
+) -> Result<Captured> {
     fn pipe(
         mut reader: impl Read + Send + 'static,
         read: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
@@ -588,13 +598,21 @@ fn capture_with(
         let err = pipe(child.stderr.take().context("Missing command stderr")?, move |reader| {
             read(reader, DATA_LIMIT, true)
         });
-        let deadline = Instant::now() + timeout;
+        let started = Instant::now();
+        let deadline = started + timeout;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;
             }
             ensure!(!crate::ctrlc::interrupted(), "Command interrupted");
             ensure!(Instant::now() < deadline, "Command timed out after {timeout:?}");
+            if let Err(error) = observe(pgid, started.elapsed()) {
+                // A query may have completed while its diagnostic was running.
+                if let Some(status) = child.try_wait()? {
+                    break status;
+                }
+                return Err(error);
+            }
             thread::sleep(Duration::from_millis(50));
         };
         let deadline = Instant::now() + Duration::from_secs(2);

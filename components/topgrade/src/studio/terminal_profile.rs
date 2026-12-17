@@ -13,7 +13,7 @@ pub(super) fn run(id: &str, mode: RunType) -> Result<()> {
         "brew_headsync_recover" => || headsync::run(headsync::Mode::Recover),
         "gradle_nightly" => gradle::run,
         "krita_next" => preview::krita_next,
-        "mas_verified" => mas,
+        "mas_verified" => || mas_verified(Path::new(MAS), RunType::Wet),
         "npm_bundled_security" => npm_guard::run,
         "rolling_projects" => || rolling::run(false),
         "skills_unattended" => skills_profile::update,
@@ -83,13 +83,50 @@ fn mas_lookup_pending(status: Option<i32>, stdout: &str, stderr: &str, ids: &BTr
             .is_some_and(|id| ids.contains(&id))
 }
 
-fn mas_query(mode: &str, ids: Option<&[u64]>, after_upgrade: bool) -> Result<Vec<u64>> {
-    Ok(
-        mas_query_at(Path::new(MAS), mode, ids, after_upgrade, Duration::from_secs(90))?
-            .into_iter()
-            .map(|row| row.adam_id)
-            .collect(),
-    )
+const MAS_TIMEOUT: Duration = Duration::from_secs(90);
+
+#[derive(Debug, thiserror::Error)]
+#[error("Both App Store download and transaction services disconnected from mas (XPC 4097)")]
+struct CommerceKitDisconnected;
+
+fn commercekit_disconnected(messages: &str) -> bool {
+    ["com.apple.storedownloadd", "com.apple.CommerceKit.TransactionService"]
+        .iter()
+        .all(|service| {
+            let error = format!("Error from {service} - Error Domain=NSCocoaErrorDomain Code=4097");
+            messages.lines().any(|line| line.contains(&error))
+        })
+}
+
+// The Homebrew launcher runs mas in a pipeline. Only inspect the live mas in
+// this query's process group. A lone XPC interruption can be transient.
+fn mas_disconnected(pgid: i32, elapsed: Duration) -> Result<bool> {
+    let pids = super::capture(
+        super::command(Path::new("/usr/bin/pgrep")).args(["-g", &pgid.to_string(), "-x", "mas"]),
+        Duration::from_secs(1),
+        128,
+    )?;
+    if !pids.status.success() {
+        return Ok(false);
+    }
+    let pid: u32 = std::str::from_utf8(&pids.out)?.trim().parse()?;
+    let predicate = format!(
+        r#"processIdentifier == {pid} AND process == "mas" AND eventMessage CONTAINS "NSCocoaErrorDomain Code=4097" AND (eventMessage CONTAINS "com.apple.storedownloadd" OR eventMessage CONTAINS "com.apple.CommerceKit.TransactionService")"#
+    );
+    let logs = super::capture(
+        super::command(Path::new("/usr/bin/log")).args([
+            "show",
+            "--last",
+            &format!("{}s", elapsed.as_secs() + 1),
+            "--style",
+            "ndjson",
+            "--predicate",
+            &predicate,
+        ]),
+        Duration::from_secs(5),
+        64 * 1024,
+    )?;
+    Ok(logs.status.success() && commercekit_disconnected(std::str::from_utf8(&logs.out)?))
 }
 
 fn mas_query_at(
@@ -109,10 +146,29 @@ fn mas_query_at(
         command
             .args(["outdated", mode, "--json"])
             .args(ids.into_iter().flatten().map(u64::to_string));
-        let output = super::capture(&mut command, timeout, super::DATA_LIMIT)
-            .wrap_err_with(|| format!("MAS {mode} inventory could not be verified"))?;
+        let mut checks = [4, 15, 45].into_iter().peekable();
+        let output = super::capture_observed(
+            &mut command,
+            timeout,
+            super::DATA_LIMIT,
+            |reader, limit, _| super::bounded(reader, limit),
+            |pgid, elapsed| {
+                if mode == "--accurate" && checks.next_if(|&at| elapsed.as_secs() >= at).is_some() {
+                    match mas_disconnected(pgid, elapsed) {
+                        Ok(true) => return Err(CommerceKitDisconnected.into()),
+                        Ok(false) => (),
+                        Err(error) => tracing::debug!("MAS connection diagnostic unavailable: {error}"),
+                    }
+                }
+                Ok(())
+            },
+        )
+        .wrap_err_with(|| format!("MAS {mode} inventory could not be verified"))?;
         let stdout = std::str::from_utf8(&output.out)?;
         let stderr = std::str::from_utf8(&output.err)?;
+        if mode == "--accurate" && commercekit_disconnected(stderr) {
+            return Err(CommerceKitDisconnected.into());
+        }
         if output.status.success() {
             std::io::stderr().write_all(&output.err)?;
             return mas_rows(stdout, allowed.as_ref());
@@ -132,29 +188,28 @@ fn mas_query_at(
     bail!("MAS verification did not complete")
 }
 
-// On this build the two CommerceKit services require "anchor apple".
-// mas 7 waits for a callback after the XPC rejection (4097). Even an
-// inaccurate upgrade still needs the rejected purchase service.
-pub(crate) fn mas_catalog_fallback(executable: &Path) -> Result<bool> {
-    let crate::executor::Executor::Wet(mut command) = RunType::Wet.execute(executable) else {
-        bail!("MAS configuration requires a live executor");
-    };
-    let config = super::capture(command.args(["config", "--json"]), Duration::from_secs(5), 64 * 1024)?;
-    // Older mas releases do not support config --json.
-    if !config.status.success() {
-        return Ok(false);
+// The standalone step also supports older mas versions without JSON queries.
+pub(crate) fn run_mas(executable: &Path, mode: RunType) -> Result<()> {
+    if !mode.dry() {
+        let crate::executor::Executor::Wet(mut command) = RunType::Wet.execute(executable) else {
+            unreachable!()
+        };
+        let help = super::capture(command.args(["outdated", "--help"]), Duration::from_secs(5), 64 * 1024)?;
+        let usage = std::str::from_utf8(&help.out)?;
+        ensure!(
+            help.status.success() && usage.contains("outdated"),
+            "Unable to determine mas capabilities"
+        );
+        if usage.contains("--accurate") && usage.contains("--inaccurate") && usage.contains("--json") {
+            return mas_verified(executable, mode);
+        }
+        println!("MAS: legacy client without accurate JSON queries, using native upgrade");
     }
-    let info: serde_json::Value = serde_json::from_slice(&config.out)?;
-    if info["macos"] != "27.4 (26D5036g)" || !matches!(info["mas"].as_str(), Some("7.0.0" | "7.0.0+")) {
-        return Ok(false);
-    }
-    let rows = mas_query_at(executable, "--inaccurate", None, false, Duration::from_secs(90))
-        .wrap_err(crate::error::NoAutomaticRetry("MAS catalog query failed".into()))?;
-    if rows.is_empty() {
-        println!("MAS: no catalog candidates (CommerceKit verification unavailable)");
-        return Ok(true);
-    }
-    for row in &rows {
+    mode.execute(executable).arg("upgrade").status_checked()
+}
+
+fn mas_pending(rows: &[MasRow]) -> crate::error::PartialStep {
+    for row in rows {
         println!(
             "MAS candidate {:?} ({}): {:?} -> {:?}",
             row.name.as_deref().unwrap_or("Unknown app"),
@@ -163,51 +218,74 @@ pub(crate) fn mas_catalog_fallback(executable: &Path) -> Result<bool> {
             row.new_version
         );
     }
-    Err(crate::error::PartialStep(format!(
-        "macOS 27.4 (26D5036g) rejects mas 7.0.0 via CommerceKit signing checks. Check {} candidate(s) in App Store > Updates. No installation attempted.",
-        rows.len()
-    )).into())
+    let preference = super::capture(
+        super::command(Path::new("/usr/bin/plutil")).args([
+            "-extract",
+            "AutoUpdate",
+            "raw",
+            "/Library/Preferences/com.apple.commerce.plist",
+        ]),
+        Duration::from_secs(2),
+        128,
+    );
+    let advice = match preference
+        .as_ref()
+        .ok()
+        .filter(|p| p.status.success())
+        .map(|p| p.out.trim_ascii())
+    {
+        Some(b"true") => "App Store automatic updates are enabled. Installation is unconfirmed.",
+        Some(b"false") => "App Store automatic updates are disabled. Check App Store > Updates.",
+        _ => "Check App Store > Updates and the Automatic Updates setting.",
+    };
+    crate::error::PartialStep(format!(
+        "{CommerceKitDisconnected}. No upgrade attempted. {advice} Topgrade will check again next run."
+    ))
 }
 
-fn mas() -> Result<()> {
-    if mas_catalog_fallback(Path::new(MAS))? {
-        return Ok(());
-    }
-    let candidates = mas_query("--inaccurate", None, false).wrap_err(crate::error::NoAutomaticRetry(
-        "MAS inventory unavailable; no upgrade attempted".into(),
-    ))?;
-    if candidates.is_empty() {
+fn mas_verified(executable: &Path, mode: RunType) -> Result<()> {
+    let rows = mas_query_at(executable, "--inaccurate", None, false, MAS_TIMEOUT).wrap_err(
+        crate::error::NoAutomaticRetry("MAS inventory unavailable, no upgrade attempted".into()),
+    )?;
+    if rows.is_empty() {
         println!("MAS: current (inaccurate catalog found no candidates)");
         return Ok(());
     }
+    let candidates: Vec<_> = rows.iter().map(|row| row.adam_id).collect();
     // Accurate lookup can initiate a download and show an authorization dialog.
     println!(
         "MAS: verifying {} candidate(s). Check App Store for a pending dialog.",
         candidates.len()
     );
-    let verified = mas_query("--accurate", Some(&candidates), false).wrap_err(crate::error::NoAutomaticRetry(
-        "MAS accurate check failed before installation; check App Store before retrying".into(),
-    ))?;
+    let verified = match mas_query_at(executable, "--accurate", Some(&candidates), false, MAS_TIMEOUT) {
+        Err(error) if error.downcast_ref::<CommerceKitDisconnected>().is_some() => {
+            return Err(mas_pending(&rows).into());
+        }
+        result => result.wrap_err(crate::error::NoAutomaticRetry(
+            "MAS accurate check failed before installation, check App Store before retrying".into(),
+        ))?,
+    };
     if verified.is_empty() {
         println!("MAS: current after accurate App Store verification");
         return Ok(());
     }
+    let verified: Vec<_> = verified.iter().map(|row| row.adam_id).collect();
     println!("MAS: accurately confirmed update candidates: {verified:?}");
     std::io::stdout().flush()?;
     crate::error::run_package_batch(
         || {
-            RunType::Wet
-                .execute(Path::new(MAS))
+            mode.execute(executable)
                 .args(["upgrade", "--accurate"])
                 .args(verified.iter().map(u64::to_string))
                 .status_checked()?;
             Ok(())
         },
         || {
-            let remaining = mas_query("--accurate", Some(&verified), true)?;
+            let remaining = mas_query_at(executable, "--accurate", Some(&verified), true, MAS_TIMEOUT)?;
             ensure!(
                 remaining.is_empty(),
-                "MAS exited successfully but these updates remain: {remaining:?}"
+                "MAS exited successfully but updates remain for IDs: {:?}",
+                remaining.iter().map(|row| row.adam_id).collect::<Vec<_>>()
             );
             Ok(())
         },
@@ -221,9 +299,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn rejected_commercekit_never_starts_a_purchase_or_accurate_probe() -> Result<()> {
+    fn disconnected_mas_does_not_upgrade_and_recovers_on_the_next_run() -> Result<()> {
         use std::{fs, os::unix::fs::PermissionsExt};
-
         let dir = tempfile::tempdir()?;
         let script = dir.path().join("mas");
         fs::write(
@@ -232,33 +309,67 @@ mod tests {
 cd "$(dirname "$0")" || exit 1
 echo "$@" >> calls
 case "$*" in
-  "config --json") cat config ;;
+  "outdated --help") echo "mas outdated --accurate --inaccurate --json" ;;
   "outdated --inaccurate --json") cat candidates ;;
+  "outdated --accurate --json 42")
+    if [ -f disconnected ]; then
+      cat candidates
+      for svc in com.apple.storedownloadd com.apple.CommerceKit.TransactionService; do
+        echo "Error from $svc - Error Domain=NSCocoaErrorDomain Code=4097" >&2
+      done
+      exit "$(cat disconnected)"
+    fi
+    cat candidates ;;
+  "upgrade --accurate 42") : > candidates ;;
   *) exit 42 ;;
 esac
 "#,
         )?;
         fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
-        let config = dir.path().join("config");
-        let candidates = dir.path().join("candidates");
-        fs::write(&config, r#"{"mas":"7.0.0+","macos":"27.4 (26D5036g)"}"#)?;
+        let calls = dir.path().join("calls");
+        let disconnected = dir.path().join("disconnected");
+        fs::write(&disconnected, "1")?;
         fs::write(
-            &candidates,
+            dir.path().join("candidates"),
             r#"{"adamID":42,"name":"Example","version":"1","newVersion":"2"}"#,
         )?;
-        let error = mas_catalog_fallback(&script).unwrap_err();
+        run_mas(&script, RunType::Dry)?;
+        assert!(!calls.exists());
+        let error = run_mas(&script, RunType::Wet).unwrap_err();
+        assert!(error.downcast_ref::<crate::error::PartialStep>().is_some(), "{error:#}");
+        let probe = "outdated --help\noutdated --inaccurate --json\noutdated --accurate --json 42\n";
+        assert_eq!(fs::read_to_string(&calls)?, probe);
+        // A successful exit cannot turn a failed check's partial stdout into an upgrade.
+        fs::write(&disconnected, "0")?;
+        let error = mas_verified(&script, RunType::Wet).unwrap_err();
         assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
-        fs::write(&candidates, "")?;
-        assert!(mas_catalog_fallback(&script)?);
-        fs::write(&config, r#"{"mas":"7.0.1","macos":"27.4 (26D5036g)"}"#)?;
-        assert!(!mas_catalog_fallback(&script)?);
-        fs::write(&config, r#"{"mas":"7.0.0+","macos":"27.4 (other)"}"#)?;
-        assert!(!mas_catalog_fallback(&script)?);
         assert_eq!(
-            fs::read_to_string(dir.path().join("calls"))?,
-            "config --json\noutdated --inaccurate --json\nconfig --json\noutdated --inaccurate --json\nconfig --json\nconfig --json\n"
+            fs::read_to_string(&calls)?,
+            format!("{probe}outdated --inaccurate --json\noutdated --accurate --json 42\n")
+        );
+        fs::write(&calls, "")?;
+        fs::remove_file(disconnected)?;
+        run_mas(&script, RunType::Wet)?;
+        mas_verified(&script, RunType::Wet)?;
+        assert_eq!(
+            fs::read_to_string(&calls)?,
+            format!("{probe}upgrade --accurate 42\noutdated --accurate --json 42\noutdated --inaccurate --json\n")
         );
         Ok(())
+    }
+
+    #[test]
+    fn one_interruption_or_an_unrelated_error_is_not_a_commercekit_outage() {
+        let download = "Error from com.apple.storedownloadd - Error Domain=NSCocoaErrorDomain Code=4097";
+        let purchase =
+            "Error from com.apple.CommerceKit.TransactionService - Error Domain=NSCocoaErrorDomain Code=4097";
+        assert!(!commercekit_disconnected(download));
+        assert!(!commercekit_disconnected(&format!("{download}\n{download}")));
+        assert!(!commercekit_disconnected(&format!(
+            "{download}\n{}",
+            purchase.replace("4097", "4099")
+        )));
+        assert!(commercekit_disconnected(&format!("{download}\n{purchase}")));
     }
 
     #[test]
