@@ -1341,19 +1341,28 @@ impl Headsync {
                 .file_name()
                 .and_then(OsStr::to_str)
                 .context("Invalid active keg name")?;
+            let check_name = |revision: &str| -> Result<()> {
+                ensure!(super::is_hex(revision, 40), "Expected a full target HEAD revision");
+                let expected_keg = format!("HEAD-{}", &revision[..7]);
+                ensure!(
+                    name.split('_').next() == Some(expected_keg.as_str()),
+                    "{formula} did not land on target snapshot"
+                );
+                Ok(())
+            };
+            if let Some(revision) = target.as_deref() {
+                check_name(revision)?;
+            }
             let receipt_path = keg.join("INSTALL_RECEIPT.json");
             let mut file = super::open_file(&receipt_path, false, super::MAX_JSON)?;
             let receipt: Receipt = serde_json::from_slice(&super::read_json_bytes(&mut file)?)
                 .wrap_err_with(|| format!("cannot read {formula} full revision from its receipt"))?;
-            let revision = target.get_or_insert_with(|| receipt.source.scm_revision.clone());
-            ensure!(super::is_hex(revision, 40), "Expected a full target HEAD revision");
-            let expected_keg = format!("HEAD-{}", &revision[..7]);
+            if target.is_none() {
+                check_name(&receipt.source.scm_revision)?;
+                target = Some(receipt.source.scm_revision.clone());
+            }
             ensure!(
-                name.split('_').next() == Some(expected_keg.as_str()),
-                "{formula} did not land on target snapshot"
-            );
-            ensure!(
-                receipt.source.spec == "head" && receipt.source.scm_revision == *revision,
+                receipt.source.spec == "head" && target.as_ref() == Some(&receipt.source.scm_revision),
                 "{formula} full revision does not match target"
             );
             verify_keg_links(&prefix, formula, &keg)?;
