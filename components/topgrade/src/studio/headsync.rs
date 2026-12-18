@@ -191,10 +191,7 @@ impl Headsync {
             self.pins()?;
             let installed = names(&command_text(self.brew(&["list", "--formula", "--full-name"]))?)?;
             self.rolling_z3_for_llvm = installed.iter().any(|f| matches!(basename(f), "llvm" | "llvm-head"));
-            let path = brew_prefix.join("opt/ggml/INSTALL_RECEIPT.json");
-            let mut file = super::open_file(&path, false, super::MAX_JSON)?;
-            let receipt: Receipt = serde_json::from_slice(&super::read_json_bytes(&mut file)?)?;
-            self.verify_runtime(&self.verify_pair(&receipt.source.scm_revision)?)?;
+            self.verify_runtime(&self.verify_installed_pair(None)?)?;
             self.verify_linkage()?;
             self.verify_no_missing_dependencies()?;
             return self
@@ -1319,8 +1316,11 @@ impl Headsync {
     }
 
     fn verify_pair(&self, revision: &str) -> Result<Vec<PathBuf>> {
-        ensure!(super::is_hex(revision, 40), "Expected a full target HEAD revision");
-        let expected_keg = format!("HEAD-{}", &revision[..7]);
+        self.verify_installed_pair(Some(revision))
+    }
+
+    fn verify_installed_pair(&self, expected: Option<&str>) -> Result<Vec<PathBuf>> {
+        let mut target = expected.map(str::to_owned);
         let prefix = command_path(self.brew(&["--prefix"]))?;
         let mut active = Vec::with_capacity(PAIR.len());
         for formula in PAIR {
@@ -1341,22 +1341,28 @@ impl Headsync {
                 .file_name()
                 .and_then(OsStr::to_str)
                 .context("Invalid active keg name")?;
-            ensure!(
-                name.split('_').next() == Some(expected_keg.as_str()),
-                "{formula} did not land on target snapshot"
-            );
             let receipt_path = keg.join("INSTALL_RECEIPT.json");
             let mut file = super::open_file(&receipt_path, false, super::MAX_JSON)?;
             let receipt: Receipt = serde_json::from_slice(&super::read_json_bytes(&mut file)?)
                 .wrap_err_with(|| format!("cannot read {formula} full revision from its receipt"))?;
+            let revision = target.get_or_insert_with(|| receipt.source.scm_revision.clone());
+            ensure!(super::is_hex(revision, 40), "Expected a full target HEAD revision");
+            let expected_keg = format!("HEAD-{}", &revision[..7]);
             ensure!(
-                receipt.source.spec == "head" && receipt.source.scm_revision == revision,
+                name.split('_').next() == Some(expected_keg.as_str()),
+                "{formula} did not land on target snapshot"
+            );
+            ensure!(
+                receipt.source.spec == "head" && receipt.source.scm_revision == *revision,
                 "{formula} full revision does not match target"
             );
             verify_keg_links(&prefix, formula, &keg)?;
             active.push(keg);
         }
-        println!("Both active receipts record full revision {revision}");
+        println!(
+            "Both active receipts record full revision {}",
+            target.context("No active pair")?
+        );
         Ok(active)
     }
 
@@ -1874,6 +1880,12 @@ mod pair_link_tests {
         fs::remove_file(&binary)?;
         symlink(keg.join("bin/llama-cli"), &binary)?;
         headsync.verify_pair(revision)?;
+        headsync.verify_installed_pair(None)?;
+        fs::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"source":{"spec":"head","scm_revision":"0123456000000000000000000000000000000000"}}"#,
+        )?;
+        assert!(headsync.verify_installed_pair(None).is_err());
         Ok(())
     }
 }
