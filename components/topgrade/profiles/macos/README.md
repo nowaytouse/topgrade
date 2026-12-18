@@ -8,6 +8,8 @@ The Homebrew formula step refreshes catalogs before checking for upgrades. When 
 
 The official LLVM bottle updates before its consumers. The stable pin advances after the Homebrew Rust runtime checks pass. The installed preview follows the exact official main commit after the ordinary formula updates. Explicit `--only` runs skip global pre/post hooks.
 
+After a complete, verified formula run and transaction recovery, Topgrade checks older kegs that Homebrew considers removable. It requires the same tap and channel, a newer active installation and no references in Homebrew receipts, Cellar files, public prefix links or visible open files. The scan uses Homebrew's `ripgrep` and stops on errors. Set `HOMEBREW_NO_CLEANUP_FORMULAE` for external projects that hard-code Cellar paths. LLVM keeps its dedicated cleanup policy. Topgrade, JPEG XL and the Z3 compatibility provider are excluded from general cleanup.
+
 Topgrade reports incomplete checks separately from completed steps. Dry runs and post-commands appear in the summary. If a selected configuration or its includes cannot be loaded, the CLI stops before executing updates.
 
 HEAD-sync also checks for consumers still linked to an old JPEG XL ABI after a bottle upgrade, even when JPEG XL itself is current. It rebuilds only the affected consumers from source, verifies the active links and sample codec operations, and uses the same journal to recover a failed repair. BetterDisplay's verified check uses the official Sparkle feed with the three configured channels. The app manages its own update preference.

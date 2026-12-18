@@ -189,7 +189,7 @@ impl Headsync {
         if result.is_ok() {
             println!("\n== Restore official Homebrew formulae ==");
         }
-        let incomplete = match (result, txn.recover()) {
+        let (incomplete, installed) = match (result, txn.recover()) {
             (Ok(incomplete), Ok(())) => incomplete,
             (Err(error), Ok(())) => return Err(error),
             (Ok(_), Err(error)) => {
@@ -211,7 +211,32 @@ impl Headsync {
         if !incomplete.is_empty() {
             return Err(PartialStep(incomplete.join(" | ")).into());
         }
-        Ok(())
+        self.prune_history(&brew_prefix, &installed)
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew upgrades succeeded but old keg cleanup or its verification failed".into(),
+            ))
+    }
+
+    fn prune_history(&self, prefix: &Path, installed: &[String]) -> Result<()> {
+        let mut candidates = Vec::new();
+        for formula in installed {
+            let name = basename(formula);
+            if (managed_formula(name) && !PAIR.contains(&name)) || (self.rolling_z3_for_llvm && name == "z3") {
+                continue;
+            }
+            let rack = prefix.join("Cellar").join(name);
+            if rack.try_exists()? && fs::read_dir(rack)?.nth(1).transpose()?.is_some() {
+                candidates.push(formula);
+            }
+        }
+        if candidates.is_empty() {
+            return Ok(());
+        }
+        println!("\n== Check inactive Homebrew kegs ==");
+        let script = concat!(include_str!("headsync/prune.rb"), "\nKegPrune.run(ARGV, apply: true)");
+        status(self.brew(&["ruby", "-e", script, "--"]).args(candidates))?;
+        self.verify_linkage()?;
+        self.verify_no_missing_dependencies()
     }
 
     fn abi_pending(&self, journal: &str) -> Result<bool> {
@@ -278,7 +303,7 @@ impl Headsync {
         Ok(())
     }
 
-    fn upgrade(&mut self, txn: &journal::Journal) -> Result<Vec<String>> {
+    fn upgrade(&mut self, txn: &journal::Journal) -> Result<(Vec<String>, Vec<String>)> {
         let inherited = env::var_os("GIT_CONFIG_COUNT").unwrap_or_default();
         let inherited = inherited.to_str().context("malformed inherited GIT_CONFIG_COUNT")?;
         ensure!(
@@ -325,6 +350,7 @@ impl Headsync {
         let catalogs = self.refresh_catalogs(txn.core())?;
         let pins = self.pins()?;
         self.upgrade_formulae(txn, &installed, &pins, has_compatibility_llvm, catalogs)
+            .map(|incomplete| (incomplete, installed))
             .wrap_err(crate::error::NoAutomaticRetry(
                 "Homebrew formula maintenance may have changed installed kegs; inspect the failure before retrying"
                     .into(),

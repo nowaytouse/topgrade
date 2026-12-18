@@ -1,0 +1,160 @@
+# Run under the HEAD-sync lock only after the entire upgrade was verified.
+require "formula_installer"
+require "open3"
+require "set"
+require "json"
+require "cleanup"
+
+module KegPrune
+  module_function
+
+  def identity(formula, keg)
+    path = Pathname(keg.to_s)
+    receipt = path/"INSTALL_RECEIPT.json"
+    saved = path/".brew"/"#{formula.name}.rb"
+    return unless path.dirname == formula.rack && formula.rack == HOMEBREW_CELLAR/formula.name
+    return unless path.basename.to_s == keg.version.to_s && keg.version.head? == formula.head?
+    return unless [path, receipt, saved].all? do |entry|
+      entry.exist? && entry.realpath == entry && entry.stat.uid == Process.uid && (entry.stat.mode & 0o022).zero?
+    end
+    return unless receipt.file? && saved.file?
+
+    tab = keg.tab
+    source = tab.source
+    return unless source["tap"] == formula.tap.name && tab.time.to_i.positive?
+    if formula.head?
+      sha = source["scm_revision"]
+      short = keg.version.version.commit
+      return unless source["spec"] == "head" && sha&.match?(/\A[a-f0-9]{40}\z/) &&
+                    short&.match?(/\A[a-f0-9]{7,40}\z/) && sha.start_with?(short)
+    else
+      return unless source["spec"] == "stable" && tab.stable_version == keg.version.version
+    end
+    [path, path.stat.ino, path.stat.ctime, receipt.stat.ino, receipt.stat.ctime, tab.time]
+  end
+
+  def selected(formula)
+    return if Homebrew::Cleanup.skip_clean_formula?(formula) || formula.pinned? || !formula.opt_prefix.symlink?
+    path = formula.opt_prefix.realpath
+    return unless path.dirname == formula.rack
+    active = Keg.new(path)
+    return if active.empty_installation?
+    return unless active.optlinked? && (active.linked? || formula.keg_only?)
+    latest = formula.head? ? formula.latest_head_version : formula.pkg_version
+    return unless active.version.to_s == latest.to_s
+
+    identity(formula, active)
+  end
+
+  def plan(name)
+    formula = Formulary.resolve(name).latest_formula
+    return unless formula.full_name == name
+    active = selected(formula)
+    return unless active
+
+    old = formula.eligible_kegs_for_cleanup(quiet: true).filter_map do |keg|
+      next if keg.linked? || keg.optlinked? || !keg.keepme_refs.empty?
+      snapshot = identity(formula, keg)
+      next unless snapshot && snapshot.first != active.first && snapshot.last < active.last
+      next unless formula.head? || keg.version < formula.pkg_version
+
+      [snapshot.first, snapshot]
+    end.to_h
+    [formula, active, old] unless old.empty?
+  end
+
+  def scan(*command, success: [0])
+    Open3.popen3({ "LC_ALL" => "C" }, *command) do |input, output, stderr, wait|
+      input.close
+      errors = Thread.new { stderr.read }
+      yield output.binmode
+      unless success.include?(wait.value.exitstatus) && errors.value.empty?
+        raise "Incomplete #{File.basename(command.first)} reference scan: #{errors.value}"
+      end
+    end
+  end
+
+  def inventory
+    HOMEBREW_CELLAR.glob("*/*/INSTALL_RECEIPT.json").to_h { |path| [path, path.stat.ctime] }
+  end
+
+  def references(paths, roots)
+    # Scan once for the entire batch, including Mach-O binaries and hidden files.
+    targets = paths.to_h { |path| ["/#{path.parent.basename}/#{path.basename}", path] }
+    used = Set.new
+    before = inventory
+    before.each_key do |receipt|
+      Array(JSON.parse(receipt.read)["runtime_dependencies"]).each do |dep|
+        name = dep.fetch("full_name").split("/").last
+        version = dep["pkg_version"] || dep.fetch("version")
+        target = targets["/#{name}/#{version}"]
+        used << target if target
+      end
+    end
+    return used if used.size == paths.size
+
+    rg = HOMEBREW_PREFIX/"bin/rg"
+    # A shorter installed version can be a prefix of another version.
+    needles = targets.keys.sort_by { |key| -key.length }
+    scan(rg.to_s, "--no-config", "--no-ignore", "--hidden", "--text", "--fixed-strings",
+         "--only-matching", "--with-filename", "--null", "--no-line-number", "--color=never", "-j2",
+         *needles.flat_map { |needle| ["-e", needle] }, "--", *roots, success: [0, 1]) do |out|
+      while (file = out.gets("\0"))
+        target = targets.fetch(out.readline.chomp)
+        used << target unless file.start_with?("#{target}/")
+      end
+    end
+    scan("/usr/bin/find", *roots, "-type", "l", "-print0") do |out|
+      out.each_line("\0", chomp: true) do |file|
+        link = File.expand_path(File.readlink(file), File.dirname(file))
+        [link, File.exist?(file) ? File.realpath(file) : link].uniq.each do |dest|
+          next unless dest.start_with?("#{HOMEBREW_CELLAR}/")
+
+          target = targets[dest.delete_prefix(HOMEBREW_CELLAR.to_s).split("/", 4).take(3).join("/")]
+          used << target if target && !file.start_with?("#{target}/")
+        end
+      end
+    end
+    scan("/usr/sbin/lsof", "-nP", "-Fn") do |out|
+      out.each_line do |line|
+        next unless line.start_with?("n#{HOMEBREW_CELLAR}/")
+
+        target = targets[line.chomp.delete_prefix("n#{HOMEBREW_CELLAR}").split("/", 4).take(3).join("/")]
+        used << target if target
+      end
+    end
+    raise "Homebrew installation changed during reference scan" unless inventory == before
+    used
+  end
+
+  def run(names, apply:)
+    plans = names.filter_map { |name| plan(name) }
+    return if plans.empty?
+
+    paths = plans.flat_map { |_, _, old| old.keys }
+    puts "Checking references to #{paths.size} inactive Homebrew kegs"
+    roots = [HOMEBREW_CELLAR] + %w[bin sbin opt lib libexec include share etc Frameworks var/homebrew/linked var/homebrew/pinned].map { |d| HOMEBREW_PREFIX/d }
+    used = references(paths, roots.select(&:directory?).map(&:to_s))
+    removed = 0
+    plans.each do |formula, active, old|
+      FormulaLock.new(formula.name).with_lock do
+        raise "Homebrew activation changed for #{formula.name}" unless selected(formula) == active
+        formula.eligible_kegs_for_cleanup(quiet: true).each do |keg|
+          path = Pathname(keg.to_s)
+          next unless old.key?(path) && !used.include?(path)
+          raise "Homebrew keg changed: #{path}" unless identity(formula, keg) == old.fetch(path) &&
+            !keg.linked? && !keg.optlinked? && keg.keepme_refs.empty? && selected(formula) == active
+
+          if apply
+            keg.uninstall(raise_failures: true)
+            raise "Homebrew cleanup verification failed: #{path}" if path.exist? || selected(formula) != active
+            removed += 1
+          else
+            puts "Would remove #{path}"
+          end
+        end
+      end
+    end
+    puts "Homebrew cleanup: #{removed} removed, #{used.size} referenced or open"
+  end
+end
