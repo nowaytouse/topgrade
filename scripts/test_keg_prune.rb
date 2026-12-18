@@ -92,7 +92,9 @@ Dir.mktmpdir do |root|
   end
   (bin/"rg").make_symlink(rg)
   (rack/"5/bin/demo").open do
-    KegPrune.run(["demo"], apply: false)
+    (rack/"1/bin/shared").make_link(rack/"7/bin/demo")
+    expected = KegPrune.allocated_bytes(rack/"1")
+    raise unless expected.positive? && KegPrune.run(["demo"], apply: false) == expected
     raise unless rack.children.size == 7
     FormulaLock.on_lock = -> { opt.unlink; opt.make_symlink(rack/"1") }
     begin
@@ -105,8 +107,8 @@ Dir.mktmpdir do |root|
       opt.unlink
       opt.make_symlink(rack/"7")
     end
-    KegPrune.run(["demo"], apply: true)
-    KegPrune.run(["demo"], apply: true)
+    raise unless KegPrune.run(["demo"], apply: true) == expected
+    raise unless KegPrune.run(["demo"], apply: true).zero?
     raise unless rack.children.size == 6 && !(rack/"1").exist? && opt.realpath == rack/"7"
   end
   opt.unlink

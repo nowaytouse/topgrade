@@ -4,6 +4,7 @@ require "open3"
 require "set"
 require "json"
 require "cleanup"
+require "find"
 
 module KegPrune
   module_function
@@ -81,14 +82,14 @@ module KegPrune
   def references(paths, roots)
     # Scan once for the entire batch, including Mach-O binaries and hidden files.
     targets = paths.to_h { |path| ["/#{path.parent.basename}/#{path.basename}", path] }
-    used = Set.new
+    used = Hash.new { |hash, path| hash[path] = Set.new }
     before = inventory
     before.each_key do |receipt|
       Array(JSON.parse(receipt.read)["runtime_dependencies"]).each do |dep|
         name = dep.fetch("full_name").split("/").last
         version = dep["pkg_version"] || dep.fetch("version")
         target = targets["/#{name}/#{version}"]
-        used << target if target
+        used[target] << :receipt if target
       end
     end
     return used if used.size == paths.size
@@ -101,7 +102,7 @@ module KegPrune
          *needles.flat_map { |needle| ["-e", needle] }, "--", *roots, success: [0, 1]) do |out|
       while (file = out.gets("\0"))
         target = targets.fetch(out.readline.chomp)
-        used << target unless file.start_with?("#{target}/")
+        used[target] << :file unless file.start_with?("#{target}/")
       end
     end
     scan("/usr/bin/find", *roots, "-type", "l", "-print0") do |out|
@@ -111,7 +112,7 @@ module KegPrune
           next unless dest.start_with?("#{HOMEBREW_CELLAR}/")
 
           target = targets[dest.delete_prefix(HOMEBREW_CELLAR.to_s).split("/", 4).take(3).join("/")]
-          used << target if target && !file.start_with?("#{target}/")
+          used[target] << :link if target && !file.start_with?("#{target}/")
         end
       end
     end
@@ -120,11 +121,23 @@ module KegPrune
         next unless line.start_with?("n#{HOMEBREW_CELLAR}/")
 
         target = targets[line.chomp.delete_prefix("n#{HOMEBREW_CELLAR}").split("/", 4).take(3).join("/")]
-        used << target if target
+        used[target] << :open if target
       end
     end
     raise "Homebrew installation changed during reference scan" unless inventory == before
     used
+  end
+
+  # Count allocated blocks without following links or claiming shared hard links.
+  def allocated_bytes(path)
+    Find.find(path.to_s, ignore_error: false).sum do |entry|
+      stat = File.lstat(entry)
+      stat.directory? || stat.nlink == 1 ? stat.blocks * 512 : 0
+    end
+  end
+
+  def space(bytes)
+    format("%.2f MiB (%d bytes)", bytes.fdiv(1024**2), bytes)
   end
 
   def run(names, apply:)
@@ -135,26 +148,32 @@ module KegPrune
     puts "Checking references to #{paths.size} inactive Homebrew kegs"
     roots = [HOMEBREW_CELLAR] + %w[bin sbin opt lib libexec include share etc Frameworks var/homebrew/linked var/homebrew/pinned].map { |d| HOMEBREW_PREFIX/d }
     used = references(paths, roots.select(&:directory?).map(&:to_s))
-    removed = 0
+    reasons = used.values.map { |flags| flags.to_a.sort.join("+") }.tally
+    puts "Retention evidence: #{reasons.sort.to_h}" unless reasons.empty?
+    count = bytes = 0
     plans.each do |formula, active, old|
       FormulaLock.new(formula.name).with_lock do
         raise "Homebrew activation changed for #{formula.name}" unless selected(formula) == active
         formula.eligible_kegs_for_cleanup(quiet: true).each do |keg|
           path = Pathname(keg.to_s)
           next unless old.key?(path) && !used.include?(path)
-          raise "Homebrew keg changed: #{path}" unless identity(formula, keg) == old.fetch(path) &&
+          raise "Homebrew keg changed: #{path}" unless identity(formula, keg) == old.fetch(path)
+          size = allocated_bytes(path)
+          raise "Homebrew keg changed during measurement: #{path}" unless identity(formula, keg) == old.fetch(path) &&
             !keg.linked? && !keg.optlinked? && keg.keepme_refs.empty? && selected(formula) == active
 
           if apply
             keg.uninstall(raise_failures: true)
-            raise "Homebrew cleanup verification failed: #{path}" if path.exist? || selected(formula) != active
-            removed += 1
-          else
-            puts "Would remove #{path}"
+            raise "Homebrew cleanup verification failed: #{path}" if path.exist? || path.symlink? || selected(formula) != active
           end
+          count += 1
+          bytes += size
+          puts "#{apply ? "Removed" : "Would remove"} #{path}: #{space(size)}"
         end
       end
     end
-    puts "Homebrew cleanup: #{removed} removed, #{used.size} referenced or open"
+    puts "Homebrew cleanup: #{count} #{apply ? "removed" : "would remove"}, #{used.size} referenced or open, " \
+         "#{paths.size - used.size - count} skipped. Estimated disk space: #{space(bytes)}"
+    bytes
   end
 end
