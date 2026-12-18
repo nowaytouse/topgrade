@@ -52,5 +52,6 @@ jobs:
           for formula in ../../Formula/*.rb; do ruby -c "$formula"; done
           "$TOPGRADE_FIXTURE_PYTHON" -m unittest discover -s profiles/macos/tests
           TOPGRADE_FIXTURE_RUBY="$(brew ruby -e 'print RbConfig.ruby')" cargo test --locked -p topgrade legacy_fixture_parity -- --ignored
+          ruby ../../scripts/test_head_metadata.rb
           HOMEBREW_NO_INSTALL_FROM_API=1 brew ruby ../../scripts/test_jpeg_xl_transaction.rb
           "$(brew ruby -e 'print RbConfig.ruby')" profiles/macos/tests/headsync_pair_test.rb "$PWD/src/studio/headsync/jpeg_xl.rb"

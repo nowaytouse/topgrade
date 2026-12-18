@@ -36,6 +36,7 @@ const PAIR: [&str; 2] = ["ggml", "llama.cpp"];
 const MEDIA_FORMULAE: &[&str] = &[
     "ffmpeg",
     "jpeg-xl",
+    "jpeg-turbo",
     "libavif",
     "imagemagick",
     "opencv",
@@ -1002,8 +1003,47 @@ impl Headsync {
             "Homebrew returned no formula inventory (exit {:?}); inspect its diagnostic above",
             output.status.code()
         );
-        outdated_formulae(&output.stdout, output.status.code() == Some(1), candidates)
-            .wrap_err("invalid Homebrew outdated result")
+        let mut pending = outdated_formulae(&output.stdout, output.status.code() == Some(1), candidates)
+            .wrap_err("invalid Homebrew outdated result")?;
+        // A bare HEAD is ambiguous. Never infer the active commit from the list of historical kegs.
+        pending.retain(|row| {
+            if !row.needs_head_check() {
+                return true;
+            }
+            match self.head_metadata(row) {
+                Ok(Some(proof)) => {
+                    println!(
+                        "Verified {} active {} matches upstream {}. Stable metadata {} -> {}, HEAD build inputs unchanged.",
+                        row.name, proof.active, proof.revision, proof.installed_stable, proof.current_stable
+                    );
+                    false
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    eprintln!("Cannot verify {} HEAD metadata, keeping upgrade pending: {error:#}", row.name);
+                    true
+                }
+            }
+        });
+        interrupted()?;
+        Ok(pending)
+    }
+
+    fn head_metadata(&self, row: &OutdatedFormula) -> Result<Option<HeadMetadata>> {
+        let script = concat!(
+            include_str!("headsync/head_metadata.rb"),
+            "\nrequire \"formula\"\nputs JSON.generate(HeadMetadata.check(Formulary.factory(ARGV.fetch(0), :head)))"
+        );
+        let mut command = self.brew(&["ruby", "-e", script, "--", &row.name]);
+        let output = super::capture(&mut command, std::time::Duration::from_secs(60), 64 * 1024)?;
+        io::stderr().write_all(&output.err)?;
+        ensure!(
+            output.status.success(),
+            "Homebrew HEAD check failed ({})",
+            output.status
+        );
+        let proof: Option<HeadMetadata> = serde_json::from_slice(&output.out)?;
+        Ok(proof.filter(|proof| proof.matches(row)))
     }
 
     fn prefetch_formulae<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
@@ -1631,20 +1671,49 @@ struct OutdatedFormula {
     installed_versions: Vec<String>,
 }
 
+#[derive(Deserialize)]
+struct HeadMetadata {
+    name: String,
+    active: String,
+    revision: String,
+    installed_stable: String,
+    current_stable: String,
+}
+
+impl HeadMetadata {
+    fn matches(&self, row: &OutdatedFormula) -> bool {
+        self.name == row.name
+            && !self.installed_stable.is_empty()
+            && !self.current_stable.is_empty()
+            && self.installed_stable != self.current_stable
+            && row.installed_versions.contains(&self.active)
+            && super::is_hex(&self.revision, 40)
+            && head_revision(&self.active).is_some_and(|sha| self.revision.starts_with(sha))
+    }
+}
+
+fn head_revision(version: &str) -> Option<&str> {
+    let head = version.strip_prefix("HEAD-")?;
+    let sha = match head.split_once('_') {
+        Some((sha, suffix)) if suffix.parse::<u32>().is_ok() => sha,
+        _ => head,
+    };
+    ((7..=40).contains(&sha.len()) && super::is_hex(sha, sha.len())).then_some(sha)
+}
+
 impl OutdatedFormula {
+    fn needs_head_check(&self) -> bool {
+        self.current_version == "HEAD"
+            && !self.name.contains('/')
+            && !managed_formula(&self.name)
+            && self.installed_versions.iter().any(|v| head_revision(v).is_some())
+    }
+
     fn advanced_since(&self, initial: &[Self]) -> bool {
         let Some(previous) = initial.iter().find(|row| row.name == self.name) else {
             return false;
         };
-        fn revision(version: &str) -> Option<&str> {
-            let head = version.strip_prefix("HEAD-")?;
-            let sha = match head.split_once('_') {
-                Some((sha, suffix)) if suffix.parse::<u32>().is_ok() => sha,
-                _ => head,
-            };
-            ((7..=40).contains(&sha.len()) && super::is_hex(sha, sha.len())).then_some(sha)
-        }
-        matches!((revision(&previous.current_version), revision(&self.current_version)),
+        matches!((head_revision(&previous.current_version), head_revision(&self.current_version)),
             (Some(old), Some(new)) if old != new)
             && !previous.installed_versions.contains(&previous.current_version)
             && self.installed_versions.contains(&previous.current_version)
