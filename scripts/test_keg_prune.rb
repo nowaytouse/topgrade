@@ -52,7 +52,8 @@ module Formulary
   def opt_prefix = HOMEBREW_PREFIX/"opt"/name
   def pinned? = pinned
   def head? = false
-  def pkg_version = PkgVersion.parse("7")
+  def compatibility_version = 3
+  def pkg_version = PkgVersion.parse("10")
   def tap = Struct.new(:name).new("homebrew/core")
   def eligible_kegs_for_cleanup(quiet:) = rack.children.map { |p| Keg.new(p) }
 end
@@ -65,36 +66,48 @@ Dir.mktmpdir do |root|
   raise "ripgrep required for cleanup test" unless rg.executable?
   (bin/"rg").make_symlink(rg)
   rack = Formulary.rack
-  (1..7).each do |i|
+  [1, 2, 3, 4, 5, 6, 10].each do |i|
     path = rack/i.to_s
     (path/".brew").mkpath
-    (path/".brew/demo.rb").write("class Demo; end")
+    (path/".brew/demo.rb").write("class Demo\n  compatibility_version 3\nend\n")
     (path/"bin").mkpath
     (path/"bin/demo").write(path.to_s)
     (path/"INSTALL_RECEIPT.json").write("{}")
   end
   opt = Formulary.opt_prefix
   opt.dirname.mkpath
-  opt.make_symlink(rack/"7")
+  opt.make_symlink(rack/"10")
   (bin/".consumer").binwrite("binary\0#{rack}/2/lib/demo")
   (bin/"link").make_symlink("../Cellar/demo/3/bin/demo")
-  (rack/"7/INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: [{full_name: "demo", pkg_version: "4"}]))
+  (rack/"10/INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: [{full_name: "demo", pkg_version: "4"}]))
   (rack/"6/.brew/demo.rb").unlink
   Formulary.pinned = true
   raise if KegPrune.plan("demo")
   Formulary.pinned = false
   raise unless KegPrune.plan("demo").last.size == 5
-  node = HOMEBREW_PREFIX/"opt/node/bin/node"
-  node.dirname.mkpath
-  node.write("fixture")
-  node.chmod(0o755)
-  script = rack/"7/bin/demo"
-  script.write("#!#{node}\n")
-  script.chmod(0o755)
-  raise unless KegPrune.uses_current_node?(rack/"7")
-  (rack/"7/addon.node").write("native")
-  raise if KegPrune.uses_current_node?(rack/"7")
-  (rack/"7/addon.node").unlink
+  consumer = HOMEBREW_CELLAR/"client/1"
+  consumer.mkpath
+  current = opt.dirname/"client"
+  current.make_symlink(consumer)
+  deps = %w[1 2 3 5].map do |version|
+    { "full_name" => "demo", "version" => version, "revision" => 0, "pkg_version" => version, "compatibility_version" => 3 }
+  end
+  # Receipt-only 1 can go. Binary, symlink and open references to 2, 3 and 5 must still win.
+  (consumer/"INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: deps))
+  expected_dep = deps.first
+  satisfied = ->(dep) { KegPrune.satisfied_receipt?(dep, Formulary, rack/"1", consumer) }
+  raise unless satisfied.call(expected_dep)
+  raise if satisfied.call(expected_dep.merge("compatibility_version" => 2))
+  raise if satisfied.call(expected_dep.except("compatibility_version"))
+  raise if satisfied.call(expected_dep.merge("full_name" => "other/tap/demo"))
+  raise if satisfied.call(expected_dep.merge("revision" => 1))
+  current.unlink
+  raise if satisfied.call(expected_dep)
+  current.make_symlink(consumer)
+  saved = rack/"1/.brew/demo.rb"
+  saved.write("  compatibility_version 2\n")
+  raise if KegPrune.compatible_keg?(Formulary, rack/"1")
+  saved.write("  compatibility_version 3\n")
   (bin/"rg").unlink
   begin
     KegPrune.run(["demo"], apply: true)
@@ -104,10 +117,20 @@ Dir.mktmpdir do |root|
   end
   (bin/"rg").make_symlink(rg)
   (rack/"5/bin/demo").open do
-    (rack/"1/bin/shared").make_link(rack/"7/bin/demo")
+    (rack/"1/bin/shared").make_link(rack/"10/bin/demo")
     expected = KegPrune.allocated_bytes(rack/"1")
     raise unless expected.positive? && KegPrune.run(["demo"], apply: false) == expected
     raise unless rack.children.size == 7
+    FormulaLock.on_lock = -> { current.unlink }
+    begin
+      KegPrune.run(["demo"], apply: true)
+      raise "changed consumer accepted"
+    rescue RuntimeError => e
+      raise unless e.message.include?("consumer changed") && rack.children.size == 7
+    ensure
+      FormulaLock.on_lock = nil
+      current.make_symlink(consumer)
+    end
     FormulaLock.on_lock = -> { opt.unlink; opt.make_symlink(rack/"1") }
     begin
       KegPrune.run(["demo"], apply: true)
@@ -117,19 +140,19 @@ Dir.mktmpdir do |root|
     ensure
       FormulaLock.on_lock = nil
       opt.unlink
-      opt.make_symlink(rack/"7")
+      opt.make_symlink(rack/"10")
     end
     raise unless KegPrune.run(["demo"], apply: true) == expected
     raise unless KegPrune.run(["demo"], apply: true).zero?
-    raise unless rack.children.size == 6 && !(rack/"1").exist? && opt.realpath == rack/"7"
+    raise unless rack.children.size == 6 && !(rack/"1").exist? && opt.realpath == rack/"10"
   end
   opt.unlink
   opt.make_symlink(rack/"5")
   raise if KegPrune.plan("demo")
   opt.unlink
-  opt.make_symlink(rack/"7")
+  opt.make_symlink(rack/"10")
   (rack/"5/INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: [{full_name: "demo", pkg_version: "4"}]))
-  (rack/"7/INSTALL_RECEIPT.json").write("{}")
+  (rack/"10/INSTALL_RECEIPT.json").write("{}")
   (rack/"4/INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: [{full_name: "demo", pkg_version: "5"}]))
   raise unless KegPrune.run(["demo"], apply: true).zero?
   (rack/"5/INSTALL_RECEIPT.json").write("{}")

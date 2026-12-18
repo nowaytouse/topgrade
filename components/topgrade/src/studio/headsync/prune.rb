@@ -31,7 +31,7 @@ module KegPrune
     else
       return unless source["spec"] == "stable" && tab.stable_version == keg.version.version
     end
-    [path, path.stat.ino, path.stat.ctime, receipt.stat.ino, receipt.stat.ctime, tab.time]
+    [path, path.stat.ino, path.stat.ctime, receipt.stat.ino, receipt.stat.ctime, saved.stat.ino, saved.stat.ctime, tab.time]
   end
 
   def selected(formula)
@@ -79,27 +79,52 @@ module KegPrune
     HOMEBREW_CELLAR.glob("*/*/INSTALL_RECEIPT.json").to_h { |path| [path, path.stat.ctime] }
   end
 
-  # A bottle records its build-time Node even when every launcher uses opt/node.
-  def uses_current_node?(consumer)
-    opt = HOMEBREW_PREFIX/"opt"
-    return false unless (opt/consumer.parent.basename).realpath == consumer
-    node = opt/"node/bin/node"
-    return false unless node.executable? && node.realpath.dirname.parent == (opt/"node").realpath
-    commands = (consumer/"bin").children
-    return false if commands.empty? || consumer.glob("**/*.node", File::FNM_DOTMATCH).any?
+  # Bottles can omit the compatibility version from the tab. Read only literal declarations.
+  def compatible_keg?(formula, path)
+    version = formula.compatibility_version
+    return false unless version.is_a?(Integer) && version.positive?
 
-    commands.all? do |command|
-      command.file? && command.executable? && command.realpath.to_s.start_with?("#{consumer}/") &&
-        command.binread(256).lines.first&.chomp == "#!#{node}"
-    end
+    recorded = Keg.new(path).tab.source.dig("versions", "compatibility_version")
+    return recorded == version unless recorded.nil?
+
+    saved = path/".brew"/"#{formula.name}.rb"
+    saved.read.scan(/^  compatibility_version (\d+)$/).flatten == [version.to_s]
+  end
+
+  def satisfied_receipt?(dep, formula, target, consumer)
+    return false unless dep["full_name"] == formula.full_name && dep["compatibility_version"] == formula.compatibility_version
+    return false unless dep["version"].is_a?(String) && dep["revision"].is_a?(Integer) && dep["revision"] >= 0
+    return false unless dep["pkg_version"] == dep["version"] + (dep["revision"].zero? ? "" : "_#{dep["revision"]}")
+    return false unless dep["pkg_version"] == target.basename.to_s && consumer.parent != target.parent
+
+    active_consumer?(consumer)
+  end
+
+  def active_consumer?(consumer)
+    opt = HOMEBREW_PREFIX/"opt"/consumer.parent.basename
+    opt.symlink? && opt.realpath == consumer && !(consumer/"INSTALL_RECEIPT.json").symlink?
   rescue SystemCallError
     false
   end
 
-  def references(paths, roots, dependencies)
+  def references(plans, roots, dependencies)
     # Scan once for the entire batch, including Mach-O binaries and hidden files.
-    targets = paths.to_h { |path| ["/#{path.parent.basename}/#{path.basename}", path] }
+    targets = {}
+    replacements = {}
+    plans.each do |formula, active, old|
+      prefix = "/#{formula.name}/"
+      current = active.first.basename.to_s
+      compatible = !formula.head? && compatible_keg?(formula, active.first)
+      old.each_key do |path|
+        version = path.basename.to_s
+        targets[prefix + version] = path
+        # Match the full active version first, so e.g. /foo/1.2_1 never pins /foo/1.2.
+        targets[prefix + current] = nil if current.start_with?(version)
+        replacements[path] = formula if compatible && compatible_keg?(formula, path)
+      end
+    end
     used = Hash.new { |hash, path| hash[path] = Set.new }
+    satisfied = Hash.new { |h, path| h[path] = {} }
     before = inventory
     before.each_key do |receipt|
       Array(JSON.parse(receipt.read)["runtime_dependencies"]).each do |dep|
@@ -107,7 +132,10 @@ module KegPrune
         version = dep["pkg_version"] || dep.fetch("version")
         target = targets["/#{name}/#{version}"]
         next unless target
-        next if name == "node" && uses_current_node?(receipt.parent)
+        if (provider = replacements[target]) && satisfied_receipt?(dep, provider, target, receipt.parent)
+          satisfied[target][receipt] = before.fetch(receipt)
+          next
+        end
 
         dependencies[target] << receipt.parent
       end
@@ -121,7 +149,7 @@ module KegPrune
          *needles.flat_map { |needle| ["-e", needle] }, "--", *roots, success: [0, 1]) do |out|
       while (file = out.gets("\0"))
         target = targets.fetch(out.readline.chomp)
-        used[target] << :file unless file.start_with?("#{target}/")
+        used[target] << :file if target && !file.start_with?("#{target}/")
       end
     end
     scan("/usr/bin/find", *roots, "-type", "l", "-print0") do |out|
@@ -144,7 +172,8 @@ module KegPrune
       end
     end
     raise "Homebrew installation changed during reference scan" unless inventory == before
-    used
+    puts "Receipt requirements met by compatible active kegs: #{satisfied.values.sum(&:size)}" unless satisfied.empty?
+    [used, satisfied]
   end
 
   # Count allocated blocks without following links or claiming shared hard links.
@@ -167,7 +196,7 @@ module KegPrune
     puts "Checking references to #{paths.size} inactive Homebrew kegs"
     roots = [HOMEBREW_CELLAR] + %w[bin sbin opt lib libexec include share etc Frameworks var/homebrew/linked var/homebrew/pinned].map { |d| HOMEBREW_PREFIX/d }
     dependencies = Hash.new { |h, path| h[path] = Set.new }
-    used = references(paths, roots.select(&:directory?).map(&:to_s), dependencies)
+    used, satisfied = references(plans, roots.select(&:directory?).map(&:to_s), dependencies)
     pending = paths.to_set
     count = bytes = 0
     # Only a verified removal releases its receipt edges. Cycles stay protected.
@@ -187,6 +216,12 @@ module KegPrune
             size = allocated_bytes(path)
             raise "Homebrew keg changed during measurement: #{path}" unless identity(formula, keg) == old.fetch(path) &&
               !keg.linked? && !keg.optlinked? && keg.keepme_refs.empty? && selected(formula) == active
+
+            satisfied[path].each do |receipt, changed|
+              unless active_consumer?(receipt.parent) && receipt.stat.ctime == changed
+                raise "Homebrew consumer changed before cleanup: #{receipt.parent}"
+              end
+            end
 
             if apply
               keg.uninstall(raise_failures: true)
