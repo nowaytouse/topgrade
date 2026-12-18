@@ -56,6 +56,7 @@ static SIGNAL_PIPE: OnceLock<[OwnedFd; 2]> = OnceLock::new();
 pub(super) enum Mode {
     Upgrade,
     Recover,
+    Cleanup,
 }
 
 pub(super) fn run(mode: Mode) -> Result<()> {
@@ -185,6 +186,22 @@ impl Headsync {
             return Ok(());
         }
 
+        if mode == Mode::Cleanup {
+            self.core_clean(txn.core(), "before cleanup")?;
+            self.pins()?;
+            let installed = names(&command_text(self.brew(&["list", "--formula", "--full-name"]))?)?;
+            self.rolling_z3_for_llvm = installed.iter().any(|f| matches!(basename(f), "llvm" | "llvm-head"));
+            let path = brew_prefix.join("opt/ggml/INSTALL_RECEIPT.json");
+            let mut file = super::open_file(&path, false, super::MAX_JSON)?;
+            let receipt: Receipt = serde_json::from_slice(&super::read_json_bytes(&mut file)?)?;
+            self.verify_runtime(&self.verify_pair(&receipt.source.scm_revision)?)?;
+            self.verify_linkage()?;
+            self.verify_no_missing_dependencies()?;
+            return self
+                .prune_history(&brew_prefix, &installed)
+                .wrap_err(crate::error::NoAutomaticRetry("Verified cleanup interrupted".into()));
+        }
+
         let result = self.upgrade(&txn);
         if result.is_ok() {
             println!("\n== Restore official Homebrew formulae ==");
@@ -229,14 +246,24 @@ impl Headsync {
                 candidates.push(formula);
             }
         }
-        if candidates.is_empty() {
-            return Ok(());
+        if !candidates.is_empty() {
+            println!("\n== Check inactive Homebrew kegs ==");
+            let script = concat!(include_str!("headsync/prune.rb"), "\nKegPrune.run(ARGV, apply: true)");
+            status(self.brew(&["ruby", "-e", script, "--"]).args(candidates))?;
+            self.verify_linkage()?;
+            self.verify_no_missing_dependencies()?;
         }
-        println!("\n== Check inactive Homebrew kegs ==");
-        let script = concat!(include_str!("headsync/prune.rb"), "\nKegPrune.run(ARGV, apply: true)");
-        status(self.brew(&["ruby", "-e", script, "--"]).args(candidates))?;
-        self.verify_linkage()?;
-        self.verify_no_missing_dependencies()
+        println!("\n== Check obsolete bottles and Cargo debug artifacts ==");
+        let script = concat!(
+            include_str!("headsync/prune.rb"),
+            "\n",
+            include_str!("headsync/cache.rb"),
+            "\nCachePrune.run(ARGV, apply: true)"
+        );
+        status(
+            self.brew(&["ruby", "-e", script, "--"])
+                .args(super::rolling::cleanup_repos()?),
+        )
     }
 
     fn abi_pending(&self, journal: &str) -> Result<bool> {

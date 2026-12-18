@@ -10,6 +10,10 @@ The official LLVM bottle updates before its consumers. The stable pin advances a
 
 After a complete, verified formula run and transaction recovery, Topgrade checks older kegs that Homebrew considers removable. It requires the same tap and channel, a newer active installation and no references in Homebrew receipts, Cellar files, public prefix links or visible open files. The scan uses Homebrew's `ripgrep` and stops on errors. Set `HOMEBREW_NO_CLEANUP_FORMULAE` for external projects that hard-code Cellar paths. LLVM keeps its dedicated cleanup policy. Topgrade, JPEG XL and the Z3 compatibility provider are excluded from general cleanup.
 
+Only verified removals release receipt dependencies in the same pass. A Node receipt alone does not pin an old interpreter when the active consumer has only opt/node launchers and no native Node addons. Direct path references, open files and cycles still block removal.
+
+The managed run also checks obsolete Homebrew bottles older than seven days (30 days for orphaned downloads). For nightly projects in the rolling roots, only ignored Cargo debug units older than 48 hours with a matching newer unit from the current compiler qualify. Busy targets, incremental directories, release profiles and unknown layouts are preserved. To run these checks and cleanup without upgrading, use a custom command with `@studio:verified_cleanup`. This still runs transaction recovery, runtime checks and Homebrew linkage checks. CLI dry-run skips the operation.
+
 Topgrade reports incomplete checks separately from completed steps. Dry runs and post-commands appear in the summary. If a selected configuration or its includes cannot be loaded, the CLI stops before executing updates.
 
 HEAD-sync also checks for consumers still linked to an old JPEG XL ABI after a bottle upgrade, even when JPEG XL itself is current. It rebuilds only the affected consumers from source, verifies the active links and sample codec operations, and uses the same journal to recover a failed repair. BetterDisplay's verified check uses the official Sparkle feed with the three configured channels. The app manages its own update preference.

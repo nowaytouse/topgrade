@@ -3,6 +3,7 @@
 # brew ruby scripts/test_keg_prune.rb
 require "tmpdir"
 require_relative "../components/topgrade/src/studio/headsync/prune"
+require_relative "../components/topgrade/src/studio/headsync/cache"
 
 rg = HOMEBREW_PREFIX/"bin/rg"
 %i[Keg FormulaLock Formulary HOMEBREW_PREFIX HOMEBREW_CELLAR].each { |name| Object.send(:remove_const, name) }
@@ -34,7 +35,7 @@ class Keg < Struct.new(:path)
   end
 
   def uninstall(raise_failures:)
-    raise unless raise_failures && path == HOMEBREW_CELLAR/"demo/1"
+    raise unless raise_failures && path.dirname == HOMEBREW_CELLAR/"demo" && %w[1 4 5].include?(path.basename.to_s)
     FileUtils.rm_r(path)
   end
 end
@@ -83,6 +84,17 @@ Dir.mktmpdir do |root|
   raise if KegPrune.plan("demo")
   Formulary.pinned = false
   raise unless KegPrune.plan("demo").last.size == 5
+  node = HOMEBREW_PREFIX/"opt/node/bin/node"
+  node.dirname.mkpath
+  node.write("fixture")
+  node.chmod(0o755)
+  script = rack/"7/bin/demo"
+  script.write("#!#{node}\n")
+  script.chmod(0o755)
+  raise unless KegPrune.uses_current_node?(rack/"7")
+  (rack/"7/addon.node").write("native")
+  raise if KegPrune.uses_current_node?(rack/"7")
+  (rack/"7/addon.node").unlink
   (bin/"rg").unlink
   begin
     KegPrune.run(["demo"], apply: true)
@@ -114,5 +126,70 @@ Dir.mktmpdir do |root|
   opt.unlink
   opt.make_symlink(rack/"5")
   raise if KegPrune.plan("demo")
+  opt.unlink
+  opt.make_symlink(rack/"7")
+  (rack/"5/INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: [{full_name: "demo", pkg_version: "4"}]))
+  (rack/"7/INSTALL_RECEIPT.json").write("{}")
+  (rack/"4/INSTALL_RECEIPT.json").write(JSON.generate(runtime_dependencies: [{full_name: "demo", pkg_version: "5"}]))
+  raise unless KegPrune.run(["demo"], apply: true).zero?
+  (rack/"5/INSTALL_RECEIPT.json").write("{}")
+  KegPrune.run(["demo"], apply: true)
+  raise if (rack/"4").exist? || (rack/"5").exist?
 end
-puts "Homebrew old keg cleanup checks passed"
+Dir.mktmpdir do |root|
+  repo = Pathname(root).realpath
+  system("/usr/bin/git", "init", "-q", repo.to_s, exception: true)
+  (repo/".gitignore").write("/target/\n")
+  (repo/"rust-toolchain.toml").write(%([toolchain]\nchannel = "nightly"\n))
+  debug = repo/"target/debug"
+  debug.mkpath
+  (debug.parent/".rustc_info.json").write(JSON.generate(rustc_fingerprint: 42))
+  %w[.cargo-build-lock .cargo-artifact-lock .cargo-lock].each { |name| (debug/name).write("") }
+  units = %w[a b c d].map do |id|
+    hash = id * 16
+    dir = debug/"build/demo"/hash
+    (dir/"fingerprint").mkpath
+    (dir/"out").mkpath
+    (dir/"fingerprint/lib-demo").write("ok")
+    file = dir/"fingerprint/lib-demo.json"
+    file.write(JSON.generate(rustc: id == "a" ? 2 : 1, target: 1, profile: 1, features: "[]", rustflags: []))
+    File.utime(0, 0, file) unless id == "a"
+    (dir/"out/demo-#{hash}.d").write("demo: src/lib.rs")
+    (dir/"out/libdemo-#{hash}.rlib").write("fixture")
+    dir
+  end
+  (units[2]/"out/user-file").write("preserve")
+  (debug/"incremental").mkpath
+  open_paths = [(units[3]/"out/demo-#{'d' * 16}.d").to_s]
+  (debug/".cargo-build-lock").open("r+") do |lock|
+    lock.flock(File::LOCK_EX)
+    raise unless CachePrune.project(repo, 2, open_paths, apply: true).nil?
+  end
+  estimate = CachePrune.project(repo, 2, open_paths, apply: false)
+  raise unless estimate.positive? && units.all?(&:directory?)
+  raise unless CachePrune.project(repo, 2, open_paths, apply: true) == estimate
+  raise unless units.map(&:directory?) == [true, false, true, true] && (debug/"incremental").directory?
+  raise unless CachePrune.project(repo, 2, open_paths, apply: true).zero?
+end
+Dir.mktmpdir do |root|
+  Object.send(:remove_const, :HOMEBREW_CACHE)
+  HOMEBREW_CACHE = Pathname(root).realpath
+  Object.send(:remove_const, :DownloadLock)
+  DownloadLock = FormulaLock
+  downloads = HOMEBREW_CACHE/"downloads"
+  downloads.mkdir
+  old, busy, fresh = %w[a b c].map do |letter|
+    path = downloads/"#{letter * 64}--demo.bottle.tar.gz"
+    path.write("bottle")
+    File.utime(0, 0, path) unless letter == "c"
+    path
+  end
+  incomplete = downloads/"#{'d' * 64}--demo.bottle.tar.gz.incomplete"
+  incomplete.write("unfinished")
+  File.utime(0, 0, incomplete)
+  estimate = CachePrune.downloads([busy.to_s], apply: false)
+  raise unless old.file? && estimate.positive?
+  raise unless CachePrune.downloads([busy.to_s], apply: true) == estimate
+  raise if old.exist? || ![busy, fresh, incomplete].all?(&:file?)
+end
+puts "Homebrew and Cargo cleanup checks passed"

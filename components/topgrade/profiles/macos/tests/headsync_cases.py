@@ -47,6 +47,11 @@ brew = r'''#!/usr/bin/python3
 import os, pathlib, signal, subprocess, sys
 args=sys.argv[1:]
 root=pathlib.Path(os.environ["TEST_ROOT"])
+if args[:2] == ["ruby", "-e"] and args[2].endswith(("CachePrune.run(ARGV, apply: true)", "KegPrune.run(ARGV, apply: true)")):
+ assert args[3] == "--" and os.environ["HOMEBREW_NO_INSTALL_CLEANUP"] == "1"
+ assert not (root/"state/brew-headsync/ggml-llama-upgrade-active.json").exists()
+ with (root/"events").open("a") as f: f.write("verified cleanup\n")
+ sys.exit(0)
 with (root/"events").open("a") as f: f.write("brew " + " ".join(args) + "\n")
 if args == ["--repo", "homebrew/core"]:
  print(root/"core")

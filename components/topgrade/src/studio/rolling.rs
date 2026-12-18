@@ -434,6 +434,11 @@ fn process_repo(
     Ok((verified, deferred))
 }
 
+pub(super) fn cleanup_repos() -> Result<Vec<PathBuf>> {
+    let home = super::account_home()?;
+    Config::read(&home)?.repos(&home)
+}
+
 pub(super) fn run(dry_run: bool) -> Result<()> {
     super::user_only()?;
     let home = super::account_home()?;

@@ -79,7 +79,24 @@ module KegPrune
     HOMEBREW_CELLAR.glob("*/*/INSTALL_RECEIPT.json").to_h { |path| [path, path.stat.ctime] }
   end
 
-  def references(paths, roots)
+  # A bottle records its build-time Node even when every launcher uses opt/node.
+  def uses_current_node?(consumer)
+    opt = HOMEBREW_PREFIX/"opt"
+    return false unless (opt/consumer.parent.basename).realpath == consumer
+    node = opt/"node/bin/node"
+    return false unless node.executable? && node.realpath.dirname.parent == (opt/"node").realpath
+    commands = (consumer/"bin").children
+    return false if commands.empty? || consumer.glob("**/*.node", File::FNM_DOTMATCH).any?
+
+    commands.all? do |command|
+      command.file? && command.executable? && command.realpath.to_s.start_with?("#{consumer}/") &&
+        command.binread(256).lines.first&.chomp == "#!#{node}"
+    end
+  rescue SystemCallError
+    false
+  end
+
+  def references(paths, roots, dependencies)
     # Scan once for the entire batch, including Mach-O binaries and hidden files.
     targets = paths.to_h { |path| ["/#{path.parent.basename}/#{path.basename}", path] }
     used = Hash.new { |hash, path| hash[path] = Set.new }
@@ -89,10 +106,12 @@ module KegPrune
         name = dep.fetch("full_name").split("/").last
         version = dep["pkg_version"] || dep.fetch("version")
         target = targets["/#{name}/#{version}"]
-        used[target] << :receipt if target
+        next unless target
+        next if name == "node" && uses_current_node?(receipt.parent)
+
+        dependencies[target] << receipt.parent
       end
     end
-    return used if used.size == paths.size
 
     rg = HOMEBREW_PREFIX/"bin/rg"
     # A shorter installed version can be a prefix of another version.
@@ -147,31 +166,45 @@ module KegPrune
     paths = plans.flat_map { |_, _, old| old.keys }
     puts "Checking references to #{paths.size} inactive Homebrew kegs"
     roots = [HOMEBREW_CELLAR] + %w[bin sbin opt lib libexec include share etc Frameworks var/homebrew/linked var/homebrew/pinned].map { |d| HOMEBREW_PREFIX/d }
-    used = references(paths, roots.select(&:directory?).map(&:to_s))
-    reasons = used.values.map { |flags| flags.to_a.sort.join("+") }.tally
-    puts "Retention evidence: #{reasons.sort.to_h}" unless reasons.empty?
+    dependencies = Hash.new { |h, path| h[path] = Set.new }
+    used = references(paths, roots.select(&:directory?).map(&:to_s), dependencies)
+    pending = paths.to_set
     count = bytes = 0
-    plans.each do |formula, active, old|
-      FormulaLock.new(formula.name).with_lock do
-        raise "Homebrew activation changed for #{formula.name}" unless selected(formula) == active
-        formula.eligible_kegs_for_cleanup(quiet: true).each do |keg|
-          path = Pathname(keg.to_s)
-          next unless old.key?(path) && !used.include?(path)
-          raise "Homebrew keg changed: #{path}" unless identity(formula, keg) == old.fetch(path)
-          size = allocated_bytes(path)
-          raise "Homebrew keg changed during measurement: #{path}" unless identity(formula, keg) == old.fetch(path) &&
-            !keg.linked? && !keg.optlinked? && keg.keepme_refs.empty? && selected(formula) == active
+    # Only a verified removal releases its receipt edges. Cycles stay protected.
+    loop do
+      ready = pending.select { |path| !used.key?(path) && dependencies[path].empty? }.to_set
+      break if ready.empty?
 
-          if apply
-            keg.uninstall(raise_failures: true)
-            raise "Homebrew cleanup verification failed: #{path}" if path.exist? || path.symlink? || selected(formula) != active
+      previous = count
+      plans.each do |formula, active, old|
+        next unless old.keys.any? { |path| ready.include?(path) }
+        FormulaLock.new(formula.name).with_lock do
+          raise "Homebrew activation changed for #{formula.name}" unless selected(formula) == active
+          formula.eligible_kegs_for_cleanup(quiet: true).each do |keg|
+            path = Pathname(keg.to_s)
+            next unless old.key?(path) && ready.include?(path)
+            raise "Homebrew keg changed: #{path}" unless identity(formula, keg) == old.fetch(path)
+            size = allocated_bytes(path)
+            raise "Homebrew keg changed during measurement: #{path}" unless identity(formula, keg) == old.fetch(path) &&
+              !keg.linked? && !keg.optlinked? && keg.keepme_refs.empty? && selected(formula) == active
+
+            if apply
+              keg.uninstall(raise_failures: true)
+              raise "Homebrew cleanup verification failed: #{path}" if path.exist? || path.symlink? || selected(formula) != active
+            end
+            pending.delete(path)
+            dependencies.each_value { |consumers| consumers.delete(path) }
+            count += 1
+            bytes += size
+            puts "#{apply ? "Removed" : "Would remove"} #{path}: #{space(size)}"
           end
-          count += 1
-          bytes += size
-          puts "#{apply ? "Removed" : "Would remove"} #{path}: #{space(size)}"
         end
       end
+      break if count == previous
     end
+    pending.each { |path| used[path] << :receipt unless dependencies[path].empty? }
+    reasons = used.values.map { |flags| flags.to_a.sort.join("+") }.tally
+    puts "Retention evidence: #{reasons.sort.to_h}" unless reasons.empty?
     puts "Homebrew cleanup: #{count} #{apply ? "removed" : "would remove"}, #{used.size} referenced or open, " \
          "#{paths.size - used.size - count} skipped. Estimated disk space: #{space(bytes)}"
     bytes
