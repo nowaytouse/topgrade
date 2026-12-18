@@ -1,4 +1,4 @@
-use super::{Headsync, names, outdated_names};
+use super::{Headsync, names, outdated_formulae};
 use std::{env, path::Path, process::Command};
 
 #[test]
@@ -13,11 +13,34 @@ fn formula_names_are_exact_and_cannot_be_options() {
     }
     let output = format!(r#"{{"formulae":[{{"name":"{qualified}","pinned":false}}],"casks":[]}}"#);
     assert_eq!(
-        outdated_names(output.as_bytes(), true, &[qualified]).unwrap(),
-        [qualified]
+        outdated_formulae(output.as_bytes(), true, &[qualified]).unwrap()[0].name,
+        qualified
     );
-    assert!(outdated_names(output.as_bytes(), true, &["libsndfile"]).is_err());
-    assert!(outdated_names(output.as_bytes(), false, &[qualified]).is_err());
+    assert!(outdated_formulae(output.as_bytes(), true, &["libsndfile"]).is_err());
+    assert!(outdated_formulae(output.as_bytes(), false, &[qualified]).is_err());
+}
+
+#[test]
+fn catch_up_requires_a_new_head_after_installing_the_original_target() {
+    let row = |installed: &str, target: &str| super::OutdatedFormula {
+        name: "tap/media/ffmpeg".into(),
+        pinned: false,
+        current_version: target.into(),
+        installed_versions: vec![installed.into()],
+    };
+    let initial = [row("HEAD-1111111", "HEAD-2222222")];
+    assert!(row("HEAD-2222222", "HEAD-3333333").advanced_since(&initial));
+    for (installed, target) in [
+        ("HEAD-1111111", "HEAD-3333333"),
+        ("HEAD-2222222", "HEAD-2222222"),
+        ("HEAD-2222222", "HEAD"),
+        ("HEAD-2222222", "9.0"),
+        ("HEAD-2222222", "HEAD-unknown"),
+        ("HEAD-2222222", "HEAD-2222222_1"),
+        ("HEAD-2222222", "HEAD-3333333_bad"),
+    ] {
+        assert!(!row(installed, target).advanced_since(&initial));
+    }
 }
 
 #[test]

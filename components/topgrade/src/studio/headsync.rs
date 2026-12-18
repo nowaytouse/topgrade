@@ -824,20 +824,21 @@ impl Headsync {
                 println!("SKIPPED {formula}: protected or pinned");
             }
         }
-        let mut outdated = if candidates.is_empty() {
+        let initial = if candidates.is_empty() {
             println!("No eligible installed formulae; skipping outdated scan");
             Vec::new()
         } else {
-            self.outdated(&candidates).inspect_err(|_| {
+            self.scan_outdated(&candidates).inspect_err(|_| {
                 eprintln!("FAILED formula update checks: Homebrew --fetch-HEAD scan did not complete");
             })?
         };
-        let requested = outdated.clone();
+        let requested: Vec<_> = initial.iter().map(|row| row.name.as_str()).collect();
+        let mut outdated: Vec<_> = initial.iter().map(|row| row.name.clone()).collect();
         for formula in candidates
             .iter()
             .filter(|formula| MEDIA_FORMULAE.contains(&basename(formula)))
         {
-            let status = if requested.iter().any(|pending| pending == formula) {
+            let status = if requested.contains(formula) {
                 "UPDATE_PENDING"
             } else {
                 "CURRENT"
@@ -878,10 +879,27 @@ impl Headsync {
             return Ok(Vec::new());
         }
         println!("\n== Verify requested formula upgrades ==");
-        let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
-        let residual = self.outdated(&requested).inspect_err(|_| {
-            eprintln!("FAILED formula update verification: Homebrew --fetch-HEAD readback did not complete");
-        })?;
+        let verify = || {
+            self.scan_outdated(&requested)
+                .wrap_err("Homebrew --fetch-HEAD verification failed")
+        };
+        let mut remaining = verify()?;
+        // A long build can finish at the requested HEAD after upstream has already moved.
+        let advanced: Vec<_> = remaining
+            .iter()
+            .filter(|row| outdated.contains(&row.name) && row.advanced_since(&initial))
+            .map(|row| row.name.clone())
+            .collect();
+        if !advanced.is_empty() {
+            interrupted()?;
+            println!(
+                "HEAD advanced during upgrade, catching up once: {}",
+                advanced.join(", ")
+            );
+            self.upgrade_remaining(&advanced, has_compatibility_llvm, repair_consumers)?;
+            remaining = verify()?;
+        }
+        let residual: Vec<_> = remaining.into_iter().map(|row| row.name).collect();
         for formula in requested
             .iter()
             .filter(|formula| MEDIA_FORMULAE.contains(&basename(formula)))
@@ -961,6 +979,14 @@ impl Headsync {
     }
 
     fn outdated(&self, candidates: &[&str]) -> Result<Vec<String>> {
+        Ok(self
+            .scan_outdated(candidates)?
+            .into_iter()
+            .map(|row| row.name)
+            .collect())
+    }
+
+    fn scan_outdated(&self, candidates: &[&str]) -> Result<Vec<OutdatedFormula>> {
         interrupted()?;
         let output = self
             .brew(&["outdated", "--formula", "--fetch-HEAD", "--json=v2"])
@@ -976,7 +1002,7 @@ impl Headsync {
             "Homebrew returned no formula inventory (exit {:?}); inspect its diagnostic above",
             output.status.code()
         );
-        outdated_names(&output.stdout, output.status.code() == Some(1), candidates)
+        outdated_formulae(&output.stdout, output.status.code() == Some(1), candidates)
             .wrap_err("invalid Homebrew outdated result")
     }
 
@@ -1599,9 +1625,34 @@ struct Outdated {
 struct OutdatedFormula {
     name: String,
     pinned: bool,
+    #[serde(default)]
+    current_version: String,
+    #[serde(default)]
+    installed_versions: Vec<String>,
 }
 
-fn outdated_names(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> Result<Vec<String>> {
+impl OutdatedFormula {
+    fn advanced_since(&self, initial: &[Self]) -> bool {
+        let Some(previous) = initial.iter().find(|row| row.name == self.name) else {
+            return false;
+        };
+        fn revision(version: &str) -> Option<&str> {
+            let head = version.strip_prefix("HEAD-")?;
+            let sha = match head.split_once('_') {
+                Some((sha, suffix)) if suffix.parse::<u32>().is_ok() => sha,
+                _ => head,
+            };
+            ((7..=40).contains(&sha.len()) && super::is_hex(sha, sha.len())).then_some(sha)
+        }
+        matches!((revision(&previous.current_version), revision(&self.current_version)),
+            (Some(old), Some(new)) if old != new)
+            && !previous.installed_versions.contains(&previous.current_version)
+            && self.installed_versions.contains(&previous.current_version)
+            && !self.installed_versions.contains(&self.current_version)
+    }
+}
+
+fn outdated_formulae(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> Result<Vec<OutdatedFormula>> {
     let output: Outdated = serde_json::from_slice(bytes)?;
     ensure!(output.casks.is_empty(), "Unexpected casks in formula-only scan");
     ensure!(
@@ -1617,7 +1668,7 @@ fn outdated_names(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> 
                 !row.pinned && remaining.remove(row.name.as_str()),
                 "Unexpected, newly pinned, or duplicate formula"
             );
-            Ok(row.name)
+            Ok(row)
         })
         .collect()
 }
