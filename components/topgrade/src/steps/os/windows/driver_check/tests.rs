@@ -110,6 +110,21 @@ fn disabled_is_informational_but_device_failure_requests_review() {
 }
 
 #[test]
+fn recreates_missing_report_directories_without_creating_a_baseline() {
+    let root = tempfile::tempdir().unwrap();
+    let dir = root.path().join("reports").join("driver check");
+    let mut report = Report::default();
+    report.info("verified".into());
+    report.save(&dir).unwrap();
+    assert_eq!(fs::read_to_string(dir.join("driver-check.txt")).unwrap(), "verified\n");
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+    assert!(report.save(Path::new("relative")).is_err());
+    assert!(report.save(&dir.join("..").join("escape")).is_err());
+    assert!(!root.path().join("reports/escape").exists());
+    assert!(report.save(&dir.join("driver-check.txt")).is_err());
+}
+
+#[test]
 fn rejects_empty_reference_and_replaces_only_the_latest_report() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("baseline.json");

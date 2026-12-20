@@ -76,9 +76,10 @@ impl Report {
     }
     fn save(&self, dir: &Path) -> Result<()> {
         ensure!(
-            dir.is_absolute() && dir.is_dir(),
-            "Expected absolute driver report directory"
+            dir.is_absolute() && !dir.components().any(|c| c == Component::ParentDir),
+            "Expected an absolute driver report directory without parent traversal"
         );
+        fs::create_dir_all(dir).wrap_err("Cannot create driver report directory")?;
         let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
         writeln!(tmp, "{}", self.lines.join("\n"))?;
         tmp.as_file().sync_all()?;

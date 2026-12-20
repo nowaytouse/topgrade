@@ -37,11 +37,13 @@ driver_check = true
 driver_check_online = true
 # Keep the separate Windows Update step limited to software.
 updates_exclude_drivers = true
-# Optional. The directory must exist. Only driver-check.txt is replaced.
+# Optional. Missing report directories are created. Only driver-check.txt is replaced.
 # driver_check_report_dir = 'C:\Maintenance'
 # driver_check_baseline = 'C:\Maintenance\drivers.json'
 ```
 
+Use an absolute report path without `..`. Keep the baseline and its backup files
+separate from reports that you archive. DriverCheck never recreates a missing baseline.
 The report is local. Device descriptions can include identifying information.
 Review before sharing. A dry run does not inspect devices, contact the update
 service or write a report. To migrate a former custom command, remove its
