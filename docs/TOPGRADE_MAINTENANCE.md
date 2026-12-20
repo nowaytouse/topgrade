@@ -89,7 +89,7 @@ macOS 批量升级前，Topgrade 先按已激活的版本区分 HEAD 和稳定�
 
 精确查询停滞时，Topgrade 仅检查该查询进程组中 mas 的下载和交易服务中断记录。两项均出现 XPC 4097 时终止本次查询，安装前列出目录候选和可读的系统自动更新设置，报告部分完成并继续下一步。一次中断不足以判断签名被拒。诊断不可用时仍受查询时限保护。每轮都重新核对，无需维护系统构建号或工具版本清单。详见 [mas #1375](https://github.com/mas-cli/mas/issues/1375)。
 
-系统的 [App Store 自动更新](https://support.apple.com/guide/app-store/mchlp2257/mac) 由 macOS 独立调度。Topgrade 不更改该设置，也不会据此将应用标记为已安装。
+系统的 [App Store 自动更新](https://support.apple.com/guide/app-store/mchlp2257/mac) 由 macOS 独立调度。Topgrade 不更改该设置，也不会据此将应用标记为已安装。两个服务同时断开后，Topgrade 用 `mas list --json` 只回读本轮候选 ID，最多等待 10 秒。安装前缺少精确核对时仍报告部分完成。安装命令成功后若精确复查遇到同样的断连，只有全部已确认目标的本地版本逐一匹配才算完成。缺失记录、重复 ID、回读失败或版本不符均不能证明安装成功，也不会触发重复安装。
 
 Mac App Store 每次清单查询最多等待 90 秒。精确查询可能触发短暂下载或授权对话框，超时后回收该查询的进程组，报告未验证并禁止自动重跑整步。安装本身不受此查询时限影响。遇到超时请先检查 App Store 中的授权和下载状态。
 

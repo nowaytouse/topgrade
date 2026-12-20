@@ -25,7 +25,8 @@ RUBY
 bottle = <<~RUBY.lines.map { |line| "  #{line}" }.join
   bottle do
     manifest_sha256 "#{"b" * 64}"
-    sha256 cellar: :any, arm64_example:  "#{"c" * 64}"
+    sha256 cellar: :any_skip_relocation, arm64_example: "#{"c" * 64}"
+    sha256 cellar: :any,                 arm64_linux:   "#{"e" * 64}"
   end
 RUBY
 updated = installed.gsub("1.0", "1.1").sub("a" * 64, "d" * 64).sub("  depends_on", "#{bottle}\n  depends_on")
@@ -40,6 +41,7 @@ raise "stable-only update rejected" unless expected && inputs(updated) == expect
   updated.sub("  depends_on", "  patch :DATA\n  depends_on"),
   updated.sub("  depends_on", "  revision 1\n  depends_on"),
   updated.sub("  bottle do", "  bottle do\n    rebuild 1"),
+  updated.sub("                 arm64_linux", "    bogus, arm64_linux"),
   updated.sub("example.org", "other.example.org"),
   updated.sub("sha256", "sha512"),
 ].each { |changed| raise "ignored build changes" if inputs(changed) == expected }

@@ -209,15 +209,72 @@ pub(crate) fn run_mas(executable: &Path, mode: RunType) -> Result<()> {
     mode.execute(executable).arg("upgrade").status_checked()
 }
 
-fn mas_pending(rows: &[MasRow]) -> crate::error::PartialStep {
+// The App Store can finish an automatic update during the accurate query.
+// Read only the selected IDs. A disappeared catalog entry is not proof of installation.
+fn mas_installed(executable: &Path, rows: &[MasRow]) -> Result<std::collections::BTreeMap<u64, String>> {
+    #[derive(Deserialize)]
+    struct Installed {
+        #[serde(rename = "adamID")]
+        id: u64,
+        version: String,
+    }
+    let ids: BTreeSet<_> = rows.iter().map(|row| row.adam_id).collect();
+    ensure!(!ids.is_empty(), "Missing MAS candidates");
+    let crate::executor::Executor::Wet(mut command) = RunType::Wet.execute(executable) else {
+        unreachable!()
+    };
+    let output = super::capture(
+        command.args(["list", "--json"]).args(ids.iter().map(u64::to_string)),
+        Duration::from_secs(10),
+        super::DATA_LIMIT,
+    )?;
+    std::io::stderr().write_all(&output.err)?;
+    ensure!(
+        output.status.success(),
+        "MAS installed inventory unavailable ({})",
+        output.status
+    );
+    let mut versions = std::collections::BTreeMap::new();
+    for line in std::str::from_utf8(&output.out)?.lines() {
+        let app: Installed = serde_json::from_str(line)?;
+        ensure!(
+            ids.contains(&app.id) && !app.version.trim().is_empty() && versions.insert(app.id, app.version).is_none(),
+            "Unexpected or duplicate MAS installation record"
+        );
+    }
+    Ok(versions)
+}
+
+fn mas_disconnected_result(executable: &Path, rows: &[MasRow], after_upgrade: bool) -> Result<()> {
+    ensure!(!crate::ctrlc::interrupted(), "MAS verification interrupted");
+    let installed = mas_installed(executable, rows).unwrap_or_else(|error| {
+        eprintln!("MAS: {error:#}");
+        Default::default()
+    });
+    ensure!(!crate::ctrlc::interrupted(), "MAS verification interrupted");
+    let mut matched = 0;
     for row in rows {
+        let current = installed.get(&row.adam_id);
+        if current == Some(&row.new_version) {
+            matched += 1;
+            println!(
+                "MAS: confirmed installed target {} ({:?})",
+                row.adam_id, row.new_version
+            );
+            continue;
+        }
         println!(
-            "MAS candidate {:?} ({}): {:?} -> {:?}",
+            "MAS candidate {:?} ({}): {:?} -> {:?}, local readback: {:?}",
             row.name.as_deref().unwrap_or("Unknown app"),
             row.adam_id,
             row.version,
-            row.new_version
+            row.new_version,
+            current.map_or("unconfirmed", String::as_str)
         );
+    }
+    if !rows.is_empty() && matched == rows.len() && after_upgrade {
+        println!("MAS: {CommerceKitDisconnected}. All accurately selected target versions verified locally.");
+        return Ok(());
     }
     let preference = super::capture(
         super::command(Path::new("/usr/bin/plutil")).args([
@@ -235,13 +292,19 @@ fn mas_pending(rows: &[MasRow]) -> crate::error::PartialStep {
         .filter(|p| p.status.success())
         .map(|p| p.out.trim_ascii())
     {
-        Some(b"true") => "App Store automatic updates are enabled. Installation is unconfirmed.",
-        Some(b"false") => "App Store automatic updates are disabled. Check App Store > Updates.",
-        _ => "Check App Store > Updates and the Automatic Updates setting.",
+        Some(b"true") => "App Store automatic updates are enabled.",
+        Some(b"false") => "App Store automatic updates are disabled.",
+        _ => "Automatic update setting unavailable.",
     };
-    crate::error::PartialStep(format!(
-        "{CommerceKitDisconnected}. No upgrade attempted. {advice} Topgrade will check again next run."
-    ))
+    let action = if after_upgrade {
+        "Upgrade ran. Verify installation before retrying."
+    } else {
+        "No upgrade attempted."
+    };
+    Err(crate::error::PartialStep(format!(
+        "{CommerceKitDisconnected}. {action} Local targets confirmed: {matched}/{}. {advice} Check App Store > Updates.",
+        rows.len()
+    )).into())
 }
 
 fn mas_verified(executable: &Path, mode: RunType) -> Result<()> {
@@ -258,19 +321,19 @@ fn mas_verified(executable: &Path, mode: RunType) -> Result<()> {
         "MAS: verifying {} candidate(s). Check App Store for a pending dialog.",
         candidates.len()
     );
-    let verified = match mas_query_at(executable, "--accurate", Some(&candidates), false, MAS_TIMEOUT) {
+    let targets = match mas_query_at(executable, "--accurate", Some(&candidates), false, MAS_TIMEOUT) {
         Err(error) if error.downcast_ref::<CommerceKitDisconnected>().is_some() => {
-            return Err(mas_pending(&rows).into());
+            return mas_disconnected_result(executable, &rows, false);
         }
         result => result.wrap_err(crate::error::NoAutomaticRetry(
             "MAS accurate check failed before installation, check App Store before retrying".into(),
         ))?,
     };
-    if verified.is_empty() {
+    if targets.is_empty() {
         println!("MAS: current after accurate App Store verification");
         return Ok(());
     }
-    let verified: Vec<_> = verified.iter().map(|row| row.adam_id).collect();
+    let verified: Vec<_> = targets.iter().map(|row| row.adam_id).collect();
     println!("MAS: accurately confirmed update candidates: {verified:?}");
     std::io::stdout().flush()?;
     crate::error::run_package_batch(
@@ -282,7 +345,12 @@ fn mas_verified(executable: &Path, mode: RunType) -> Result<()> {
             Ok(())
         },
         || {
-            let remaining = mas_query_at(executable, "--accurate", Some(&verified), true, MAS_TIMEOUT)?;
+            let remaining = match mas_query_at(executable, "--accurate", Some(&verified), true, MAS_TIMEOUT) {
+                Err(error) if error.downcast_ref::<CommerceKitDisconnected>().is_some() => {
+                    return mas_disconnected_result(executable, &targets, true);
+                }
+                result => result?,
+            };
             ensure!(
                 remaining.is_empty(),
                 "MAS exited successfully but updates remain for IDs: {:?}",
@@ -291,7 +359,7 @@ fn mas_verified(executable: &Path, mode: RunType) -> Result<()> {
             Ok(())
         },
     )?;
-    println!("MAS: verified current after accurate update");
+    println!("MAS: verified after accurate update");
     Ok(())
 }
 
@@ -321,6 +389,7 @@ case "$*" in
       exit "$(cat disconnected)"
     fi
     cat candidates ;;
+  "list --json 42") echo '{"adamID":42,"version":"1"}' ;;
   "upgrade --accurate 42") : > candidates ;;
   *) exit 42 ;;
 esac
@@ -339,14 +408,17 @@ esac
         let error = run_mas(&script, RunType::Wet).unwrap_err();
         assert!(error.downcast_ref::<crate::error::PartialStep>().is_some(), "{error:#}");
         let probe = "outdated --help\noutdated --inaccurate --json\noutdated --accurate --json 42\n";
-        assert_eq!(fs::read_to_string(&calls)?, probe);
+        assert_eq!(fs::read_to_string(&calls)?, format!("{probe}list --json 42\n"));
+        assert!(error.to_string().contains("0/1"));
         // A successful exit cannot turn a failed check's partial stdout into an upgrade.
         fs::write(&disconnected, "0")?;
         let error = mas_verified(&script, RunType::Wet).unwrap_err();
         assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
         assert_eq!(
             fs::read_to_string(&calls)?,
-            format!("{probe}outdated --inaccurate --json\noutdated --accurate --json 42\n")
+            format!(
+                "{probe}list --json 42\noutdated --inaccurate --json\noutdated --accurate --json 42\nlist --json 42\n"
+            )
         );
         fs::write(&calls, "")?;
         fs::remove_file(disconnected)?;
@@ -356,6 +428,64 @@ esac
             fs::read_to_string(&calls)?,
             format!("{probe}upgrade --accurate 42\noutdated --accurate --json 42\noutdated --inaccurate --json\n")
         );
+        Ok(())
+    }
+
+    #[test]
+    fn disconnected_readback_requires_every_exact_target_and_never_replays_install() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("mas");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$@" >> calls
+case "$*" in
+  "outdated --inaccurate --json") cat candidates ;;
+  "outdated --accurate --json 42 43")
+    if [ ! -e upgraded ]; then cat candidates; exit 0; fi
+    for svc in com.apple.storedownloadd com.apple.CommerceKit.TransactionService; do
+      echo "Error from $svc - Error Domain=NSCocoaErrorDomain Code=4097" >&2
+    done
+    exit 1 ;;
+  "upgrade --accurate 42 43") touch upgraded ;;
+  "list --json 42 43") cat installed; exit "$(cat status)" ;;
+  *) exit 42 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let candidates = r#"{"adamID":42,"version":"1","newVersion":"2"}
+{"adamID":43,"version":"2","newVersion":"3"}"#;
+        let rows = mas_rows(candidates, None)?;
+        let first = r#"{"adamID":42,"version":"2"}"#;
+        let both = format!("{first}\n{}", r#"{"adamID":43,"version":"3"}"#);
+        fs::write(dir.path().join("candidates"), candidates)?;
+        let installed = dir.path().join("installed");
+        let status = dir.path().join("status");
+        fs::write(&status, "0")?;
+        fs::write(&installed, &both)?;
+        mas_verified(&script, RunType::Wet)?;
+        assert_eq!(
+            fs::read_to_string(dir.path().join("calls"))?,
+            "outdated --inaccurate --json\noutdated --accurate --json 42 43\nupgrade --accurate 42 43\noutdated --accurate --json 42 43\nlist --json 42 43\n"
+        );
+        assert!(mas_disconnected_result(&script, &rows, false).is_err());
+        for bad in [
+            first.to_owned(),
+            both.replace("43", "44"),
+            both.replace("43", "42"),
+            both.replace("\"3\"", "\"2\""),
+            "invalid".into(),
+        ] {
+            fs::write(&installed, bad)?;
+            let error = mas_disconnected_result(&script, &rows, true).unwrap_err();
+            assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
+        }
+        fs::write(&installed, both)?;
+        fs::write(status, "1")?;
+        assert!(mas_disconnected_result(&script, &rows, true).is_err());
         Ok(())
     }
 

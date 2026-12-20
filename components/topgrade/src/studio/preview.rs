@@ -58,10 +58,10 @@ fn transfer_budget(curl: &mut Command, max_time: u64) -> Duration {
 
 #[test]
 fn archive_stalls_are_bounded_without_cutting_short_healthy_transfers() {
-    let mut curl = Command::new("curl");
+    let mut curl = super::command(Path::new("/usr/bin/curl"));
     assert_eq!(transfer_budget(&mut curl, 1200), Duration::from_secs(1400));
     assert!(curl.get_args().any(|arg| arg == "--speed-time"));
-    let mut listing = Command::new("curl");
+    let mut listing = super::command(Path::new("/usr/bin/curl"));
     assert_eq!(transfer_budget(&mut listing, 30), Duration::from_secs(110));
     assert!(!listing.get_args().any(|arg| arg == "--speed-time"));
 }

@@ -14,7 +14,8 @@ module HeadMetadata
     url = text[release, 1]
     return unless url&.include?(version) && text.scan(release).one?
 
-    bottle = /^  bottle do\n(?:    (?:manifest_sha256 |sha256 (?:cellar: :\w+, )?\w+: +)"[a-f0-9]{64}"\n)+  end\n\n/
+    # Homebrew pads the cellar field to align platform names across bottle rows.
+    bottle = /^  bottle do\n(?:    (?:manifest_sha256 |sha256 (?:cellar: :\w+, +)?\w+: +)"[a-f0-9]{64}"\n)+  end\n\n/
     text.sub(release) { url.gsub(version, "<stable>") }.sub(bottle, "")
   end
 
