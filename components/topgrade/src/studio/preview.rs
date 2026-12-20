@@ -46,6 +46,26 @@ fn trusted_https(url: &str, hosts: &[&str]) -> bool {
             .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#'))
 }
 
+fn transfer_budget(curl: &mut Command, max_time: u64) -> Duration {
+    // Only retry early stalls on large archives. Don't restart a long download from zero.
+    let retry_window = (max_time * 2).min(180);
+    curl.arg("--retry-max-time").arg(retry_window.to_string());
+    if max_time > 60 {
+        curl.args(["--speed-limit", "16384", "--speed-time", "60"]);
+    }
+    Duration::from_secs(max_time + retry_window + 20)
+}
+
+#[test]
+fn archive_stalls_are_bounded_without_cutting_short_healthy_transfers() {
+    let mut curl = Command::new("curl");
+    assert_eq!(transfer_budget(&mut curl, 1200), Duration::from_secs(1400));
+    assert!(curl.get_args().any(|arg| arg == "--speed-time"));
+    let mut listing = Command::new("curl");
+    assert_eq!(transfer_budget(&mut listing, 30), Duration::from_secs(110));
+    assert!(!listing.get_args().any(|arg| arg == "--speed-time"));
+}
+
 fn download_to(
     source: &str,
     hosts: &[&str],
@@ -87,8 +107,15 @@ fn download_to(
                 curl.arg("--compressed");
             }
         }
+        let budget = transfer_budget(&mut curl, max_time);
         curl.args(["--", &url]);
-        let (status, report, _) = bounded_output(&mut curl, Duration::from_secs(max_time * 3 + 20), 64 * 1024)?;
+        let (status, report, _) = bounded_output(&mut curl, budget, 64 * 1024)?;
+        if status.code() == Some(28) {
+            bail!(
+                "Preview download timed out or stalled at {}",
+                url.split('/').nth(2).unwrap_or_default()
+            );
+        }
         ensure!(status.success(), "Preview download failed ({status})");
         let mut lines = report.split('\n');
         let status = lines.next().unwrap_or_default();

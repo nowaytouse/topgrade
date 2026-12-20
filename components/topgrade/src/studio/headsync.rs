@@ -1176,10 +1176,16 @@ impl Headsync {
         // durably and restored on every exit path (including an interrupted
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
-        let zsh_head = self
+        let serial_heads: Vec<_> = self
             .prefetch_formulae(&prefix, outdated)?
             .into_iter()
-            .find(|f| matches!(*f, "zsh" | "homebrew/core/zsh"));
+            .filter(|f| {
+                matches!(
+                    *f,
+                    "zsh" | "homebrew/core/zsh" | "miniupnpc" | "homebrew/core/miniupnpc"
+                )
+            })
+            .collect();
         let z3 = outdated
             .iter()
             .map(String::as_str)
@@ -1190,9 +1196,9 @@ impl Headsync {
             let others: Vec<_> = outdated
                 .iter()
                 .map(String::as_str)
-                .filter(|f| Some(*f) != zsh_head && Some(*f) != z3)
+                .filter(|f| !serial_heads.contains(f) && Some(*f) != z3)
                 .collect();
-            if outdated.len() > 1 && (z3.is_some() || zsh_head.is_some()) {
+            if outdated.len() > 1 && (z3.is_some() || !serial_heads.is_empty()) {
                 self.preflight_remaining(&outdated.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
             }
             if let Some(z3) = z3 {
@@ -1211,10 +1217,10 @@ impl Headsync {
                 }
                 result?;
             }
-            // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
-            if let Some(zsh) = zsh_head {
-                println!("Building {zsh} HEAD with one make job");
-                self.apply_formula_batch(&prefix, &[zsh], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
+            // Zsh races over Src/sigtmp.out. miniupnpc rewrites its header while compiling it.
+            for formula in serial_heads {
+                println!("Building {formula} HEAD with one make job");
+                self.apply_formula_batch(&prefix, &[formula], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
             }
             if !others.is_empty() {
                 self.apply_formula_batch(&prefix, &others, &[], || attempted = true)?;

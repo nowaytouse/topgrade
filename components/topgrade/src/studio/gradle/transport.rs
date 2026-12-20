@@ -223,7 +223,7 @@ impl Transport {
                 "--speed-time",
                 "90",
                 "--speed-limit",
-                "1",
+                "16384",
                 "--header",
                 "Accept-Encoding: identity",
                 "--user-agent",

@@ -158,8 +158,8 @@ elif args[:1] == ["upgrade"]:
  if target == "llama.cpp": (root/"pair-installed").touch()
  if target == "bulk" and os.environ.get("TEST_HEADSYNC_NATIVE_CHILD"):
   if os.environ.get("TEST_ZSH_RACE"):
-   if "zsh" in args:
-    assert args[3:] == ["zsh"] and os.environ.get("HOMEBREW_MAKE_JOBS") == "1", "parallel zsh install targets raced"
+   if {"zsh", "miniupnpc"}.intersection(args):
+    assert len(args[3:]) == 1 and os.environ.get("HOMEBREW_MAKE_JOBS") == "1", "parallel install targets raced"
    else:
     assert os.environ.get("HOMEBREW_MAKE_JOBS") != "1", "unrelated formula was serialized"
   if args[-1] == "libgit2" and os.environ.get("TEST_CARGO_NEEDS_LIBGIT2"):
@@ -981,12 +981,15 @@ def tap_fetch_before_upgrade(f, fail=False):
 def zsh_head_build_jobs(f, drift=False):
     (f.root / "Cellar/zsh/HEAD-deadbee").mkdir(parents=True)
     (f.root / "opt/zsh").symlink_to(f.root / "Cellar/zsh/HEAD-deadbee")
-    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh", TEST_OUTDATED="gh\nzsh", TEST_ZSH_RACE="1",
+    (f.root / "Cellar/miniupnpc/HEAD-deadbee").mkdir(parents=True)
+    (f.root / "opt/miniupnpc").symlink_to(f.root / "Cellar/miniupnpc/HEAD-deadbee")
+    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh\nminiupnpc", TEST_OUTDATED="gh\nzsh\nminiupnpc", TEST_ZSH_RACE="1",
                    TEST_PLAN_DRIFT="1" if drift else "")
     assert (result.returncode != 0) == drift, result.stdout
     events = f.events()
     first = events.index("brew upgrade --formula --fetch-HEAD zsh")
     assert events.index("brew upgrade --dry-run --formula --fetch-HEAD zsh") < first
+    assert "brew upgrade --formula --fetch-HEAD miniupnpc" in events
     assert first < events.index("brew upgrade --dry-run --formula --fetch-HEAD gh")
     assert ("brew upgrade --formula --fetch-HEAD gh" in events) != drift, events
     assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
@@ -1488,7 +1491,7 @@ if native:
         ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
         ("prefetch third-party stable releases separately from active HEADs", tap_fetch_before_upgrade),
         ("failed tap download prevents bulk writes", lambda f: tap_fetch_before_upgrade(f, True)),
-        ("only Zsh HEAD uses a single make job in mixed formula upgrades", zsh_head_build_jobs),
+        ("Zsh and miniupnpc HEAD use single make jobs in mixed formula upgrades", zsh_head_build_jobs),
         ("an intervening write invalidates the second batch's dry-run", lambda f: zsh_head_build_jobs(f, True)),
         ("a successful upgrade must retain an exposed command", lambda f: lost_activation(f, "bin/tool")),
         ("an occupied public path is preserved across retries", lambda f: lost_activation(f, "bin/tool", foreign=True)),

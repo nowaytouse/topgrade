@@ -2952,8 +2952,14 @@ pub fn run_uv(ctx: &ExecutionContext) -> Result<()> {
         }
     };
 
-    // Update the installed tools
+    // Limit concurrent index requests on constrained connections. Respect explicit uv settings.
     ctx.execute(&uv_exec)
+        .env_if(
+            std::env::var_os("UV_CONCURRENT_DOWNLOADS").is_none(),
+            "UV_CONCURRENT_DOWNLOADS",
+            "4",
+        )
+        .env_if(std::env::var_os("UV_HTTP_TIMEOUT").is_none(), "UV_HTTP_TIMEOUT", "60")
         .args(["tool", "upgrade", "--all"])
         .status_checked()?;
 
