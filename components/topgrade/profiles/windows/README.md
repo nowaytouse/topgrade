@@ -48,7 +48,7 @@ profile_steps = [
 | PowerToys preview | Official per-user x64 release, preview policy, release checksum, Microsoft signature and module preferences. |
 | Scoop rolling | Existing, unheld versions-bucket Node nightly and Bun canary, package checksums, downgrade guard and runtime readback. |
 | Ruby tools (Rake) | Replace the custom `gem.cmd update rake --no-document` entry with `windows_rake` if Rake is already installed and RubyGems.org is the only configured source. Queries the individual release, checks its SHA-256 before a single local install, then verifies the loaded version. Only remote reads can retry. |
-| Nushell plugins | Registers the five plugins bundled with Scoop Nushell and reads the registry back. |
+| Nushell plugins | Checks the five bundled plugins against the active Nushell executable and version, including standalone Nightly. Falls back to Scoop when nu.exe is absent from PATH. Stages stale registrations before replacing the registry. |
 | Local Ollama models | Pulls only models already present on the loopback server. Rechecks inventory before each pull and releases a temporary server after use. Select this profile instead of the general Ollama updater to avoid duplicate pulls. |
 | Python preview | Selects an Astral Windows x64 CPython prerelease from uv metadata and verifies the default runtime, standard library and launcher. |
 | Python launcher | Checks the uv registration and any existing Scoop python-beta installation. Repairs only its owned version key after saving the prior registry state. |

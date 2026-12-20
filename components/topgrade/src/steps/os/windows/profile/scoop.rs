@@ -5,7 +5,6 @@ use regex::Regex;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeSet,
     env, fs,
     io::{self, Read, Seek},
     os::windows::fs::OpenOptionsExt,
@@ -339,16 +338,40 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
     Ok(json!({"status": status, "items": items}))
 }
 const PLUGINS: [&str; 5] = ["polars", "formats", "gstat", "query", "inc"];
+fn bundled_plugins_current(rows: &[Value], current: &Path, version: &str) -> Result<bool> {
+    for name in PLUGINS {
+        let mut entries = rows.iter().filter(|row| row["name"] == name);
+        let Some(entry) = entries.next() else { return Ok(false) };
+        ensure!(entries.next().is_none(), "Ambiguous Nushell plugin {name}");
+        let registered = Path::new(field(entry, "filename")?);
+        let expected = current.join(format!("nu_plugin_{name}.exe"));
+        if entry["version"] != version
+            || !registered.is_absolute()
+            || registered.canonicalize().ok().as_ref() != Some(&expected.canonicalize()?)
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
-    let current = scoop_root()?.join("apps/nu/current");
-    let nu = current.join("nu.exe");
-    let registry_dir =
-        output(
-            mode.execute(&nu)
-                .args(["--no-config-file", "--commands", "$nu.default-config-dir | print"]),
-        )?;
-    let dir = Path::new(&registry_dir);
-    ensure!(dir.is_absolute(), "Nushell returned a relative registry directory");
+    // Scoop shims and standalone Nightly builds can coexist. Ask the selected shell.
+    let launcher = match crate::utils::which("nu.exe")? {
+        Some(path) => path,
+        None => scoop_root()?.join("apps/nu/current/nu.exe"),
+    };
+    let info = output(mode.execute(&launcher).args([
+        "--no-config-file",
+        "--commands",
+        "[$nu.default-config-dir $nu.current-exe (version | get version)] | to json --raw",
+    ]))?;
+    let (dir, nu, version): (PathBuf, PathBuf, String) = serde_json::from_str(&info)?;
+    ensure!(
+        dir.is_absolute() && nu.is_absolute() && nu.is_file() && !version.is_empty(),
+        "Invalid Nushell runtime metadata"
+    );
+    let current = nu.parent().ok_or_else(|| eyre!("Missing Nushell binary directory"))?;
     let registry = dir.join("plugin.msgpackz");
     for name in PLUGINS {
         ensure!(
@@ -356,12 +379,34 @@ pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
             "Missing bundled Nushell plugin {name}"
         );
     }
-    if !check {
-        std::fs::create_dir_all(dir)?;
+    let matches_registry = |path: &Path| -> Result<bool> {
+        let result = output(mode.execute(&nu).env("TOPGRADE_NU_REGISTRY", path).args([
+            "--no-config-file", "--commands",
+            "plugin list --plugin-config $env.TOPGRADE_NU_REGISTRY --registry | select name filename version | to json --raw",
+        ]))?;
+        let rows: Vec<Value> = serde_json::from_str(&result)?;
+        bundled_plugins_current(&rows, current, &version)
+    };
+    let prior = match fs::read(&registry) {
+        Ok(bytes) => Some(bytes),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
+        Err(err) => return Err(err.into()),
+    };
+    if prior.is_none() || !matches_registry(&registry)? {
+        ensure!(
+            !check,
+            "Bundled plugin registrations are missing or stale for Nushell {version}"
+        );
+        fs::create_dir_all(&dir)?;
+        let staging = tempfile::tempdir_in(&dir)?;
+        let staged = staging.path().join("plugin.msgpackz");
+        if let Some(bytes) = &prior {
+            fs::write(&staged, bytes)?;
+        }
         for name in PLUGINS {
             output(
                 mode.execute(&nu)
-                    .env("TOPGRADE_NU_REGISTRY", &registry)
+                    .env("TOPGRADE_NU_REGISTRY", &staged)
                     .env("TOPGRADE_NU_PLUGIN", current.join(format!("nu_plugin_{name}.exe")))
                     .args([
                         "--no-config-file",
@@ -370,21 +415,47 @@ pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
                     ]),
             )?;
         }
+        ensure!(
+            matches_registry(&staged)?,
+            "Staged plugins do not match Nushell {version}"
+        );
+        let unchanged = match prior {
+            Some(bytes) => fs::read(&registry)? == bytes,
+            None => !registry.try_exists()?,
+        };
+        ensure!(unchanged, "Nushell plugin registry changed during refresh");
+        fs::rename(&staged, &registry)?;
+        ensure!(matches_registry(&registry)?, "Nushell registry readback failed");
     }
-    let result = output(mode.execute(nu).env("TOPGRADE_NU_REGISTRY", &registry).args([
-        "--no-config-file",
-        "--commands",
-        "plugin list --plugin-config $env.TOPGRADE_NU_REGISTRY --registry | get name | to json --raw",
-    ]))?;
-    let actual: BTreeSet<String> = serde_json::from_str(&result)?;
-    for name in PLUGINS {
-        ensure!(actual.contains(name), "Plugin registry is missing {name}");
-    }
-    Ok(json!({"status":"Verified","plugins":PLUGINS}))
+    Ok(json!({"status":"Verified","plugins":PLUGINS,"version":version}))
 }
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bundled_plugins_require_matching_binaries_and_channel() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let dir = root.path().join("Nightly bin");
+        fs::create_dir(&dir)?;
+        let version = "0.118.0-nightly.1";
+        let mut rows = Vec::new();
+        for name in PLUGINS {
+            let path = dir.join(format!("nu_plugin_{name}.exe"));
+            fs::write(&path, [])?;
+            rows.push(json!({"name":name,"filename":path,"version":version}));
+        }
+        rows.push(json!({"name":"unrelated"}));
+        assert!(bundled_plugins_current(&rows, &dir, version)?);
+        assert!(!bundled_plugins_current(&rows, &dir, "0.118.0")?);
+        assert!(!bundled_plugins_current(&rows[1..], &dir, version)?);
+        let other = root.path().join("nu_plugin_polars.exe");
+        fs::write(&other, [])?;
+        rows[0]["filename"] = json!(other);
+        assert!(!bundled_plugins_current(&rows, &dir, version)?);
+        rows.push(rows[0].clone());
+        assert!(bundled_plugins_current(&rows, &dir, version).is_err());
+        Ok(())
+    }
     #[test]
     fn historical_bun_proof_requires_the_same_version_urls_and_pins() -> Result<()> {
         let root = tempfile::tempdir()?;
