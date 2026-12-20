@@ -41,6 +41,7 @@ use crate::{
     terminal::print_warning,
 };
 
+mod cargo_output;
 #[cfg(any(windows, target_os = "macos"))]
 mod cursor_output;
 #[cfg(target_os = "macos")]
@@ -86,12 +87,17 @@ pub fn run_cargo_update(ctx: &ExecutionContext) -> Result<()> {
         return Err(SkipStep(message).into());
     };
 
-    ctx.execute(cargo_update)
+    let mut command = ctx.execute(cargo_update);
+    command
         .args(["install-update", "--all"])
         .arg_if(ctx.config().cargo_update_git(), "--git")
         .arg_if(ctx.config().cargo_update_quiet(), "--quiet")
-        .arg_if(ctx.config().cargo_update_locked(), "--locked")
-        .status_checked()?;
+        .arg_if(ctx.config().cargo_update_locked(), "--locked");
+    if ctx.config().cargo_update_git() && !ctx.config().cargo_update_quiet() {
+        cargo_output::run(&mut command)?;
+    } else {
+        command.status_checked()?;
+    }
 
     if ctx.config().cleanup() {
         let cargo_cache = require("cargo-cache")
