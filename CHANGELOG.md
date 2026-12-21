@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Windows PowerShell 执行自定义命令时排除继承的 pwsh 内置模块目录，保留其他模块路径，避免 Scoop 在校验下载时找不到 Get-FileHash。
+
 - Windows 的 Nushell 插件维护支持独立安装的 Nightly，按实际运行的版本与插件路径核对。已匹配时跳过写入，更新时先在临时副本验证。
 
 - Cargo 更新时识别 Git 包查询失败，即使命令返回成功也会在汇总中标记 PARTIAL 并列出受影响的包。保留原始进度输出，静默模式不解析表格。

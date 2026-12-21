@@ -1626,6 +1626,52 @@ pub fn run_myrepos_update(ctx: &ExecutionContext) -> Result<()> {
         .status_checked()
 }
 
+// A terminal can pass pwsh's built-in modules through an intermediate shell
+// (e.g. Nushell). Windows PowerShell then fails to import its own Utility module.
+#[cfg(windows)]
+fn filter_pwsh_modules(shell: &Path, inherited: &OsStr) -> Result<Option<OsString>> {
+    if !shell
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("powershell"))
+    {
+        return Ok(None);
+    }
+    let mut changed = false;
+    let paths: Vec<_> = env::split_paths(inherited)
+        .filter(|dir| {
+            let foreign = dir.is_absolute()
+                && dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Modules"))
+                && dir.parent().is_some_and(|root| root.join("pwsh.exe").is_file());
+            changed |= foreign;
+            !foreign
+        })
+        .collect();
+    if changed {
+        Ok(Some(env::join_paths(paths)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_shell_isolates_pwsh_runtime_without_losing_custom_modules() -> Result<()> {
+    let root = tempdir()?;
+    let foreign = root.path().join("preview").join("Modules");
+    fs::create_dir_all(&foreign)?;
+    fs::write(root.path().join("preview/pwsh.exe"), [])?;
+    let native = root.path().join("WindowsPowerShell/v1.0/Modules");
+    let custom = root.path().join("User Modules");
+    let old = env::join_paths([&custom, &foreign, &native])?;
+    let ps = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE");
+    let clean = env::join_paths([&custom, &native])?;
+    assert_eq!(filter_pwsh_modules(ps, &old)?, Some(clean.clone()));
+    assert_eq!(filter_pwsh_modules(ps, &clean)?, None);
+    assert_eq!(filter_pwsh_modules(Path::new("pwsh.exe"), &old)?, None);
+    assert_eq!(filter_pwsh_modules(ps, foreign.as_os_str())?, Some(OsString::new()));
+    Ok(())
+}
+
 pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> Result<()> {
     print_separator(name);
 
@@ -1650,7 +1696,20 @@ pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> 
     #[cfg(not(unix))]
     let put_i = false;
 
-    ctx.execute(shell()?)
+    let shell = shell()?;
+    let mut child = ctx.execute(&shell);
+    #[cfg(windows)]
+    if let Some(paths) = env::var_os("PSModulePath")
+        && let Some(filtered) = filter_pwsh_modules(&shell, &paths)?
+    {
+        if filtered.is_empty() {
+            child.env_remove("PSModulePath");
+        } else {
+            child.env("PSModulePath", filtered);
+        }
+    }
+
+    child
         .arg_if(put_i, "-i")
         .env_if(ctx.config().yes(Step::CustomCommands), "TOPGRADE_YES", "1")
         .env_if(ctx.config().cleanup(), "TOPGRADE_CLEANUP", "1")
