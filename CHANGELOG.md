@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- macOS 的 TourBox 和 Krita 预览更新能识别 curl 返回成功却未建立连接的情况。仅在尚未收到数据且遇到特定连接错误时，才在原时限内用 HTTP/1.1 重试一次。证书校验失败或下载不完整会明确报错。
+
 - Windows PowerShell 执行自定义命令时排除继承的 pwsh 内置模块目录，保留其他模块路径，避免 Scoop 在校验下载时找不到 Get-FileHash。
 
 - Windows 的 Nushell 插件维护支持独立安装的 Nightly，按实际运行的版本与插件路径核对。已匹配时跳过写入，更新时先在临时副本验证。

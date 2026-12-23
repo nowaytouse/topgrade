@@ -10,7 +10,7 @@ pub(super) use krita::krita_next;
 pub(super) use tourbox::tourbox_beta;
 pub(super) use xcode_beta::xcode_beta;
 
-use color_eyre::eyre::{Context, Result, bail, ensure};
+use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde_json::Value;
 use std::{
@@ -66,6 +66,105 @@ fn archive_stalls_are_bounded_without_cutting_short_healthy_transfers() {
     assert!(!listing.get_args().any(|arg| arg == "--speed-time"));
 }
 
+// With --retry, macOS curl can report zero for both the process and %{exitcode} on a TLS failure.
+fn preview_transfer(
+    host: &str,
+    retry_available: &mut bool,
+    mut attempt: impl FnMut(bool) -> Result<(ExitStatus, String, String)>,
+) -> Result<String> {
+    let mut fallback = false;
+    loop {
+        let (status, report, diagnostic) = attempt(fallback)?;
+        let mut lines = report.lines();
+        let http = lines.next().unwrap_or_default();
+        let bytes = lines.next();
+        let code = status.code().filter(|&code| code != 0).or_else(|| {
+            diagnostic
+                .lines()
+                .rev()
+                .find_map(|line| line.strip_prefix("curl: (")?.split_once(')')?.0.parse::<i32>().ok())
+        });
+        if status.success() && code.is_none() && http != "000" && !http.is_empty() {
+            return Ok(report);
+        }
+        if http == "000"
+            && bytes == Some("0")
+            && *retry_available
+            && status.code().is_some()
+            && let Some(cause @ (35 | 52 | 55 | 56 | 92)) = code
+            && !crate::ctrlc::interrupted()
+        {
+            *retry_available = false;
+            fallback = true;
+            eprintln!(
+                "Preview: {host} connection failed before receiving data (curl {cause}), retrying once over HTTP/1.1"
+            );
+            continue;
+        }
+        match code {
+            Some(28) => bail!("Preview download timed out or stalled at {host}"),
+            Some(35) => bail!("Preview TLS handshake failed at {host} (curl 35)"),
+            Some(code) => bail!("Preview download failed at {host} (curl {code})"),
+            None => bail!("Preview download received no HTTP response from {host} ({status})"),
+        }
+    }
+}
+
+#[test]
+fn preview_retries_a_masked_handshake_failure_only_once_across_redirects() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+
+    let mut available = true;
+    let mut attempts = Vec::new();
+    let handshake = || {
+        (
+            ExitStatus::from_raw(0),
+            "000\n0\n\n\n".into(),
+            "curl: (35) TLS connect error: private detail".into(),
+        )
+    };
+    let report = preview_transfer("example.test", &mut available, |fallback| {
+        attempts.push(fallback);
+        Ok(if fallback {
+            (
+                ExitStatus::from_raw(0),
+                "302\n0\nhttps://cdn.test/file\n\n".into(),
+                String::new(),
+            )
+        } else {
+            handshake()
+        })
+    })?;
+    assert_eq!(attempts, [false, true]);
+    assert_eq!(report.lines().nth(2), Some("https://cdn.test/file"));
+    let error = preview_transfer("cdn.test", &mut available, |fallback| {
+        assert!(!fallback);
+        Ok(handshake())
+    })
+    .unwrap_err();
+    assert_eq!(error.to_string(), "Preview TLS handshake failed at cdn.test (curl 35)");
+    Ok(())
+}
+
+#[test]
+fn preview_never_retries_certificate_errors_or_partial_downloads() {
+    use std::os::unix::process::ExitStatusExt;
+
+    for (exit, report, stderr) in [
+        (60, "000\n0\n", ""),
+        (56, "000\n42\n", ""),
+        (0, "200\n42\n", "curl: (18) partial file"),
+    ] {
+        let mut available = true;
+        let result = preview_transfer("example.test", &mut available, |fallback| {
+            assert!(!fallback);
+            Ok((ExitStatus::from_raw(exit << 8), report.into(), stderr.into()))
+        });
+        assert!(result.is_err());
+        assert!(available);
+    }
+}
+
 fn download_to(
     source: &str,
     hosts: &[&str],
@@ -76,6 +175,7 @@ fn download_to(
     compressed: bool,
 ) -> Result<String> {
     let mut url = source.to_owned();
+    let mut retry_available = true;
     for _ in 0..4 {
         ensure!(
             trusted_https(&url, hosts),
@@ -97,7 +197,10 @@ fn download_to(
         .arg(max_time.to_string())
         .args(["--user-agent", "PreviewAppsWorkflow", "--output"])
         .arg(path)
-        .args(["--write-out", "%{http_code}\n%{redirect_url}\n%header{last-modified}\n"]);
+        .args([
+            "--write-out",
+            "%{http_code}\n%{size_download}\n%{redirect_url}\n%header{last-modified}\n",
+        ]);
         if head {
             // HEAD advertises artifact bytes; limit still bounds the saved header file.
             curl.arg("--head");
@@ -108,17 +211,21 @@ fn download_to(
             }
         }
         let budget = transfer_budget(&mut curl, max_time);
-        curl.args(["--", &url]);
-        let (status, report, _) = bounded_output(&mut curl, budget, 64 * 1024)?;
-        if status.code() == Some(28) {
-            bail!(
-                "Preview download timed out or stalled at {}",
-                url.split('/').nth(2).unwrap_or_default()
-            );
-        }
-        ensure!(status.success(), "Preview download failed ({status})");
+        curl.args(["--url", &url]);
+        let deadline = Instant::now() + budget;
+        let host = url.split('/').nth(2).unwrap_or_default();
+        let report = preview_transfer(host, &mut retry_available, |fallback| {
+            if fallback {
+                curl.args(["--http1.1", "--retry", "0"]);
+            }
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .context("Preview transfer deadline exceeded")?;
+            bounded_output(&mut curl, remaining, 64 * 1024)
+        })?;
         let mut lines = report.split('\n');
         let status = lines.next().unwrap_or_default();
+        let _bytes = lines.next().context("Missing preview transfer size")?;
         let redirect = lines.next().unwrap_or_default();
         let modified = lines.next().unwrap_or_default();
         if matches!(status, "301" | "302" | "303" | "307" | "308") {
