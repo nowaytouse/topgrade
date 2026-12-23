@@ -46,14 +46,16 @@ fn trusted_https(url: &str, hosts: &[&str]) -> bool {
             .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#'))
 }
 
+fn retry_window(max_time: u64) -> u64 {
+    (max_time * 2).min(180)
+}
+
 fn transfer_budget(curl: &mut Command, max_time: u64) -> Duration {
     // Only retry early stalls on large archives. Don't restart a long download from zero.
-    let retry_window = (max_time * 2).min(180);
-    curl.arg("--retry-max-time").arg(retry_window.to_string());
     if max_time > 60 {
         curl.args(["--speed-limit", "16384", "--speed-time", "60"]);
     }
-    Duration::from_secs(max_time + retry_window + 20)
+    Duration::from_secs(max_time + retry_window(max_time) + 20)
 }
 
 #[test]
@@ -66,14 +68,28 @@ fn archive_stalls_are_bounded_without_cutting_short_healthy_transfers() {
     assert!(!listing.get_args().any(|arg| arg == "--speed-time"));
 }
 
-// With --retry, macOS curl can report zero for both the process and %{exitcode} on a TLS failure.
+fn retry_delay(report: &str, retry: u32) -> Duration {
+    let backoff = Duration::from_secs(1 << retry);
+    let value = report.split('\n').nth(4).unwrap_or_default().trim();
+    let requested = value.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
+        let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+        date.signed_duration_since(chrono::Utc::now()).to_std().ok()
+    });
+    requested.unwrap_or_default().max(backoff)
+}
+
+// One curl process per attempt. macOS can mask a failure with exit 0, while
+// curl's built-in retries mix earlier failures into the last attempt's stderr.
 fn preview_transfer(
     host: &str,
     retry_available: &mut bool,
+    retry_until: Instant,
     mut attempt: impl FnMut(bool) -> Result<(ExitStatus, String, String)>,
 ) -> Result<String> {
     let mut fallback = false;
+    let mut retries = 0;
     loop {
+        ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
         let (status, report, diagnostic) = attempt(fallback)?;
         let mut lines = report.lines();
         let http = lines.next().unwrap_or_default();
@@ -84,6 +100,22 @@ fn preview_transfer(
                 .rev()
                 .find_map(|line| line.strip_prefix("curl: (")?.split_once(')')?.0.parse::<i32>().ok())
         });
+        ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
+        let transient = (code == Some(28) && bytes == Some("0"))
+            || (code.is_none() && matches!(http, "408" | "429" | "500" | "502" | "503" | "504"));
+        if !fallback && transient && retries < 2 && status.code().is_some() {
+            let delay = retry_delay(&report, retries);
+            if let Some(next) = Instant::now().checked_add(delay).filter(|t| *t < retry_until) {
+                while let Some(left) = next.checked_duration_since(Instant::now()) {
+                    ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
+                    std::thread::sleep(left.min(Duration::from_millis(100)));
+                }
+                if Instant::now() < retry_until {
+                    retries += 1;
+                    continue;
+                }
+            }
+        }
         if status.success() && code.is_none() && http != "000" && !http.is_empty() {
             return Ok(report);
         }
@@ -123,7 +155,7 @@ fn preview_retries_a_masked_handshake_failure_only_once_across_redirects() -> Re
             "curl: (35) TLS connect error: private detail".into(),
         )
     };
-    let report = preview_transfer("example.test", &mut available, |fallback| {
+    let report = preview_transfer("example.test", &mut available, Instant::now(), |fallback| {
         attempts.push(fallback);
         Ok(if fallback {
             (
@@ -137,7 +169,7 @@ fn preview_retries_a_masked_handshake_failure_only_once_across_redirects() -> Re
     })?;
     assert_eq!(attempts, [false, true]);
     assert_eq!(report.lines().nth(2), Some("https://cdn.test/file"));
-    let error = preview_transfer("cdn.test", &mut available, |fallback| {
+    let error = preview_transfer("cdn.test", &mut available, Instant::now(), |fallback| {
         assert!(!fallback);
         Ok(handshake())
     })
@@ -156,12 +188,60 @@ fn preview_never_retries_certificate_errors_or_partial_downloads() {
         (0, "200\n42\n", "curl: (18) partial file"),
     ] {
         let mut available = true;
-        let result = preview_transfer("example.test", &mut available, |fallback| {
+        let result = preview_transfer("example.test", &mut available, Instant::now(), |fallback| {
             assert!(!fallback);
             Ok((ExitStatus::from_raw(exit << 8), report.into(), stderr.into()))
         });
         assert!(result.is_err());
         assert!(available);
+    }
+}
+
+#[test]
+fn preview_discards_only_errors_from_separate_failed_attempts() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    for (report, error) in [("000\n0\n\n\n\n", "curl: (28) timed out"), ("503\n0\n\n\n0\n", "")] {
+        let mut calls = 0;
+        let result = preview_transfer(
+            "example.test",
+            &mut true,
+            Instant::now() + Duration::from_secs(10),
+            |fallback| {
+                assert!(!fallback);
+                calls += 1;
+                Ok(if calls == 1 {
+                    (ExitStatus::from_raw(0), report.into(), error.into())
+                } else {
+                    (ExitStatus::from_raw(0), "200\n5\n\n\n\n".into(), String::new())
+                })
+            },
+        )?;
+        assert_eq!(calls, 2);
+        assert!(result.starts_with("200\n5\n"));
+    }
+    Ok(())
+}
+
+#[test]
+fn preview_never_exceeds_retry_window_or_restarts_partial_transfers() {
+    use std::os::unix::process::ExitStatusExt;
+    for (report, error) in [("200\n42\n\n\n\n", "curl: (28) stalled"), ("503\n0\n\n\n3600\n", "")] {
+        let mut calls = 0;
+        let result = preview_transfer(
+            "example.test",
+            &mut true,
+            Instant::now() + Duration::from_secs(10),
+            |_| {
+                calls += 1;
+                Ok((ExitStatus::from_raw(0), report.into(), error.into()))
+            },
+        );
+        assert_eq!(calls, 1);
+        if error.is_empty() {
+            assert!(result.unwrap().starts_with("503\n"));
+        } else {
+            assert!(result.is_err());
+        }
     }
 }
 
@@ -190,8 +270,6 @@ fn download_to(
             "=https",
             "--connect-timeout",
             "20",
-            "--retry",
-            "2",
             "--max-time",
         ])
         .arg(max_time.to_string())
@@ -199,7 +277,7 @@ fn download_to(
         .arg(path)
         .args([
             "--write-out",
-            "%{http_code}\n%{size_download}\n%{redirect_url}\n%header{last-modified}\n",
+            "%{http_code}\n%{size_download}\n%{redirect_url}\n%header{last-modified}\n%header{retry-after}\n",
         ]);
         if head {
             // HEAD advertises artifact bytes; limit still bounds the saved header file.
@@ -212,11 +290,13 @@ fn download_to(
         }
         let budget = transfer_budget(&mut curl, max_time);
         curl.args(["--url", &url]);
-        let deadline = Instant::now() + budget;
+        let start = Instant::now();
+        let deadline = start + budget;
+        let retry_until = start + Duration::from_secs(retry_window(max_time));
         let host = url.split('/').nth(2).unwrap_or_default();
-        let report = preview_transfer(host, &mut retry_available, |fallback| {
+        let report = preview_transfer(host, &mut retry_available, retry_until, |fallback| {
             if fallback {
-                curl.args(["--http1.1", "--retry", "0"]);
+                curl.arg("--http1.1");
             }
             let remaining = deadline
                 .checked_duration_since(Instant::now())
@@ -225,7 +305,7 @@ fn download_to(
         })?;
         let mut lines = report.split('\n');
         let status = lines.next().unwrap_or_default();
-        let _bytes = lines.next().context("Missing preview transfer size")?;
+        let bytes = lines.next().context("Missing preview transfer size")?.parse::<u64>()?;
         let redirect = lines.next().unwrap_or_default();
         let modified = lines.next().unwrap_or_default();
         if matches!(status, "301" | "302" | "303" | "307" | "308") {
@@ -241,6 +321,12 @@ fn download_to(
             downloaded.is_file() && downloaded.len() > 0 && downloaded.len() <= limit,
             "Preview download has an invalid length or type"
         );
+        if !head {
+            ensure!(
+                bytes > 0 && (compressed || bytes == downloaded.len()),
+                "Inconsistent preview transfer size"
+            );
+        }
         return Ok(modified.to_owned());
     }
     bail!("Too many preview download redirects")
