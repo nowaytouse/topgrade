@@ -7,11 +7,9 @@ use nix::libc::{self, O_NOFOLLOW, O_NONBLOCK};
 use regex::Regex;
 use serde::Deserialize;
 use std::{
-    ffi::CString,
     fs::{self, DirBuilder, File, OpenOptions},
     io::{self, Read, Write},
     os::unix::{
-        ffi::OsStrExt,
         fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
         process::CommandExt as _,
     },
@@ -22,7 +20,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use super::{account_home, check_dir, check_file, command, open_file, user_only};
+use super::{account_home, check_dir, check_file, command, move_directory, open_file, user_only};
 use crate::command::CommandExt as _;
 use transport::{Failure, Transport};
 
@@ -265,18 +263,6 @@ fn activate(link: &Path, before: Option<&[u8]>, contents: &[u8]) -> Result<()> {
     );
     staged.persist(link)?;
     Ok(())
-}
-
-fn move_directory(source: &Path, dest: &Path, swap: bool) -> Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let dest = CString::new(dest.as_os_str().as_bytes())?;
-    let flags = if swap { libc::RENAME_SWAP } else { libc::RENAME_EXCL };
-    // Keep the selected Gradle path continuously present during same-version repair.
-    if unsafe { libc::renamex_np(source.as_ptr(), dest.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error().into())
-    }
 }
 
 fn directory_id(path: &Path) -> Result<(u64, u64)> {

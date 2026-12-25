@@ -105,6 +105,53 @@ Dir.mktmpdir do |temporary|
       raise unless error.message.include?("fast-forward")
     end
   end
+  # Planning observes A, Homebrew fetches B, then official main advances
+  # to C before verification. Keep B's exact checkout and prove C descends from B.
+  Dir.mktmpdir("moving-tip-", directory) do |staging|
+    moving = Pathname(staging)/"origin"
+    llvm_capture(git, "init", "--quiet", "-b", "main", moving.to_s)
+    llvm_capture(git, "-C", moving.to_s, "config", "uploadpack.allowFilter", "true")
+    commit = ->(message) do
+      File.write(moving/"source", "#{message}\n")
+      llvm_capture(git, "-C", moving.to_s, "add", "source")
+      llvm_capture(git, "-C", moving.to_s, "-c", "user.name=Synthetic Fixture",
+                   "-c", "user.email=fixture@example.invalid", "commit", "--quiet", "-m", message)
+      llvm_capture(git, "-C", moving.to_s, "rev-parse", "HEAD")
+    end
+    a = commit.call("A")
+    Object.send(:remove_const, :LLVM_REMOTE)
+    Object.const_set(:LLVM_REMOTE, "file://#{moving}")
+    moving_cache = Pathname(staging)/"llvm-head--git"
+    b = commit.call("B")
+    llvm_prepare_head_cache(moving_cache, b)
+    c = commit.call("C")
+    formula.selected = llvm_capture(git, "-C", moving_cache.to_s, "rev-parse", "--short=7", "HEAD")
+    actual = llvm_verify_head_candidate(formula, moving_cache, a, rolling: true)
+    raise "Wrong fetched revision" unless actual == b && llvm_upstream == c
+    raise "Verification moved the source checkout" unless actual == llvm_capture(git, "-C", moving_cache.to_s, "rev-parse", "HEAD")
+    raise "Verification changed working tree" unless File.read(moving_cache/"source") == "B\n"
+    llvm_capture(git, "-C", moving_cache.to_s, "cat-file", "-e", "#{c}^{commit}")
+
+    # A manual review must still refuse any changed commit.
+    begin
+      llvm_verify_head_candidate(formula, moving_cache, a)
+      raise "Manual review moved without approval"
+    rescue RuntimeError => error
+      raise unless error.message.end_with?("Review the new revision first.")
+    end
+
+    # Divergence at official main must stop rather than build a discarded commit.
+    llvm_capture(git, "-C", moving.to_s, "reset", "--quiet", "--hard", a)
+    commit.call("Unrelated branch")
+    begin
+      llvm_verify_head_candidate(formula, moving_cache, a, rolling: true)
+      raise "Accepted a commit no longer in official main"
+    rescue RuntimeError => error
+      raise unless error.message.include?("official main is")
+    end
+  end
+  Object.send(:remove_const, :LLVM_REMOTE)
+  Object.const_set(:LLVM_REMOTE, "file://#{repo}")
   File.rename(repo, directory/"offline")
   original_inode = cache.stat.ino
   llvm_prepare_head_cache(cache, revision)

@@ -1,4 +1,4 @@
-use super::{Headsync, names, outdated_names};
+use super::{Headsync, names, outdated_formulae};
 use std::{env, path::Path, process::Command};
 
 #[test]
@@ -13,11 +13,105 @@ fn formula_names_are_exact_and_cannot_be_options() {
     }
     let output = format!(r#"{{"formulae":[{{"name":"{qualified}","pinned":false}}],"casks":[]}}"#);
     assert_eq!(
-        outdated_names(output.as_bytes(), true, &[qualified]).unwrap(),
-        [qualified]
+        outdated_formulae(output.as_bytes(), true, &[qualified]).unwrap()[0].name,
+        qualified
     );
-    assert!(outdated_names(output.as_bytes(), true, &["libsndfile"]).is_err());
-    assert!(outdated_names(output.as_bytes(), false, &[qualified]).is_err());
+    assert!(outdated_formulae(output.as_bytes(), true, &["libsndfile"]).is_err());
+    assert!(outdated_formulae(output.as_bytes(), false, &[qualified]).is_err());
+}
+
+#[test]
+fn catch_up_requires_a_new_head_after_installing_the_original_target() {
+    let row = |installed: &str, target: &str| super::OutdatedFormula {
+        name: "tap/media/ffmpeg".into(),
+        pinned: false,
+        current_version: target.into(),
+        installed_versions: vec![installed.into()],
+    };
+    let initial = [row("HEAD-1111111", "HEAD-2222222")];
+    assert!(row("HEAD-2222222", "HEAD-3333333").advanced_since(&initial));
+    for (installed, target) in [
+        ("HEAD-1111111", "HEAD-3333333"),
+        ("HEAD-2222222", "HEAD-2222222"),
+        ("HEAD-2222222", "HEAD"),
+        ("HEAD-2222222", "9.0"),
+        ("HEAD-2222222", "HEAD-unknown"),
+        ("HEAD-2222222", "HEAD-2222222_1"),
+        ("HEAD-2222222", "HEAD-3333333_bad"),
+    ] {
+        assert!(!row(installed, target).advanced_since(&initial));
+    }
+}
+
+#[test]
+fn bare_head_needs_proof_for_the_same_formula_and_installed_revision() {
+    let mut row = super::OutdatedFormula {
+        name: "example".into(),
+        pinned: false,
+        current_version: "HEAD".into(),
+        installed_versions: vec!["HEAD-1234567".into(), "HEAD-abcdef0_1".into()],
+    };
+    let mut proof = super::HeadMetadata {
+        name: "example".into(),
+        active: "HEAD-abcdef0_1".into(),
+        revision: format!("abcdef0{}", "1".repeat(33)),
+        installed_stable: "3.2.1".into(),
+        current_stable: "3.2.2".into(),
+    };
+    assert!(row.needs_head_check() && proof.matches(&row));
+    proof.active = "HEAD-1234567".into();
+    assert!(!proof.matches(&row));
+    proof.active = "HEAD-abcdef0".into();
+    assert!(!proof.matches(&row));
+    proof.active = "HEAD-abcdef0_1".into();
+    proof.revision.truncate(7);
+    assert!(!proof.matches(&row));
+    for name in ["jpeg-xl", "llvm", "owner/tap/example"] {
+        row.name = name.into();
+        assert!(!row.needs_head_check());
+    }
+    row.name = "example".into();
+    row.current_version = "HEAD-7654321".into();
+    assert!(!row.needs_head_check());
+}
+
+#[test]
+fn ambiguous_head_is_retained_on_probe_failure_and_real_updates_still_run() -> color_eyre::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir()?;
+    let sync = Headsync {
+        brew: root.path().join("brew"),
+        state: root.path().to_owned(),
+        git_config_index: None,
+        rolling_z3_for_llvm: false,
+    };
+    fs::write(
+        &sync.brew,
+        r#"#!/bin/sh
+if [ "$1" = outdated ]; then
+    echo '{"formulae":[{"name":"example","pinned":false,"current_version":"HEAD","installed_versions":["HEAD-1234567","HEAD-abcdef0"]},{"name":"other","pinned":false,"current_version":"2.0"}],"casks":[]}'
+    exit 1
+fi
+[ "$1" = ruby ] && [ "$5" = example ] || exit 2
+file="$(dirname "$0")/proof"
+[ -f "$file" ] || exit 1
+cat "$file"
+"#,
+    )?;
+    fs::set_permissions(&sync.brew, fs::Permissions::from_mode(0o755))?;
+    let proof = root.path().join("proof");
+    let scan = || sync.outdated(&["example", "other"]);
+    assert_eq!(scan()?, ["example", "other"]);
+    for response in ["null", "invalid JSON"] {
+        fs::write(&proof, response)?;
+        assert_eq!(scan()?, ["example", "other"]);
+    }
+    fs::write(
+        proof,
+        r#"{"name":"example","active":"HEAD-abcdef0","revision":"abcdef0123456789abcdef0123456789abcdef01","installed_stable":"1.0","current_stable":"1.1"}"#,
+    )?;
+    assert_eq!(scan()?, ["other"]);
+    Ok(())
 }
 
 #[test]
@@ -33,7 +127,7 @@ fn fixture_child() {
         git_config_index: None,
         rolling_z3_for_llvm: false,
     }
-    .run()
+    .run(super::Mode::Upgrade)
     .unwrap_or_else(|error| {
         if env::var_os("TEST_REQUIRE_NO_REPLAY").is_some() {
             assert!(error.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
@@ -50,7 +144,7 @@ fn fixture_child() {
 )]
 fn legacy_fixture_parity() {
     let python = env::var_os("TOPGRADE_FIXTURE_PYTHON").unwrap_or_else(|| "python3.15".into());
-    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("profiles/macos/tests/headsync_cases.py");
+    let path = Path::new("profiles/macos/tests/headsync_cases.py");
     let output = Command::new(python)
         .arg(path)
         .arg("--native")
@@ -64,4 +158,40 @@ fn legacy_fixture_parity() {
         "{stdout}\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+#[test]
+fn protobuf_repair_is_scoped_to_the_installed_provider_and_consumer_names() -> color_eyre::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir()?;
+    let sync = Headsync {
+        brew: root.path().join("brew"),
+        state: root.path().to_owned(),
+        git_config_index: None,
+        rolling_z3_for_llvm: false,
+    };
+    fs::write(
+        &sync.brew,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = uses ]; then
+    [ "$7" = protobuf ] || [ "$7" = homebrew/core/protobuf ]
+    printf '%s\n' 'owner/tap/opencv' 'onnx'
+elif [ "$1" = ruby ]; then
+    printf '%s\n' "$@" > "$(dirname "$0")/repair-args"
+else
+    exit 2
+fi
+"#,
+    )?;
+    fs::set_permissions(&sync.brew, fs::Permissions::from_mode(0o755))?;
+    sync.repair_protobuf_consumers(&["opencv".into()])?;
+    assert!(!root.path().join("repair-args").exists());
+    assert!(sync.repair_protobuf_consumers(&["third/tap/protobuf".into()]).is_err());
+    sync.repair_protobuf_consumers(&["protobuf".into(), "owner/tap/opencv".into(), "onnx".into()])?;
+    let args = fs::read_to_string(root.path().join("repair-args"))?;
+    let args: Vec<_> = args.lines().collect();
+    assert_eq!(args[2], "protobuf-repair");
+    assert_eq!(&args[4..], ["protobuf", "owner/tap/opencv", "onnx"]);
+    Ok(())
 }

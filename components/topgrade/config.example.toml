@@ -307,11 +307,17 @@
 # fallback_to_fetch_default = false
 
 [windows]
+# Native, read-only device checks. Online discovery never installs drivers.
+# driver_check = true
+# driver_check_online = true
+# Optional absolute paths. See docs/windows-driver-check.md.
+# driver_check_baseline = 'C:\Maintenance\drivers.json'
+# driver_check_report_dir = 'C:\Maintenance'
 # Update the isolated daily SDK and its preview manager with dotnetup
 # dotnet_daily = true
 # dotnetup_preview = true
 # Opt in to existing installations; see profiles/windows/README.md for all seven steps.
-# profile_steps = ["windows_scoop_rolling", "windows_python_preview", "windows_python_launcher"]
+# profile_steps = ["windows_krita_next", "windows_krita_resources", "windows_scoop_rolling", "windows_python_preview", "windows_python_launcher", "windows_rake"]
 # Manually select Windows updates
 # Requires an interactive terminal; unattended runs skip when this is false.
 # accept_all_updates = false
@@ -334,6 +340,10 @@
 
 # wsl_update_use_web_download = true
 
+# Prefer the exact Microsoft.WSL package on WinGet for stable updates.
+# Pre-release updates always use wsl.exe. Without WinGet, use wsl.exe as usual.
+# wsl_update_prefer_winget = true
+
 # The default for winget_silent_install is true,
 # this example turns off silent installation.
 # winget_silent_install = false
@@ -343,13 +353,8 @@
 # manager such as Scoop or Cargo
 # self_rename = true
 
-# Use sudo to elevate privileges for the Windows Package Manager (WinGet)
-# Only use this option if you want to run the WinGet step in sudo-mode.
-# Running WinGet in sudo-mode is generally not recommended, as not every
-# package supports installing / upgrading in sudo-mode, and it may cause issues
-# with some packages or may even cause the WinGet step to fail.
-# If any problems occur, please try running Topgrade without this option first
-# before reporting an issue.
+# Run WinGet user-scope upgrades in the calling shell and use sudo for machine-scope upgrades.
+# Start Topgrade in a standard shell so user-scope portable installers can run.
 # (default: false)
 # winget_use_sudo = true
 

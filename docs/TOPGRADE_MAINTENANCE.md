@@ -19,6 +19,38 @@ GitHub CLI 技能更新先读取原生 JSON 跟踪状态；未 pin 且缺少来�
 
 Windows 的 .NET daily SDK 和 dotnetup preview 由内置 Rust 步骤更新。旧配置中的标准启动命令会自动转入内置步骤。[Windows 配置与部署](../components/topgrade/profiles/windows/README.md)
 
+## Windows 原生维护任务
+
+在 Topgrade 的 `[commands]` 下按需加入任务。未配置的任务不会自动启用。先用 `topgrade --only custom_commands --custom-commands "Project indexes" --dry-run` 检查选择。运行后查阅桌面「设备维护与记录 / 软件更新日志」中的任务报告。Windows 原生任务接受 `--windows-profile-check-only`，此开关不约束普通自定义命令。
+
+```toml
+[commands]
+"Neovim Nightly" = "@studio:neovim_nightly"
+"SQLite trunk and Python" = "@studio:sqlite_trunk"
+"AI preview" = "@studio:ai_preview"
+"npm bundled security" = "@studio:npm_bundled_security"
+"Skills coverage" = "@studio:skills_coverage"
+"CLI versions" = "@studio:cli_versions"
+"Project indexes" = "@studio:project_indexes"
+"Rolling project review" = "@studio:rolling_projects"
+```
+
+在 `%LOCALAPPDATA%\Topgrade\windows-maintenance.toml` 指定受信任的本机路径。只填写已启用任务的字段。以下路径为示例。
+
+```toml
+projects = ['C:\Projects\sample']
+ai = 'C:\Tools\AI'
+sqlite = 'C:\Tools\SQLite-Trunk'
+vcvars = 'C:\Program Files\Microsoft Visual Studio\18\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
+```
+
+- 项目索引在 `%LOCALAPPDATA%\Topgrade\project-indexes` 保存 HEAD、时间、已筛选的路径和 Git 对象标识，不复制源码。按目录名区分项目。
+- 滚动审查只处理干净仓库中的根工作区 Cargo.lock 及 GitHub Actions 工作流。在临时目录解析兼容依赖，使用 Git 标签核对有完整版本注释的 SHA，拒绝移动的标签，用 pinact 离线检查。新补丁先经 `git apply --check` 再保存到 `%LOCALAPPDATA%\Topgrade\reviews\<仓库名>\<HEAD>\review.patch`。未提交的修改、待审补丁和核验失败会显示 PARTIAL。审查补丁后按项目流程合入，新 HEAD 将独立记录。自动维护不会向仓库应用补丁或推送。
+- SQLite 使用官方 Git 仓库的 master 和 Visual Studio x64 工具链。每次检验 CLI、DLL 和独立 Python 进程的源码标识与数据库读写。新构建验证后替换专用目录中的 bin，保留 previous。系统 SQLite 不变。
+- AI 任务只用于已有且可复原的独立 Python 虚拟环境。用 uv 选择二进制预览包，验证 OpenCV、ONNX 模型及两套 CPU 推理，失败时尝试按安装前版本恢复。可用 `ai_index` 指定 HTTPS 镜像。npm 任务向官方公告接口查询 npm 所带 undici、ip-address 的实际版本，发现公告时停止并提示更新。
+- Neovim 任务适用于 Scoop 本地清单安装的 x64 Nightly。清单须位于 `%LOCALAPPDATA%\Topgrade\manifests\neovim-nightly.json`，下载地址为官方 nightly 的 nvim-win64.zip。依据 GitHub 发布的 SHA-256 生成新清单，保留 Scoop 校验并回读版本。没有选择该渠道时，Scoop 仍会优先处理同批其他软件。
+- Skills 核对全局 skills 锁文件和 GitHub CLI 清单。只更新有锁文件的全局安装，不为未知文件推断来源。Claude Code 延用现有插件更新步骤。CLI 版本任务记录可用命令的实际输出。
+
 ## Windows ClamAV 病毒库更新
 
 如果已经在 `%LOCALAPPDATA%\ClamAV\freshclam.conf` 配置了可用的 FreshClam，可以在现有的 `[windows]` 段加入 `clamav_user_config = true`。确保 `freshclam.exe` 在 PATH 中，并启用原生 `clam_av_db` 步骤。迁移时可移除同一病毒库的自定义更新入口，以免重复运行。先用 `topgrade --only clam_av_db --dry-run` 核对配置及调度范围，预演不会更新病毒库。
@@ -26,6 +58,8 @@ Windows 的 .NET daily SDK 和 dotnetup preview 由内置 Rust 步骤更新。�
 配置缺失、类型不符，或 ClamAV 子目录和配置文件使用 Windows 重解析点时会报告失败。原生步骤直接调用 FreshClam 更新病毒库，失败时不会尝试提权。病毒库和日志位置由本机 FreshClam 配置决定。 [ClamAV 更新文档](https://docs.clamav.net/manual/Usage/SignatureManagement.html#freshclam)
 
 ## macOS Topgrade
+
+从旧 DevEnv Studio 迁入公开 fork 时，更新器只接受已核验的最后一份安装收据（提交 `83e12253`、组件树 `1fd1b474`），并要求目标包含交接提交 `7c911563`。后续更新继续核对实际安装提交的祖先关系。收据与二进制校验和不符时，更新会在替换前停止。
 
 当前组件基于官方 [v18.0.0](https://github.com/topgrade-rs/topgrade/releases/tag/v18.0.0)，并同步了官方 main 至提交 `2ef9e08dfcad7d3fcd233581b7c79b3ef01310e3`。终端和 GUI 共用此组件。指定 `--only` 会覆盖配置中的 `misc.only`。旧参数 `--no-retry`、`--skip-notify`、`--no-self-update` 分别迁移到 `--no-ask-retry`、`--notify-end never`、`--disable self_update`。配置里的路径支持环境变量；字面量美元符号写作 `$$`。
 
@@ -48,6 +82,16 @@ Homebrew 的 `llvm` 仅用于兼容已安装配方。Homebrew Rust 可能在动�
 普通 `topgrade -y` 默认跟进已安装的滚动 LLVM。有现存 Homebrew 兼容依赖时，HEAD-sync 在升级其余配方前核验并在同 ABI 系列内推进兼容瓶装。兼容 keg、`opt` 和 pin 均已清理且 Homebrew 报告依赖完整时，就只处理滚动 LLVM。配方预检如果要求隐式安装或升级 LLVM，会在写入前停止。更新中断时保留对应事务记录，供检查原 `opt` 和 pin。
 
 LLVM 预览版的工作进程失败且事务恢复已确认时，本轮显示“部分完成”，已完成的 Homebrew 阶段不会被自动重试。恢复未完成时保留日志并报告失败。
+
+macOS 批量升级前，Topgrade 先按已激活的版本区分 HEAD 和稳定版。第三方 tap 的稳定版通过 `brew fetch --formula --retry` 串行预取，失败时停止该批安装。不会自动重放部分完成的升级，也不会清空共享下载缓存。
+
+内置 `mas` 步骤在客户端支持精确 JSON 查询时，与 `@studio:mas_verified` 共用检查和升级流程。先从目录筛选候选，再向 App Store 精确核对，仅升级确认过的 ID，最后复查。旧客户端仍可由内置步骤调用原生升级命令。预演不访问商店。
+
+精确查询停滞时，Topgrade 仅检查该查询进程组中 mas 的下载和交易服务中断记录。两项均出现 XPC 4097 时终止本次查询，安装前列出目录候选和可读的系统自动更新设置，报告部分完成并继续下一步。一次中断不足以判断签名被拒。诊断不可用时仍受查询时限保护。每轮都重新核对，无需维护系统构建号或工具版本清单。详见 [mas #1375](https://github.com/mas-cli/mas/issues/1375)。
+
+系统的 [App Store 自动更新](https://support.apple.com/guide/app-store/mchlp2257/mac) 由 macOS 独立调度。Topgrade 不更改该设置，也不会据此将应用标记为已安装。两个服务同时断开后，Topgrade 用 `mas list --json` 只回读本轮候选 ID，最多等待 10 秒。安装前缺少精确核对时仍报告部分完成。安装命令成功后若精确复查遇到同样的断连，只有全部已确认目标的本地版本逐一匹配才算完成。缺失记录、重复 ID、回读失败或版本不符均不能证明安装成功，也不会触发重复安装。
+
+Mac App Store 每次清单查询最多等待 90 秒。精确查询可能触发短暂下载或授权对话框，超时后回收该查询的进程组，报告未验证并禁止自动重跑整步。安装本身不受此查询时限影响。遇到超时请先检查 App Store 中的授权和下载状态。
 
 媒体配方的状态来自已有的 Homebrew `--fetch-HEAD` 扫描和升级后复核。日志会显示哪些配方已检查、已有更新、已更新、仍然过期或因 pin 跳过。该状态按 Homebrew 的候选结果判定，完整 Git SHA 需要从上游和安装收据另行核对。
 
@@ -85,13 +129,17 @@ GitHub CLI 对 Gemini 中已核对的旧版 `discovering-gcp-data-assets` 单独
 
 取消在当前步骤结束后生效。超时或无法证明子进程结束时，保留中断记录，暂停新的维护操作。先检查任务和现存变更，再在终端运行已安装 Topgrade 的 `--studio-acknowledge-interruption`。如果中断记录缺少可核验的进程组信息，先人工确认没有残余进程并核验更新器状态，再保留该记录作恢复依据。
 
-查询 Docker Hub 的官方 `library` 镜像标签与摘要时，使用临时空的凭据配置，避免调用系统凭据助手。其他镜像仍使用现有认证配置。限流和网络失败继续报告为未完成。
+查询 Docker Hub 的官方 `library` 镜像标签与摘要时，使用临时空的凭据配置，避免调用系统凭据助手。其他镜像仍使用现有认证配置。查询超时或连接中断时，最多尝试三次。限流或重试耗尽会报告未完成。Cargo 只在明确的临时网络故障且 Git 基线、工作区和依赖快照仍未改变时重试一次。日志仅记录错误类别，避免写入私有仓库地址和认证信息。
 
 Homebrew 公式步骤先刷新目录，再扫描并升级过期公式。所有 tap 干净时使用常规 `brew update`。存在本地改动时，公式步骤改用 Git 刷新 `homebrew/core` 和 tap 目录，并保留本地补丁。包含最新上游提交的 tap 直接报告当前，缺少的提交只在能快进且来件路径与本地改动不重叠时合入。分叉、路径重叠或缺少跟踪分支会延期，日志列出原因。这个分支的目录刷新使用 Git 中的公式，Homebrew 程序和 API 缓存由常规 `brew update` 刷新。仅指向自身的未跟踪 tap 显示为本地专用目录。官方 core 刷新失败时，公式升级停止。升级后再次核对本轮请求的公式。目录延期或仍有公式过期时，摘要显示“部分完成”并返回非零退出码。固定版本和独立管理的公式仍会列出排除原因。
 
 tap 负责构建配方和自定义参数。已经按 HEAD 安装的 `nyamiiko/tools/libavif` 由公式中的官方 Git `main` 和 Topgrade 的 `--fetch-HEAD` 跟踪。只有上游改动触及构建要求、依赖版本、自定义参数或验证时，才需要更新这份公式。
 
 ### 滚动更新的故障复盘与验收
+
+`nyamiiko/headfixes/opencv` 继续跟踪 `5.x`。Git 下载策略从实际检出的源码确定 HEAD，防止 GitHub 分支在下载与编译之间前移而写错安装目录。激活时，带完整 Git 提交记录的 HEAD 必须与安装目录中的短提交一致。
+
+若 Homebrew 已取消原 HEAD 的链接，恢复程序只在 `opt` 仍指向原目录、原配方和来源记录完整、提交一致且没有其他链接占位时调用 Homebrew 恢复，不覆盖已有文件。原升级错误仍会报告。需要单独执行恢复时，在临时配置的 `[commands]` 下添加 `"Recover Homebrew" = "@studio:brew_headsync_recover"`，运行 `topgrade --config <path> --only custom_commands --custom-commands "Recover Homebrew"`。该步骤使用常规事务锁，处理已有事务和链接记录，在刷新目录及启动新升级之前退出。
 
 LLVM 和 ExifTool 曾在计划阶段与编译阶段看到不同的 HEAD。另一次升级改变了 llhttp 的动态库版本，下一步使用的 Homebrew Cargo 随即无法启动。Zsh 的并行安装失败后，旧 keg 仍在磁盘上，公共命令却已消失。这些故障横跨两条命令，单独测试某个构建或只看最后的退出码都容易漏掉。
 
@@ -161,6 +209,8 @@ Mac App Store 已报告安装成功后，若精确核验暂时找不到本轮刚
 macOS 先独立核对每个写入任务的目标、版本或缓存摘要，再运行已审核的单项，保存退出状态和读回结果。用相同范围复跑，记录成功变更、已是最新、跳过或失败。完整终端运行前另行核对有效 profile 的前置、后置和自定义命令，以及需要授权的任务。完整运行通过后重复同一范围，核对第二轮变化。
 
 TLDR 刷新会按 tealdeer 选择的下载语言替换缓存。多语言用户应在 `tldr --show-paths` 显示的配置文件中显式指定 `[updates]` 下的 `download_languages`，例如 `["en", "zh"]`。受管 GUI 进程使用受限环境，单靠交互 shell 的语言变量可能让刷新丢失中文等缓存。验收时分别核对各语言页面。 [tealdeer 下载配置](https://docs.tealdeer.org/latest/config_updates.html)
+
+macOS CLI 和 GUI 在 tealdeer 使用标准目录、官方源和显式语言列表时，先更新同卷临时缓存。官方发布包下载遇到 EOF、连接重置或超时，会改用一次 GitHub codeload 的 `tldr-pages/tldr` 主分支快照，保留许可证并只提取所选语言。快照可能比发布包更新。所有语言都有可读页面后才切换目录。自定义源、其他布局和未明确指定语言的配置交给原客户端更新。
 
 Windows 在 LTSC 2021 和 LTSC 2024 分开记录系统版本、预览产物摘要、Studio 启动、WinGet 清单和实际权限提示。对同一来源中有唯一 ID 的非关键包，先记录已安装版本和明确目标版本，再执行 Studio 显示的单包终端命令，核对退出码和升级后的版本。两代设备各自通过后再开放 GUI 单包写入。
 

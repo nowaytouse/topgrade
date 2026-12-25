@@ -173,6 +173,9 @@ pub fn sha256_file(path: &Path) -> Result<String> {
     }
 }
 
+/// Maximum size accepted for an engine binary during staging and verification.
+pub const MAX_ENGINE_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Verify the active executable and its installed profile.
 pub fn verified_engine(home: &Path, binary: &Path) -> Result<EngineIdentity> {
     #[cfg(target_os = "macos")]

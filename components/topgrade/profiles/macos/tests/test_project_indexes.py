@@ -15,6 +15,21 @@ SCRIPT = Path(__file__).resolve().parents[1] / "bin/topgrade-project-indexes.py"
 
 
 class ProjectIndexTests(unittest.TestCase):
+    def test_installed_script_resolves_the_selected_interpreter_from_path(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder)
+            interpreter = root / "python3.15"
+            interpreter.symlink_to(Path(sys.executable).resolve())
+            script = root / "topgrade-project-indexes.py"
+            script.write_bytes(SCRIPT.read_bytes())
+            script.chmod(0o700)
+            result = subprocess.run(
+                [str(script), "--help"], env={"PATH": str(root), "HOME": str(root)},
+                capture_output=True, text=True, timeout=10,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("usage:", result.stdout)
+
     def test_cli_accepts_brand_names_and_rejects_hidden_or_ambiguous_names(self):
         main = runpy.run_path(str(SCRIPT))["main"]
         with tempfile.TemporaryDirectory() as folder:

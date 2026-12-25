@@ -50,18 +50,22 @@ impl View {
         notice
     }
 
+    pub(super) fn has_inventory(&self) -> bool {
+        matches!(self.inventory, Some(Ok(_)))
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, busy: bool) -> bool {
-        ui.heading(tx("已安装软件", "Installed software"));
-        ui.label(tx(
-            "查看已安装版本、链接和固定版本。读取清单不会更新 Homebrew 或检查上游版本。",
-            "Inspect installed versions, links, and pins. Reading the inventory does not update Homebrew or check upstream versions.",
-        ));
-        let read_label = if matches!(self.inventory, Some(Ok(_))) {
-            tx("刷新清单", "Refresh inventory")
-        } else {
-            tx("读取已安装软件", "Read installed packages")
-        };
-        let refresh = primary(ui, read_label, !busy).clicked();
+        let refresh = presentation::inventory_intro(
+            ui,
+            "Homebrew",
+            tx(
+                "查看本机 Formula 和 Cask 的已安装版本、链接与固定状态。读取清单只查询本机。",
+                "Browse installed formulae and casks, linked versions, and pins. The inventory reads local Homebrew data.",
+            ),
+            tx("读取已安装软件", "Read installed packages"),
+            self.has_inventory(),
+            busy,
+        );
         let inventory = match &self.inventory {
             None => return refresh,
             Some(Err(error)) => {
@@ -102,13 +106,11 @@ impl View {
                 lf!("已固定 {pinned}", "Pinned {pinned}"),
             );
         });
-        let filter_changed = ui
-            .add(
-                egui::TextEdit::singleline(&mut self.query)
-                    .hint_text(tx("搜索已安装软件", "Search installed packages")),
-            )
-            .changed()
-            || self.filter != previous_filter;
+        let filter_changed = presentation::inventory_search(
+            ui,
+            &mut self.query,
+            tx("搜索已安装软件", "Search installed packages"),
+        ) || self.filter != previous_filter;
         if filter_changed {
             self.selected = None;
         }

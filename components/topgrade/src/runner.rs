@@ -60,6 +60,10 @@ impl<'a> Runner<'a> {
         ignore_failure: bool,
     ) -> Result<RetryDecision> {
         print_error(key, format!("{error:?}"));
+        // An interrupted step reaches this path even when prompts are disabled.
+        if !self.ctx.config().ask_retry() {
+            return Ok(RetryDecision::Quit);
+        }
         match should_retry(key)? {
             ShouldRetry::Yes => Ok(RetryDecision::Retry),
             ShouldRetry::Quit => Ok(RetryDecision::Quit),
@@ -140,7 +144,7 @@ impl<'a> Runner<'a> {
                     let has_auto_retries_left =
                         attempt < max_attempts && e.downcast_ref::<NoAutomaticRetry>().is_none();
                     let should_prompt = if interrupted {
-                        // If interrupted, always prompt
+                        // Resolve interruption before any automatic retry.
                         true
                     } else if has_auto_retries_left {
                         // If not interrupted, auto-retry if we want to
@@ -161,8 +165,7 @@ impl<'a> Runner<'a> {
                             }
                             RetryDecision::Quit => {
                                 self.push_result(key, StepResult::Failure);
-                                return Err(io::Error::from(io::ErrorKind::Interrupted))
-                                    .context("Quit from user input");
+                                return Err(io::Error::from(io::ErrorKind::Interrupted)).context("Update interrupted");
                             }
                             RetryDecision::Continue(result) => {
                                 self.push_result(key, result);

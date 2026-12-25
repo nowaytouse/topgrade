@@ -29,6 +29,7 @@ mod journal;
 mod llvm_pin;
 #[cfg(test)]
 mod tests;
+mod zvbi;
 
 const LLAMA_REMOTE: &str = "https://github.com/ggml-org/llama.cpp.git";
 const REF: &str = "refs/heads/master";
@@ -36,6 +37,7 @@ const PAIR: [&str; 2] = ["ggml", "llama.cpp"];
 const MEDIA_FORMULAE: &[&str] = &[
     "ffmpeg",
     "jpeg-xl",
+    "jpeg-turbo",
     "libavif",
     "imagemagick",
     "opencv",
@@ -43,6 +45,7 @@ const MEDIA_FORMULAE: &[&str] = &[
     "exiftool",
 ];
 const JPEG_JOURNAL: &str = "jpeg-xl-active.json";
+const PROTOBUF_JOURNAL: &str = "protobuf-active.json";
 const PAIR_JOURNAL: &str = "ggml-llama-active.json";
 const PAIR_UPGRADE_JOURNAL: &str = "ggml-llama-upgrade-active.json";
 static DEFERRED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -51,7 +54,14 @@ static SIGNAL_WAKE_ERROR: AtomicI32 = AtomicI32::new(0);
 // must never write to a closed descriptor that has been reused for another file.
 static SIGNAL_PIPE: OnceLock<[OwnedFd; 2]> = OnceLock::new();
 
-pub(super) fn run() -> Result<()> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Mode {
+    Upgrade,
+    Recover,
+    Cleanup,
+}
+
+pub(super) fn run(mode: Mode) -> Result<()> {
     super::user_only()?;
     let state = match env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
@@ -66,7 +76,7 @@ pub(super) fn run() -> Result<()> {
         git_config_index: None,
         rolling_z3_for_llvm: false,
     }
-    .run()
+    .run(mode)
 }
 
 struct Headsync {
@@ -121,9 +131,9 @@ impl Headsync {
         command
     }
 
-    fn run(mut self) -> Result<()> {
+    fn run(mut self, mode: Mode) -> Result<()> {
         let mut signals = DeferredSignals::install()?;
-        let result = self.run_locked();
+        let result = self.run_locked(mode);
         signals.restore()?;
         let signal = DEFERRED_SIGNAL.swap(0, Ordering::Relaxed);
         if signal != 0 {
@@ -135,7 +145,7 @@ impl Headsync {
         result
     }
 
-    fn run_locked(&mut self) -> Result<()> {
+    fn run_locked(&mut self, mode: Mode) -> Result<()> {
         let _lock = journal::lock(&self.state)?;
         // Restore pre-existing formula overlays and ordinary ABI journals
         // before touching LLVM. In particular, a pending JPEG XL or consumer
@@ -153,7 +163,11 @@ impl Headsync {
             llvm_pin::recover(&brew_prefix)?;
             self.abi_transaction("pair-upgrade-recover", PAIR_UPGRADE_JOURNAL, &[])?;
         }
-        for (journal, mode) in [(PAIR_JOURNAL, "pair-recover"), (JPEG_JOURNAL, "recover")] {
+        for (journal, mode) in [
+            (PAIR_JOURNAL, "pair-recover"),
+            (JPEG_JOURNAL, "recover"),
+            (PROTOBUF_JOURNAL, "protobuf-recover"),
+        ] {
             if self.abi_pending(journal)? {
                 self.abi_transaction(mode, journal, &[])?;
             }
@@ -168,15 +182,34 @@ impl Headsync {
         for step in [super::Step::LlvmStable, super::Step::LlvmHead] {
             super::llvm::automatic_journal(&self.state.canonicalize()?, step)?;
         }
-        activation::finish(&self.state, &brew_prefix).wrap_err(crate::error::NoAutomaticRetry(
-            "Verify activation from the previous Homebrew batch before starting another".into(),
-        ))?;
+        self.finish_activation(&brew_prefix)
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Verify activation from the previous Homebrew batch before starting another".into(),
+            ))?;
+
+        if mode == Mode::Recover {
+            println!("Homebrew recovery checks complete. No new upgrades requested.");
+            return Ok(());
+        }
+
+        if mode == Mode::Cleanup {
+            self.core_clean(txn.core(), "before cleanup")?;
+            self.pins()?;
+            let installed = names(&command_text(self.brew(&["list", "--formula", "--full-name"]))?)?;
+            self.rolling_z3_for_llvm = installed.iter().any(|f| matches!(basename(f), "llvm" | "llvm-head"));
+            self.verify_runtime(&self.verify_installed_pair(None)?)?;
+            self.verify_linkage()?;
+            self.verify_no_missing_dependencies()?;
+            return self
+                .prune_history(&brew_prefix, &installed)
+                .wrap_err(crate::error::NoAutomaticRetry("Verified cleanup interrupted".into()));
+        }
 
         let result = self.upgrade(&txn);
         if result.is_ok() {
             println!("\n== Restore official Homebrew formulae ==");
         }
-        let incomplete = match (result, txn.recover()) {
+        let (incomplete, installed) = match (result, txn.recover()) {
             (Ok(incomplete), Ok(())) => incomplete,
             (Err(error), Ok(())) => return Err(error),
             (Ok(_), Err(error)) => {
@@ -198,7 +231,44 @@ impl Headsync {
         if !incomplete.is_empty() {
             return Err(PartialStep(incomplete.join(" | ")).into());
         }
-        Ok(())
+        self.prune_history(&brew_prefix, &installed)
+            .wrap_err(crate::error::NoAutomaticRetry(
+                "Homebrew upgrades succeeded but old keg cleanup or its verification failed".into(),
+            ))
+    }
+
+    fn prune_history(&self, prefix: &Path, installed: &[String]) -> Result<()> {
+        let mut candidates = Vec::new();
+        for formula in installed {
+            let name = basename(formula);
+            if (managed_formula(name) && !PAIR.contains(&name) && name != "zvbi")
+                || (self.rolling_z3_for_llvm && name == "z3")
+            {
+                continue;
+            }
+            let rack = prefix.join("Cellar").join(name);
+            if rack.try_exists()? && fs::read_dir(rack)?.nth(1).transpose()?.is_some() {
+                candidates.push(formula);
+            }
+        }
+        if !candidates.is_empty() {
+            println!("\n== Check inactive Homebrew kegs ==");
+            let script = concat!(include_str!("headsync/prune.rb"), "\nKegPrune.run(ARGV, apply: true)");
+            status(self.brew(&["ruby", "-e", script, "--"]).args(candidates))?;
+            self.verify_linkage()?;
+            self.verify_no_missing_dependencies()?;
+        }
+        println!("\n== Check obsolete bottles and Cargo debug artifacts ==");
+        let script = concat!(
+            include_str!("headsync/prune.rb"),
+            "\n",
+            include_str!("headsync/cache.rb"),
+            "\nCachePrune.run(ARGV, apply: true)"
+        );
+        status(
+            self.brew(&["ruby", "-e", script, "--"])
+                .args(super::rolling::cleanup_repos()?),
+        )
     }
 
     fn abi_pending(&self, journal: &str) -> Result<bool> {
@@ -251,6 +321,7 @@ impl Headsync {
                 let recovery = match journal {
                     PAIR_UPGRADE_JOURNAL => "pair-upgrade-recover",
                     PAIR_JOURNAL => "pair-recover",
+                    PROTOBUF_JOURNAL => "protobuf-recover",
                     _ => "recover",
                 };
                 self.abi_transaction(recovery, journal, &[])
@@ -265,7 +336,7 @@ impl Headsync {
         Ok(())
     }
 
-    fn upgrade(&mut self, txn: &journal::Journal) -> Result<Vec<String>> {
+    fn upgrade(&mut self, txn: &journal::Journal) -> Result<(Vec<String>, Vec<String>)> {
         let inherited = env::var_os("GIT_CONFIG_COUNT").unwrap_or_default();
         let inherited = inherited.to_str().context("malformed inherited GIT_CONFIG_COUNT")?;
         ensure!(
@@ -312,6 +383,7 @@ impl Headsync {
         let catalogs = self.refresh_catalogs(txn.core())?;
         let pins = self.pins()?;
         self.upgrade_formulae(txn, &installed, &pins, has_compatibility_llvm, catalogs)
+            .map(|incomplete| (incomplete, installed))
             .wrap_err(crate::error::NoAutomaticRetry(
                 "Homebrew formula maintenance may have changed installed kegs; inspect the failure before retrying"
                     .into(),
@@ -326,6 +398,13 @@ impl Headsync {
         has_compatibility_llvm: bool,
         catalogs: CatalogRefresh,
     ) -> Result<Vec<String>> {
+        // HEAD revision equality does not establish that its linked provider
+        // still exports the dylib names the binary was built against.
+        self.repair_protobuf_consumers(installed)?;
+        // Normalize the active provider before any managed consumer can be
+        // rebuilt. Install an outdated zvbi separately, never in the same
+        // batch as FFmpeg: Homebrew otherwise starts configure immediately.
+        self.prepare_zvbi(installed, pins)?;
         if has_compatibility_llvm {
             // Brewed Cargo loads libgit2 during LLVM verification. Update its consumer bottle
             // before another formula can replace llhttp with an ABI the old bottle cannot load.
@@ -341,7 +420,7 @@ impl Headsync {
                 if !pending.is_empty() {
                     println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
                     let prefix = command_path(self.brew(&["--prefix"]))?;
-                    self.fetch_active_heads(&prefix, &pending)?;
+                    self.prefetch_formulae(&prefix, &pending)?;
                     self.apply_formula_batch(
                         &prefix,
                         &[libgit2],
@@ -449,6 +528,60 @@ impl Headsync {
             }
         }
         Ok(incomplete)
+    }
+
+    fn prepare_zvbi(&self, installed: &[String], pins: &[String]) -> Result<()> {
+        let mut providers = installed.iter().filter(|formula| basename(formula) == "zvbi");
+        let Some(provider) = providers.next() else {
+            return Ok(());
+        };
+        ensure!(
+            providers.next().is_none() && matches!(provider.as_str(), "zvbi" | "homebrew/core/zvbi"),
+            "Ambiguous or unsupported installed zvbi formula identity"
+        );
+        let prefix = command_path(self.brew(&["--prefix"]))?;
+        self.repair_zvbi(&prefix)?;
+        if pins.iter().any(|pin| basename(pin) == "zvbi") {
+            println!("Skipping pinned zvbi upgrade");
+            return Ok(());
+        }
+        let pending = self.outdated(&[provider])?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        println!("Updating zvbi separately before dependent formulae");
+        self.prefetch_formulae(&prefix, &pending)?;
+        self.apply_formula_batch(
+            &prefix,
+            &[provider],
+            &[
+                ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
+                ("HOMEBREW_NO_AUTOREMOVE", "1"),
+            ],
+            || {},
+        )?;
+        self.repair_zvbi(&prefix)?;
+        ensure!(
+            self.outdated(&[provider])?.is_empty(),
+            "zvbi remains outdated after its managed upgrade"
+        );
+        Ok(())
+    }
+
+    fn repair_zvbi(&self, prefix: &Path) -> Result<()> {
+        let changed = zvbi::repair(prefix, &self.state)?;
+        let pkg_config = prefix.join("bin/pkg-config");
+        // Recheck even after a previous successful atomic replacement. An
+        // interrupted run must not skip verification on the next invocation.
+        if !pkg_config.is_file() && !changed {
+            return Ok(()); // a build without pkg-config will check its own dependency
+        }
+        let mut cmd = self.command(pkg_config);
+        cmd.args(["--libs", "zvbi-0.2"])
+            .env("PKG_CONFIG_LIBDIR", prefix.join("opt/zvbi/lib/pkgconfig"))
+            .env_remove("PKG_CONFIG_PATH")
+            .env_remove("PKG_CONFIG_SYSROOT_DIR");
+        zvbi::verify_flags(&command_text(cmd)?, changed)
     }
 
     fn restore_z3_runtime(&self, prefix: &Path) -> Result<()> {
@@ -812,20 +945,21 @@ impl Headsync {
                 println!("SKIPPED {formula}: protected or pinned");
             }
         }
-        let mut outdated = if candidates.is_empty() {
+        let initial = if candidates.is_empty() {
             println!("No eligible installed formulae; skipping outdated scan");
             Vec::new()
         } else {
-            self.outdated(&candidates).inspect_err(|_| {
+            self.scan_outdated(&candidates).inspect_err(|_| {
                 eprintln!("FAILED formula update checks: Homebrew --fetch-HEAD scan did not complete");
             })?
         };
-        let requested = outdated.clone();
+        let requested: Vec<_> = initial.iter().map(|row| row.name.as_str()).collect();
+        let mut outdated: Vec<_> = initial.iter().map(|row| row.name.clone()).collect();
         for formula in candidates
             .iter()
             .filter(|formula| MEDIA_FORMULAE.contains(&basename(formula)))
         {
-            let status = if requested.iter().any(|pending| pending == formula) {
+            let status = if requested.contains(formula) {
                 "UPDATE_PENDING"
             } else {
                 "CURRENT"
@@ -847,6 +981,9 @@ impl Headsync {
             }
         }
         let repair_consumers = || {
+            // Check even after a partially successful brew invocation and
+            // when the outdated scan contains no consumer needing an update.
+            self.repair_protobuf_consumers(installed)?;
             if !outdated.is_empty() {
                 self.repair_pair_consumers(txn)?;
             }
@@ -866,10 +1003,27 @@ impl Headsync {
             return Ok(Vec::new());
         }
         println!("\n== Verify requested formula upgrades ==");
-        let requested: Vec<&str> = requested.iter().map(String::as_str).collect();
-        let residual = self.outdated(&requested).inspect_err(|_| {
-            eprintln!("FAILED formula update verification: Homebrew --fetch-HEAD readback did not complete");
-        })?;
+        let verify = || {
+            self.scan_outdated(&requested)
+                .wrap_err("Homebrew --fetch-HEAD verification failed")
+        };
+        let mut remaining = verify()?;
+        // A long build can finish at the requested HEAD after upstream has already moved.
+        let advanced: Vec<_> = remaining
+            .iter()
+            .filter(|row| outdated.contains(&row.name) && row.advanced_since(&initial))
+            .map(|row| row.name.clone())
+            .collect();
+        if !advanced.is_empty() {
+            interrupted()?;
+            println!(
+                "HEAD advanced during upgrade, catching up once: {}",
+                advanced.join(", ")
+            );
+            self.upgrade_remaining(&advanced, has_compatibility_llvm, repair_consumers)?;
+            remaining = verify()?;
+        }
+        let residual: Vec<_> = remaining.into_iter().map(|row| row.name).collect();
         for formula in requested
             .iter()
             .filter(|formula| MEDIA_FORMULAE.contains(&basename(formula)))
@@ -882,6 +1036,24 @@ impl Headsync {
             println!("{status} {formula}");
         }
         Ok(residual)
+    }
+
+    fn repair_protobuf_consumers(&self, installed: &[String]) -> Result<()> {
+        let mut providers = installed.iter().filter(|formula| basename(formula) == "protobuf");
+        let Some(provider) = providers.next() else {
+            return Ok(());
+        };
+        ensure!(
+            providers.next().is_none() && matches!(provider.as_str(), "protobuf" | "homebrew/core/protobuf"),
+            "Ambiguous or unsupported installed protobuf formula identity"
+        );
+        let mut group = self.abi_consumers(provider)?;
+        if group.is_empty() {
+            return Ok(());
+        }
+        group.insert(0, provider.clone());
+        self.abi_transaction("protobuf-repair", PROTOBUF_JOURNAL, &group)
+            .wrap_err("protobuf consumer linkage repair failed")
     }
 
     fn repair_pair_consumers(&self, txn: &journal::Journal) -> Result<()> {
@@ -949,6 +1121,14 @@ impl Headsync {
     }
 
     fn outdated(&self, candidates: &[&str]) -> Result<Vec<String>> {
+        Ok(self
+            .scan_outdated(candidates)?
+            .into_iter()
+            .map(|row| row.name)
+            .collect())
+    }
+
+    fn scan_outdated(&self, candidates: &[&str]) -> Result<Vec<OutdatedFormula>> {
         interrupted()?;
         let output = self
             .brew(&["outdated", "--formula", "--fetch-HEAD", "--json=v2"])
@@ -964,14 +1144,55 @@ impl Headsync {
             "Homebrew returned no formula inventory (exit {:?}); inspect its diagnostic above",
             output.status.code()
         );
-        outdated_names(&output.stdout, output.status.code() == Some(1), candidates)
-            .wrap_err("invalid Homebrew outdated result")
+        let mut pending = outdated_formulae(&output.stdout, output.status.code() == Some(1), candidates)
+            .wrap_err("invalid Homebrew outdated result")?;
+        // A bare HEAD is ambiguous. Never infer the active commit from the list of historical kegs.
+        pending.retain(|row| {
+            if !row.needs_head_check() {
+                return true;
+            }
+            match self.head_metadata(row) {
+                Ok(Some(proof)) => {
+                    println!(
+                        "Verified {} active {} matches upstream {}. Stable metadata {} -> {}, HEAD build inputs unchanged.",
+                        row.name, proof.active, proof.revision, proof.installed_stable, proof.current_stable
+                    );
+                    false
+                }
+                Ok(None) => true,
+                Err(error) => {
+                    eprintln!("Cannot verify {} HEAD metadata, keeping upgrade pending: {error:#}", row.name);
+                    true
+                }
+            }
+        });
+        interrupted()?;
+        Ok(pending)
     }
 
-    fn fetch_active_heads<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
+    fn head_metadata(&self, row: &OutdatedFormula) -> Result<Option<HeadMetadata>> {
+        let script = concat!(
+            include_str!("headsync/head_metadata.rb"),
+            "\nrequire \"formula\"\nputs JSON.generate(HeadMetadata.check(Formulary.factory(ARGV.fetch(0), :head)))"
+        );
+        let mut command = self.brew(&["ruby", "-e", script, "--", &row.name]);
+        let output = super::capture(&mut command, std::time::Duration::from_secs(60), 64 * 1024)?;
+        io::stderr().write_all(&output.err)?;
+        ensure!(
+            output.status.success(),
+            "Homebrew HEAD check failed ({})",
+            output.status
+        );
+        let proof: Option<HeadMetadata> = serde_json::from_slice(&output.out)?;
+        Ok(proof.filter(|proof| proof.matches(row)))
+    }
+
+    fn prefetch_formulae<'a>(&self, prefix: &Path, outdated: &'a [String]) -> Result<Vec<&'a str>> {
         // A stable release bump can mark a HEAD keg outdated before Brew refreshes its
         // cached checkout. Plan in a fresh Brew process after fetching the selected HEADs.
         let mut heads = Vec::new();
+        let mut tap_releases = Vec::new();
+        let mut core_releases = Vec::new();
         for formula in outdated {
             match fs::read_link(prefix.join("opt").join(basename(formula))) {
                 Ok(target)
@@ -982,7 +1203,10 @@ impl Headsync {
                 {
                     heads.push(formula.as_str());
                 }
-                Ok(_) => {}
+                Ok(_) if formula.contains('/') && !formula.starts_with("homebrew/core/") => {
+                    tap_releases.push(formula.as_str());
+                }
+                Ok(_) => core_releases.push(formula.as_str()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error).wrap_err_with(|| format!("Inspect active Homebrew keg for {formula}")),
             }
@@ -990,6 +1214,29 @@ impl Headsync {
         if !heads.is_empty() {
             status(self.brew(&["fetch", "--formula", "--HEAD"]).args(&heads))
                 .wrap_err("Fetch active HEAD sources before planning formula upgrades")?;
+        }
+        // Warm direct tap downloads before the bulk upgrade can contend for
+        // the same .incomplete file. Only fetch may retry, never the upgrade.
+        if !tap_releases.is_empty() {
+            interrupted()?;
+            status(
+                self.brew(&["fetch", "--formula", "--retry"])
+                    .env("HOMEBREW_DOWNLOAD_CONCURRENCY", "1")
+                    .args(&tap_releases),
+            )
+            .wrap_err("Prefetch third-party releases before formula upgrades")?;
+        }
+        // A transient GHCR TLS failure during a mixed install otherwise
+        // leaves a partially committed set of providers and consumers.
+        // Retry only downloads, with one worker, before any keg is touched.
+        if !core_releases.is_empty() {
+            interrupted()?;
+            status(
+                self.brew(&["fetch", "--formula", "--retry"])
+                    .env("HOMEBREW_DOWNLOAD_CONCURRENCY", "1")
+                    .args(&core_releases),
+            )
+            .wrap_err("Prefetch Homebrew core releases before formula upgrades")?;
         }
         Ok(heads)
     }
@@ -1033,10 +1280,16 @@ impl Headsync {
         // durably and restored on every exit path (including an interrupted
         // upgrade); a subsequent run recovers it before doing any other work.
         let prefix = command_path(self.brew(&["--prefix"]))?;
-        let zsh_head = self
-            .fetch_active_heads(&prefix, outdated)?
+        let serial_heads: Vec<_> = self
+            .prefetch_formulae(&prefix, outdated)?
             .into_iter()
-            .find(|f| matches!(*f, "zsh" | "homebrew/core/zsh"));
+            .filter(|f| {
+                matches!(
+                    *f,
+                    "zsh" | "homebrew/core/zsh" | "miniupnpc" | "homebrew/core/miniupnpc"
+                )
+            })
+            .collect();
         let z3 = outdated
             .iter()
             .map(String::as_str)
@@ -1047,9 +1300,9 @@ impl Headsync {
             let others: Vec<_> = outdated
                 .iter()
                 .map(String::as_str)
-                .filter(|f| Some(*f) != zsh_head && Some(*f) != z3)
+                .filter(|f| !serial_heads.contains(f) && Some(*f) != z3)
                 .collect();
-            if outdated.len() > 1 && (z3.is_some() || zsh_head.is_some()) {
+            if outdated.len() > 1 && (z3.is_some() || !serial_heads.is_empty()) {
                 self.preflight_remaining(&outdated.iter().map(String::as_str).collect::<Vec<_>>(), &[])?;
             }
             if let Some(z3) = z3 {
@@ -1068,10 +1321,10 @@ impl Headsync {
                 }
                 result?;
             }
-            // Zsh HEAD's recursive install targets race over Src/sigtmp.out in parallel.
-            if let Some(zsh) = zsh_head {
-                println!("Building {zsh} HEAD with one make job");
-                self.apply_formula_batch(&prefix, &[zsh], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
+            // Zsh races over Src/sigtmp.out. miniupnpc rewrites its header while compiling it.
+            for formula in serial_heads {
+                println!("Building {formula} HEAD with one make job");
+                self.apply_formula_batch(&prefix, &[formula], &[("HOMEBREW_MAKE_JOBS", "1")], || attempted = true)?;
             }
             if !others.is_empty() {
                 self.apply_formula_batch(&prefix, &others, &[], || attempted = true)?;
@@ -1096,6 +1349,24 @@ impl Headsync {
         }
     }
 
+    fn finish_activation(&self, prefix: &Path) -> Result<()> {
+        activation::finish(&self.state, prefix, |keg| {
+            // Never ask brew link to choose the newest keg. An interrupted
+            // installation can have a newer receipt but no installed formula.
+            let ruby = r#"
+                require "keg"
+                path = Pathname(ARGV.fetch(0))
+                keg = Keg.new(path)
+                keg.lock do
+                  linked = HOMEBREW_PREFIX/"var/homebrew/linked"/keg.name
+                  abort "Homebrew selection changed" unless keg.optlinked? && !linked.exist? && !linked.symlink?
+                  keg.link(overwrite: false)
+                end
+            "#;
+            status(self.brew(&["ruby", "-e", ruby, "--"]).arg(keg))
+        })
+    }
+
     fn apply_formula_batch(
         &self,
         prefix: &Path,
@@ -1111,7 +1382,7 @@ impl Headsync {
                 .args(batch)
                 .envs(settings.iter().copied()),
         );
-        let verify = activation::finish(&self.state, prefix);
+        let verify = self.finish_activation(prefix);
         match (upgrade, verify) {
             (Err(upgrade), Err(verify)) => bail!("{upgrade:#}; {verify:#}"),
             (upgrade, verify) => upgrade.and(verify),
@@ -1136,12 +1407,15 @@ impl Headsync {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let allowed = if outdated.iter().any(|f| matches!(*f, "z3" | "homebrew/core/z3")) {
-            &["z3"][..]
-        } else {
-            &[]
-        };
-        check_managed_plan(&plan, allowed, self.rolling_z3_for_llvm)
+        let allowed: Vec<_> = ["z3", "zvbi"]
+            .into_iter()
+            .filter(|&name| {
+                outdated
+                    .iter()
+                    .any(|&f| f == name || f.strip_prefix("homebrew/core/") == Some(name))
+            })
+            .collect();
+        check_managed_plan(&plan, &allowed, self.rolling_z3_for_llvm)
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {
@@ -1155,8 +1429,11 @@ impl Headsync {
     }
 
     fn verify_pair(&self, revision: &str) -> Result<Vec<PathBuf>> {
-        ensure!(super::is_hex(revision, 40), "Expected a full target HEAD revision");
-        let expected_keg = format!("HEAD-{}", &revision[..7]);
+        self.verify_installed_pair(Some(revision))
+    }
+
+    fn verify_installed_pair(&self, expected: Option<&str>) -> Result<Vec<PathBuf>> {
+        let mut target = expected.map(str::to_owned);
         let prefix = command_path(self.brew(&["--prefix"]))?;
         let mut active = Vec::with_capacity(PAIR.len());
         for formula in PAIR {
@@ -1177,22 +1454,37 @@ impl Headsync {
                 .file_name()
                 .and_then(OsStr::to_str)
                 .context("Invalid active keg name")?;
-            ensure!(
-                name.split('_').next() == Some(expected_keg.as_str()),
-                "{formula} did not land on target snapshot"
-            );
+            let check_name = |revision: &str| -> Result<()> {
+                ensure!(super::is_hex(revision, 40), "Expected a full target HEAD revision");
+                let expected_keg = format!("HEAD-{}", &revision[..7]);
+                ensure!(
+                    name.split('_').next() == Some(expected_keg.as_str()),
+                    "{formula} did not land on target snapshot"
+                );
+                Ok(())
+            };
+            if let Some(revision) = target.as_deref() {
+                check_name(revision)?;
+            }
             let receipt_path = keg.join("INSTALL_RECEIPT.json");
             let mut file = super::open_file(&receipt_path, false, super::MAX_JSON)?;
             let receipt: Receipt = serde_json::from_slice(&super::read_json_bytes(&mut file)?)
                 .wrap_err_with(|| format!("cannot read {formula} full revision from its receipt"))?;
+            if target.is_none() {
+                check_name(&receipt.source.scm_revision)?;
+                target = Some(receipt.source.scm_revision.clone());
+            }
             ensure!(
-                receipt.source.spec == "head" && receipt.source.scm_revision == revision,
+                receipt.source.spec == "head" && target.as_ref() == Some(&receipt.source.scm_revision),
                 "{formula} full revision does not match target"
             );
             verify_keg_links(&prefix, formula, &keg)?;
             active.push(keg);
         }
-        println!("Both active receipts record full revision {revision}");
+        println!(
+            "Both active receipts record full revision {}",
+            target.context("No active pair")?
+        );
         Ok(active)
     }
 
@@ -1257,7 +1549,7 @@ fn managed_formula(name: &str) -> bool {
     name.eq_ignore_ascii_case("llvm")
         || name.starts_with("llvm@")
         || PAIR.contains(&name)
-        || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl")
+        || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl" | "zvbi")
 }
 
 fn check_managed_plan(plan: &str, allowed: &[&str], rolling_z3_for_llvm: bool) -> Result<()> {
@@ -1280,6 +1572,7 @@ fn plans_respect_the_owner_of_implicit_dependencies() {
         "example/tools/llvm-head",
         "jpeg-xl",
         "z3",
+        "zvbi",
         "topgrade",
         "ggml",
         "llama.cpp",
@@ -1295,6 +1588,8 @@ fn plans_respect_the_owner_of_implicit_dependencies() {
         .is_ok()
     );
     assert!(check_managed_plan("third/tap/ggml", &PAIR, true).is_err());
+    assert!(check_managed_plan("homebrew/core/zvbi 0.2.46 -> 0.2.47", &["zvbi"], true).is_ok());
+    assert!(check_managed_plan("third/tap/zvbi", &["zvbi"], true).is_err());
     assert!(check_managed_plan("llama.cpp-tools --with-ggml jpeg-xl-helper", &[], true).is_ok());
 }
 
@@ -1554,9 +1849,63 @@ struct Outdated {
 struct OutdatedFormula {
     name: String,
     pinned: bool,
+    #[serde(default)]
+    current_version: String,
+    #[serde(default)]
+    installed_versions: Vec<String>,
 }
 
-fn outdated_names(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> Result<Vec<String>> {
+#[derive(Deserialize)]
+struct HeadMetadata {
+    name: String,
+    active: String,
+    revision: String,
+    installed_stable: String,
+    current_stable: String,
+}
+
+impl HeadMetadata {
+    fn matches(&self, row: &OutdatedFormula) -> bool {
+        self.name == row.name
+            && !self.installed_stable.is_empty()
+            && !self.current_stable.is_empty()
+            && self.installed_stable != self.current_stable
+            && row.installed_versions.contains(&self.active)
+            && super::is_hex(&self.revision, 40)
+            && head_revision(&self.active).is_some_and(|sha| self.revision.starts_with(sha))
+    }
+}
+
+fn head_revision(version: &str) -> Option<&str> {
+    let head = version.strip_prefix("HEAD-")?;
+    let sha = match head.split_once('_') {
+        Some((sha, suffix)) if suffix.parse::<u32>().is_ok() => sha,
+        _ => head,
+    };
+    ((7..=40).contains(&sha.len()) && super::is_hex(sha, sha.len())).then_some(sha)
+}
+
+impl OutdatedFormula {
+    fn needs_head_check(&self) -> bool {
+        self.current_version == "HEAD"
+            && !self.name.contains('/')
+            && !managed_formula(&self.name)
+            && self.installed_versions.iter().any(|v| head_revision(v).is_some())
+    }
+
+    fn advanced_since(&self, initial: &[Self]) -> bool {
+        let Some(previous) = initial.iter().find(|row| row.name == self.name) else {
+            return false;
+        };
+        matches!((head_revision(&previous.current_version), head_revision(&self.current_version)),
+            (Some(old), Some(new)) if old != new)
+            && !previous.installed_versions.contains(&previous.current_version)
+            && self.installed_versions.contains(&previous.current_version)
+            && !self.installed_versions.contains(&self.current_version)
+    }
+}
+
+fn outdated_formulae(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> Result<Vec<OutdatedFormula>> {
     let output: Outdated = serde_json::from_slice(bytes)?;
     ensure!(output.casks.is_empty(), "Unexpected casks in formula-only scan");
     ensure!(
@@ -1572,7 +1921,7 @@ fn outdated_names(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> 
                 !row.pinned && remaining.remove(row.name.as_str()),
                 "Unexpected, newly pinned, or duplicate formula"
             );
-            Ok(row.name)
+            Ok(row)
         })
         .collect()
 }
@@ -1656,6 +2005,12 @@ mod pair_link_tests {
         fs::remove_file(&binary)?;
         symlink(keg.join("bin/llama-cli"), &binary)?;
         headsync.verify_pair(revision)?;
+        headsync.verify_installed_pair(None)?;
+        fs::write(
+            keg.join("INSTALL_RECEIPT.json"),
+            r#"{"source":{"spec":"head","scm_revision":"0123456000000000000000000000000000000000"}}"#,
+        )?;
+        assert!(headsync.verify_installed_pair(None).is_err());
         Ok(())
     }
 }

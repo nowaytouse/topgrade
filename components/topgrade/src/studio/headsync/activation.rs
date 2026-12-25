@@ -34,7 +34,7 @@ pub(super) fn prepare(state: &Path, prefix: &Path, batch: &[&str]) -> Result<()>
     Ok(())
 }
 
-pub(super) fn finish(state: &Path, prefix: &Path) -> Result<()> {
+pub(super) fn finish(state: &Path, prefix: &Path, mut relink: impl FnMut(&Path) -> Result<()>) -> Result<()> {
     let path = state.join(PENDING);
     if !exists(&path)? {
         return Ok(());
@@ -42,9 +42,12 @@ pub(super) fn finish(state: &Path, prefix: &Path) -> Result<()> {
     let records: Vec<LinkedFormula> =
         serde_json::from_slice(&read_json_bytes(&mut open_file(&path, true, MAX_JSON)?)?)?;
     ensure!(!records.is_empty(), "Empty Homebrew activation record");
+    for record in &records {
+        record.validate()?;
+    }
     let mut problems = Vec::new();
     for record in records {
-        if let Err(error) = record.verify(prefix, true) {
+        if let Err(error) = record.recover(prefix, &mut relink) {
             problems.push(format!("{}: {error:#}", record.name));
         }
     }
@@ -100,17 +103,10 @@ impl LinkedFormula {
         }))
     }
 
-    fn verify(&self, prefix: &Path, repair_missing: bool) -> Result<()> {
+    fn validate(&self) -> Result<()> {
         ensure!(
             names(&self.name)? == [self.name.as_str()],
             "Invalid formula in Homebrew activation record"
-        );
-        let keg = linked_keg(prefix, basename(&self.name))?;
-        let current = version(&keg)?;
-        ensure!(
-            current.starts_with("HEAD-") == self.version.starts_with("HEAD-"),
-            "{} changed its installed HEAD/stable channel",
-            self.name
         );
         for path in &self.commands {
             let mut parts = path.components();
@@ -120,22 +116,102 @@ impl LinkedFormula {
                     && parts.next().is_none(),
                 "Invalid command path in Homebrew activation record"
             );
+        }
+        Ok(())
+    }
+
+    fn owned_receipt(&self, keg: &Path) -> Result<serde_json::Value> {
+        let tab = read_tab(keg)?;
+        let tap = self.name.rsplit_once('/').map_or("homebrew/core", |(tap, _)| tap);
+        let spec = if version(keg)?.starts_with("HEAD-") {
+            "head"
+        } else {
+            "stable"
+        };
+        ensure!(
+            tab.pointer("/source/tap").and_then(|v| v.as_str()) == Some(tap)
+                && tab.pointer("/source/spec").and_then(|v| v.as_str()) == Some(spec),
+            "Cannot confirm Homebrew ownership of {}",
+            keg.display()
+        );
+        Ok(tab)
+    }
+
+    fn recover(&self, prefix: &Path, relink: &mut impl FnMut(&Path) -> Result<()>) -> Result<()> {
+        let short = basename(&self.name);
+        let linked = prefix.join("var/homebrew/linked").join(short);
+        // Brew unlinks before building. Only restore the exact recorded HEAD
+        // when opt still selects it and the linked record is entirely absent.
+        if self.version.starts_with("HEAD-") && !exists(&linked)? {
+            let opt = prefix.join("opt").join(short);
+            let keg = opt.canonicalize()?;
+            let formula = keg.join(".brew").join(format!("{short}.rb"));
+            ensure!(
+                opt.is_symlink()
+                    && keg.parent() == Some(prefix.join("Cellar").join(short).as_path())
+                    && version(&keg)? == self.version
+                    && formula.is_file()
+                    && formula.canonicalize()? == formula,
+                "Cannot confirm previous HEAD keg for {}",
+                self.name
+            );
+            self.verify_git_head(&keg, true)?;
+            relink(&keg)?;
+            self.verify(prefix, true)?;
+            println!("Restored Homebrew links for {}", keg.display());
+            return Ok(());
+        }
+        self.verify(prefix, true)
+    }
+
+    fn verify_git_head(&self, keg: &Path, restoring: bool) -> Result<()> {
+        let tab = if restoring {
+            self.owned_receipt(keg)?
+        } else {
+            read_tab(keg)?
+        };
+        let sha = tab
+            .pointer("/source/scm_revision")
+            .and_then(|v| v.as_str())
+            .filter(|sha| super::super::is_hex(sha, 40));
+        // Some non-Git HEADs have no Git revision. They may be verified normally,
+        // but never used for automatic keg relinking.
+        if !restoring && sha.is_none() {
+            return Ok(());
+        }
+        let revision = version(keg)?
+            .strip_prefix("HEAD-")
+            .and_then(|v| v.split('_').next())
+            .unwrap_or_default();
+        ensure!(
+            revision.len() >= 7 && sha.is_some_and(|sha| sha.starts_with(revision)),
+            "HEAD keg and source revision disagree for {}",
+            keg.display()
+        );
+        Ok(())
+    }
+
+    fn verify(&self, prefix: &Path, repair_missing: bool) -> Result<()> {
+        let keg = linked_keg(prefix, basename(&self.name))?;
+        let current = version(&keg)?;
+        ensure!(
+            current.starts_with("HEAD-") == self.version.starts_with("HEAD-"),
+            "{} changed its installed HEAD/stable channel",
+            self.name
+        );
+        if current.starts_with("HEAD-") {
+            self.verify_git_head(&keg, false)?;
+        }
+        for path in &self.commands {
             let installed = keg.join(path);
             // An upstream release can retire or rename a command.
             let public = prefix.join(path);
             if current == self.version || exists(&installed)? {
                 if repair_missing && !exists(&public)? && executable(&installed)? {
                     let parent = public.parent().expect("validated command path");
-                    let receipt = keg.join("INSTALL_RECEIPT.json");
-                    let tab: serde_json::Value =
-                        serde_json::from_slice(&read_json_bytes(&mut open_file(&receipt, false, MAX_JSON)?)?)?;
-                    let tap = self.name.rsplit_once('/').map_or("homebrew/core", |(tap, _)| tap);
-                    let spec = if current.starts_with("HEAD-") { "head" } else { "stable" };
+                    self.owned_receipt(&keg)?;
                     ensure!(
-                        tab.pointer("/source/tap").and_then(|v| v.as_str()) == Some(tap)
-                            && tab.pointer("/source/spec").and_then(|v| v.as_str()) == Some(spec)
-                            && parent.canonicalize()? == parent
-                            && installed.canonicalize()?.starts_with(&keg),
+                        parent.canonicalize()? == parent && installed.canonicalize()?.starts_with(&keg),
                         "Cannot confirm Homebrew ownership to restore {}",
                         public.display()
                     );
@@ -176,6 +252,13 @@ impl LinkedFormula {
         }
         Ok(())
     }
+}
+
+fn read_tab(keg: &Path) -> Result<serde_json::Value> {
+    let receipt = keg.join("INSTALL_RECEIPT.json");
+    Ok(serde_json::from_slice(&read_json_bytes(&mut open_file(
+        &receipt, false, MAX_JSON,
+    )?)?)?)
 }
 
 fn version(keg: &Path) -> Result<&str> {
@@ -228,6 +311,51 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     #[test]
+    fn interrupted_head_relinks_only_the_recorded_complete_keg() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let prefix = root.path().canonicalize()?;
+        let state = prefix.join("state");
+        let old = prefix.join("Cellar/tool/HEAD-aaaaaaa_1");
+        let linked = prefix.join("var/homebrew/linked/tool");
+        let opt = prefix.join("opt/tool");
+        for dir in [
+            &state,
+            &prefix.join("opt"),
+            &prefix.join("var/homebrew/linked"),
+            &old.join(".brew"),
+        ] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(old.join(".brew/tool.rb"), "fixture")?;
+        let receipt = old.join("INSTALL_RECEIPT.json");
+        let tab = |sha: char| {
+            serde_json::json!({"source":{"tap":"owner/tap","spec":"head","scm_revision":sha.to_string().repeat(40)}})
+                .to_string()
+        };
+        fs::write(&receipt, tab('a'))?;
+        symlink(&old, &opt)?;
+        symlink(&old, &linked)?;
+        prepare(&state, &prefix, &["owner/tap/tool"])?;
+        fs::write(&receipt, tab('b'))?;
+        assert!(
+            finish(&state, &prefix, |_| unreachable!()).is_err(),
+            "mismatched active HEAD"
+        );
+        fs::remove_file(&linked)?;
+        assert!(finish(&state, &prefix, |_| unreachable!()).is_err());
+        fs::write(&receipt, tab('a'))?;
+        assert!(finish(&state, &prefix, |_| Ok(())).is_err(), "recheck after link");
+        assert!(state.join(PENDING).exists());
+        finish(&state, &prefix, |path| {
+            assert_eq!(path, old);
+            symlink(path, &linked)?;
+            Ok(())
+        })?;
+        assert!(!state.join(PENDING).exists());
+        Ok(())
+    }
+
+    #[test]
     fn activation_survives_interruption_and_respects_user_owned_and_retired_commands() -> Result<()> {
         let root = tempfile::tempdir()?;
         let prefix = root.path().canonicalize()?;
@@ -273,26 +401,36 @@ mod tests {
             fs::remove_file(&link)?;
             symlink(&new, link)?;
         }
-        assert!(finish(&state, &prefix).unwrap_err().to_string().contains("bin/retired"));
+        assert!(
+            finish(&state, &prefix, |_| unreachable!())
+                .unwrap_err()
+                .to_string()
+                .contains("bin/retired")
+        );
         assert!(state.join(PENDING).exists());
         fs::remove_file(prefix.join("bin/retired"))?;
         fs::set_permissions(new.join("bin/keep"), fs::Permissions::from_mode(0o644))?;
-        assert!(finish(&state, &prefix).unwrap_err().to_string().contains("bin/keep"));
+        assert!(
+            finish(&state, &prefix, |_| unreachable!())
+                .unwrap_err()
+                .to_string()
+                .contains("bin/keep")
+        );
         fs::set_permissions(new.join("bin/keep"), fs::Permissions::from_mode(0o755))?;
         fs::remove_file(prefix.join("bin/keep"))?;
         fs::write(
             new.join("INSTALL_RECEIPT.json"),
             r#"{"source":{"tap":"other/tools","spec":"head"}}"#,
         )?;
-        assert!(finish(&state, &prefix).is_err());
+        assert!(finish(&state, &prefix, |_| unreachable!()).is_err());
         assert!(!exists(&prefix.join("bin/keep"))?);
         fs::write(
             new.join("INSTALL_RECEIPT.json"),
             r#"{"source":{"tap":"homebrew/core","spec":"head"}}"#,
         )?;
-        finish(&state, &prefix)?;
+        finish(&state, &prefix, |_| unreachable!())?;
         assert_eq!(prefix.join("bin/keep").canonicalize()?, new.join("bin/keep"));
-        finish(&state, &prefix)?;
+        finish(&state, &prefix, |_| unreachable!())?;
         assert!(!state.join(PENDING).exists());
         assert_eq!(fs::read_to_string(prefix.join("bin/custom"))?, "my command");
         Ok(())

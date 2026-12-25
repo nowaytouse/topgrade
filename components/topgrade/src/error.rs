@@ -115,7 +115,7 @@ pub struct NoAutomaticRetry(pub String);
 
 /// Refresh sources before entering this boundary. Repeating a package batch
 /// after a failed installer, inventory query or cleanup can repeat real writes.
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "macos", test))]
 pub fn run_package_batch(
     update: impl FnOnce() -> color_eyre::Result<()>,
     finish: impl FnOnce() -> color_eyre::Result<()>,

@@ -319,9 +319,7 @@ pub(super) fn run() -> Result<()> {
 #[cfg(test)]
 #[test]
 fn the_bundled_patch_reference_matches_both_shipped_candidate_trees() -> Result<()> {
-    let probe = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("profiles/macos/share/npm-security")
-        .canonicalize()?;
+    let probe = Path::new("profiles/macos/share/npm-security").canonicalize()?;
     let after = manifest(&probe.join("leaf-candidate-after.json"))?;
     for name in NAMES {
         assert_eq!(tree(&probe.join("node_modules").join(name))?, leaf(&after, name));

@@ -11,21 +11,21 @@ use sha2::{Digest, Sha256};
 use std::{
     fs::{self, DirBuilder, File},
     io::{self, Read, Write},
-    os::unix::{fs::DirBuilderExt, fs::PermissionsExt, process::CommandExt as _},
+    os::unix::{fs::DirBuilderExt, fs::PermissionsExt},
     path::{Component, Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
-    sync::{Arc, mpsc},
-    thread,
-    time::{Duration, Instant},
+    process::Command,
+    time::Duration,
 };
 
 use super::{
-    account_home, check_dir, exists, open_file, proxy::Route, resolve_tool, terminate_group, tool_command, user_only,
+    DATA_LIMIT, account_home, bounded, capture, capture_with, check_dir, exists, open_file, proxy::Route, resolve_tool,
+    tool_command, user_only,
 };
+
+#[cfg(test)]
 use crate::command::CommandExt as _;
 
 const LOCK_PATH: &str = ".agents/.skill-lock.json";
-const DATA_LIMIT: u64 = 16 * 1024 * 1024;
 
 pub(super) fn update() -> Result<()> {
     user_only()?;
@@ -84,16 +84,6 @@ fn directory(home: &Path, relative: &Path, create: bool) -> Result<PathBuf> {
     Ok(path)
 }
 
-fn bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= limit,
-        "Skill maintenance input exceeded its size limit"
-    );
-    Ok(bytes)
-}
-
 fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
     bounded(open_file(path, false, limit)?, limit)
 }
@@ -123,74 +113,6 @@ fn atomic_write(path: &Path, payload: &[u8], mode: u32) -> Result<()> {
 }
 
 use super::strict_json::parse as json;
-
-struct Captured {
-    status: ExitStatus,
-    out: Vec<u8>,
-    err: Vec<u8>,
-}
-
-fn capture(command: &mut Command, timeout: Duration, limit: u64) -> Result<Captured> {
-    capture_with(command, timeout, limit, |reader, limit, _| bounded(reader, limit))
-}
-
-fn capture_with(
-    command: &mut Command,
-    timeout: Duration,
-    limit: u64,
-    read: impl Fn(&mut dyn Read, u64, bool) -> Result<Vec<u8>> + Send + Sync + 'static,
-) -> Result<Captured> {
-    fn pipe(
-        mut reader: impl Read + Send + 'static,
-        read: impl FnOnce(&mut dyn Read) -> Result<Vec<u8>> + Send + 'static,
-    ) -> mpsc::Receiver<Result<Vec<u8>>> {
-        let (sender, receiver) = mpsc::channel();
-        thread::spawn(move || {
-            let _ = sender.send(read(&mut reader));
-        });
-        receiver
-    }
-
-    let mut child = command
-        .process_group(0)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_checked()?;
-    let pgid = i32::try_from(child.id())?;
-    let result = (|| {
-        let read = Arc::new(read);
-        let stdout = Arc::clone(&read);
-        let out = pipe(
-            child.stdout.take().context("Missing skill command stdout")?,
-            move |reader| stdout(reader, limit, false),
-        );
-        let err = pipe(
-            child.stderr.take().context("Missing skill command stderr")?,
-            move |reader| read(reader, DATA_LIMIT, true),
-        );
-        let deadline = Instant::now() + timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            ensure!(
-                !crate::ctrlc::interrupted() && Instant::now() < deadline,
-                "Skill maintenance command was interrupted or timed out"
-            );
-            thread::sleep(Duration::from_millis(50));
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        Ok(Captured {
-            status,
-            out: out.recv_timeout(deadline.saturating_duration_since(Instant::now()))??,
-            err: err.recv_timeout(deadline.saturating_duration_since(Instant::now()))??,
-        })
-    })();
-    if result.is_err() {
-        terminate_group(&mut child, pgid)?;
-    }
-    result
-}
 
 fn command(home: &Path, executable: &str, route: Option<&Route>) -> Result<Command> {
     let mut command = tool_command(&resolve_tool(executable)?)?;

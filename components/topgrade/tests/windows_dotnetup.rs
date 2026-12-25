@@ -27,14 +27,7 @@ preview = 'pwsh.exe -NoProfile -File "$env:APPDATA\topgrade\Update-DotnetupPrevi
         let output = Command::new(env!("CARGO_BIN_EXE_topgrade"))
             .current_dir(dir.path())
             .env("APPDATA", dir.path())
-            .args([
-                "--dry-run",
-                "--no-self-update",
-                "--no-ask-retry",
-                "--notify-end",
-                "never",
-                "--config",
-            ])
+            .args(["--dry-run", "--no-ask-retry", "--notify-end", "never", "--config"])
             .arg(&config)
             .args(selection)
             .output()

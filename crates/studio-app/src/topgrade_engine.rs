@@ -12,7 +12,7 @@ mod mac {
     use std::{
         collections::BTreeMap,
         fs,
-        io::{self, ErrorKind},
+        io::{self, ErrorKind, Read, Seek},
         os::fd::AsRawFd,
         os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
         path::{Path, PathBuf},
@@ -24,6 +24,9 @@ mod mac {
     };
 
     const PROFILE: &str = "profiles/macos";
+    const LAST_STUDIO_COMMIT: &str = "83e12253e6d29317e95c02edb056ff48943d6825";
+    const LAST_STUDIO_COMPONENT: &str = "1fd1b474e181a2ad14f0c7afd8222d89e0d04859";
+    const FORK_HANDOVER: &str = "7c911563fbd7f27fd223d077c8406208ac3823a9";
     const RECEIPT_XATTR: &std::ffi::CStr = c"org.devenv-studio.topgrade-engine";
     const ASSETS: [&str; 5] = [
         ".config/topgrade.toml",
@@ -410,6 +413,47 @@ mod mac {
         Ok(source)
     }
 
+    // Cargo may hard-link its final binary to the artifact directory. The installable
+    // copy must have its own inode so its receipt can never modify a build artifact.
+    fn stage_compiler_output(compiled: &Path, binary: &Path) -> Result<()> {
+        use sha2::{Digest, Sha256};
+        ensure!(
+            compiled.canonicalize()? == compiled,
+            "Unexpected compiler output path"
+        );
+        let mut input = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(compiled)?;
+        let before = input.metadata()?;
+        ensure!(
+            before.is_file()
+                && before.mode() & 0o111 != 0
+                && before.len() <= studio_deployment::maintenance::MAX_ENGINE_BYTES,
+            "Invalid compiler output"
+        );
+        let mut dest = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o755)
+            .open(binary)?;
+        let copied = io::copy(
+            &mut Read::by_ref(&mut input).take(before.len() + 1),
+            &mut dest,
+        )?;
+        input.rewind()?;
+        let mut hash = Sha256::new();
+        let hashed = io::copy(&mut input.take(before.len() + 1), &mut hash)?;
+        ensure!(
+            copied == before.len()
+                && hashed == copied
+                && same_entry(Some(&before), entry(compiled)?.as_ref())
+                && format!("{:x}", hash.finalize()) == sha256_file(binary)?,
+            "Staged Topgrade executable differs from the compiler output"
+        );
+        Ok(())
+    }
+
     fn prepare(
         checkout: &Path,
         revision: &str,
@@ -454,12 +498,7 @@ mod mac {
         )?;
         let compiled = target.join("topgrade-release/topgrade");
         let binary = stage.join("topgrade");
-        // Cargo can hard-link its output into the artifact directory.
-        fs::copy(&compiled, &binary)?;
-        ensure!(
-            sha256_file(&compiled)? == sha256_file(&binary)?,
-            "Staged Topgrade executable differs from the compiler output"
-        );
+        stage_compiler_output(&compiled, &binary)?;
         let profile = component.join(PROFILE);
         let manifest = profile.join("manifest.json");
         let blob = git(
@@ -508,15 +547,30 @@ mod mac {
         }
         let file = binary_file(launcher, uid)?;
         let receipt = read_receipt(&file)?;
-        match receipt {
-            Some(receipt)
-                if receipt.schema_version == 1
-                    && sha256_file(launcher)? == receipt.binary_sha256 =>
-            {
-                Ok(Some(receipt))
-            }
-            _ => Ok(None),
+        if let Some(saved) = &receipt {
+            ensure!(
+                saved.schema_version == 1 && sha256_file(launcher)? == saved.binary_sha256,
+                "Installed Topgrade does not match its recorded identity"
+            );
         }
+        Ok(receipt)
+    }
+
+    fn required_ancestor(receipt: &Receipt) -> Result<&str> {
+        ensure!(
+            hexadecimal(&receipt.studio_commit, 40),
+            "Invalid installed Topgrade provenance"
+        );
+        // Private data was removed from the old Studio history before the fork handover.
+        // Only the verified final installation may cross that boundary.
+        if receipt.studio_commit == LAST_STUDIO_COMMIT {
+            ensure!(
+                receipt.component_tree == LAST_STUDIO_COMPONENT,
+                "Unexpected final Studio component"
+            );
+            return Ok(FORK_HANDOVER);
+        }
+        Ok(&receipt.studio_commit)
     }
 
     fn install_rolling(
@@ -537,6 +591,7 @@ mod mac {
         if active_receipt(&launcher, uid)?
             .is_some_and(|r| r.studio_commit == revision && r.component_tree == tree)
         {
+            fs::File::open(launcher.parent().context("Missing launcher parent")?)?.sync_all()?;
             return Ok(false);
         }
 
@@ -619,9 +674,9 @@ mod mac {
             }
             return Err(error);
         }
-        if let Err(error) = parent_directory.sync_all() {
-            eprintln!("Topgrade is active, but launcher directory synchronization failed: {error}");
-        }
+        parent_directory.sync_all().context(
+            "Topgrade is active but its directory sync failed. Rerun the update to confirm persistence",
+        )?;
         Ok(true)
     }
 
@@ -678,15 +733,11 @@ mod mac {
         let (revision, tree) = tracked(checkout, true)?;
         let launcher = checked_launcher(&home)?;
         if let Some(active) = active_receipt(&launcher, home.metadata()?.uid())? {
-            ensure!(
-                hexadecimal(&active.studio_commit, 40),
-                "Invalid installed Topgrade provenance"
-            );
             output(
                 git_command(checkout).args([
                     "merge-base",
                     "--is-ancestor",
-                    &active.studio_commit,
+                    required_ancestor(&active)?,
                     &revision,
                 ]),
                 "Require the tracked Studio commit to descend from the installed engine",

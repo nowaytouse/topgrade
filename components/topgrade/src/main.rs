@@ -245,7 +245,7 @@ fn run() -> Result<()> {
     }
 
     if !breaking_changes::should_skip() {
-        breaking_changes::run()?;
+        breaking_changes::run(run_type.dry())?;
     }
 
     step::Step::SelfUpdate.run(&mut runner, &ctx)?;

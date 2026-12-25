@@ -14,8 +14,34 @@ use crate::executor::ExecutorOutput;
 pub(super) const UPDATE_NOT_APPLICABLE: u32 = 0x8A15_002B;
 const NO_APPLICATIONS_FOUND: u32 = 0x8A15_0014;
 
+// A user-scoped portable installer rejects an elevated WinGet process.
+fn upgrade_scopes(use_sudo: bool) -> &'static [Option<&'static str>] {
+    if use_sudo {
+        &[Some("user"), Some("machine")]
+    } else {
+        &[None]
+    }
+}
+
+pub(super) fn upgrade_packages(ctx: &ExecutionContext, winget: &Path) -> Result<()> {
+    for &scope in upgrade_scopes(ctx.config().winget_use_sudo()) {
+        let mut command = if scope == Some("machine") {
+            ctx.require_sudo()?.execute(ctx, winget)?
+        } else {
+            ctx.execute(winget)
+        };
+        command.args(["upgrade", "--all"]);
+        if let Some(scope) = scope {
+            command.args(["--scope", scope]);
+        }
+        command.arg_if(ctx.config().winget_silent_install(), "--silent");
+        command.status_checked_with_codes(&[UPDATE_NOT_APPLICABLE as i32, NO_APPLICATIONS_FOUND as i32])?;
+    }
+    Ok(())
+}
+
 pub(super) fn verify_after_upgrade(ctx: &ExecutionContext, winget: &Path) -> Result<()> {
-    verify_with_run_type(ctx.run_type(), winget)
+    verify_with_run_type(ctx.run_type(), winget, ctx.config().verbose())
 }
 
 pub(super) fn verify_exact_after_upgrade(ctx: &ExecutionContext, winget: &Path, id: &str) -> Result<()> {
@@ -52,7 +78,7 @@ fn verify_exact_with_run_type(run_type: RunType, winget: &Path, id: &str) -> Res
     Ok(())
 }
 
-fn verify_with_run_type(run_type: RunType, winget: &Path) -> Result<()> {
+fn verify_with_run_type(run_type: RunType, winget: &Path, verbose: bool) -> Result<()> {
     // A composite query can hide one failed source behind another source's
     // successful result. Inventory sources as JSON, then query each implicit
     // source separately. Explicit sources remain outside the default scope.
@@ -78,10 +104,35 @@ fn verify_with_run_type(run_type: RunType, winget: &Path) -> Result<()> {
         else {
             unreachable!("a dry run returns before source verification")
         };
-        std::io::stdout().lock().write_all(&output.stdout)?;
-        std::io::stderr().lock().write_all(&output.stderr)?;
+        if let Some(count) = unknown_version_notice(&output).filter(|_| !verbose) {
+            println!(
+                "No applicable upgrades. {count} unknown version(s) excluded. Review with: winget list --upgrade-available --include-unknown"
+            );
+        } else {
+            crate::command::display_output(&output)?;
+        }
         Ok(output)
     })
+}
+
+// Presentation only. Keep the original query for verification and never feed
+// --include-unknown to an installer: an unknown version is not proof of an upgrade.
+fn unknown_version_notice(output: &Output) -> Option<u32> {
+    if !output.status.success() || !output.stderr.is_empty() {
+        return None;
+    }
+    let mut lines = std::str::from_utf8(&output.stdout).ok()?.lines();
+    if lines.next()? != "No installed package found matching input criteria." {
+        return None;
+    }
+    let count = lines
+        .next()?
+        .strip_suffix(
+            " package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.",
+        )?
+        .parse::<u32>()
+        .ok()?;
+    (count > 0 && lines.next().is_none()).then_some(count)
 }
 
 #[derive(Deserialize)]
@@ -268,6 +319,12 @@ mod tests {
     }
 
     #[test]
+    fn elevation_splits_the_batch_by_installed_scope() {
+        assert_eq!(super::upgrade_scopes(true), &[Some("user"), Some("machine")]);
+        assert_eq!(super::upgrade_scopes(false), &[None]);
+    }
+
+    #[test]
     fn remaining_candidates_are_partial_even_when_the_query_exits_zero() {
         let output = output(
             0,
@@ -326,7 +383,14 @@ mod tests {
 
     #[test]
     fn dry_run_does_not_execute_the_verification_query() {
-        assert!(verify_with_run_type(RunType::Dry, Path::new("nonexistent-winget-verification-fixture.exe")).is_ok());
+        assert!(
+            verify_with_run_type(
+                RunType::Dry,
+                Path::new("nonexistent-winget-verification-fixture.exe"),
+                false
+            )
+            .is_ok()
+        );
         assert!(
             verify_exact_with_run_type(
                 RunType::Dry,
@@ -407,6 +471,18 @@ mod tests {
                 .downcast_ref::<TopgradeError>()
                 .is_some()
         );
+    }
+
+    #[test]
+    fn unknown_versions_are_only_summarized_for_clean_empty_queries() {
+        let notice = "No installed package found matching input criteria.\r\n2 package(s) have version numbers that cannot be determined. Use --include-unknown to see all results.\r\n";
+        assert_eq!(super::unknown_version_notice(&output(0, notice, "")), Some(2));
+        assert_eq!(super::unknown_version_notice(&output(5, notice, "")), None);
+        assert_eq!(super::unknown_version_notice(&output(0, notice, "warning")), None);
+        let extra = format!("{notice}Name Id Version Available\n--------------------------\n");
+        let pending = output(0, &extra, "");
+        assert_eq!(super::unknown_version_notice(&pending), None);
+        assert!(verify_query_output(&pending).is_err());
     }
 
     #[test]

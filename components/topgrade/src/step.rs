@@ -70,9 +70,12 @@ pub enum Step {
     Dotnet,
     DotnetDaily,
     DotnetupPreview,
+    DriverCheck,
     WindowsKritaNext,
+    WindowsKritaResources,
     WindowsPowerToysPreview,
     WindowsScoopRolling,
+    WindowsRake,
     WindowsNushellPlugins,
     WindowsOllamaModels,
     WindowsPythonPreview,
@@ -228,8 +231,10 @@ impl Step {
         matches!(
             self,
             Self::WindowsKritaNext
+                | Self::WindowsKritaResources
                 | Self::WindowsPowerToysPreview
                 | Self::WindowsScoopRolling
+                | Self::WindowsRake
                 | Self::WindowsNushellPlugins
                 | Self::WindowsOllamaModels
                 | Self::WindowsPythonPreview
@@ -405,8 +410,10 @@ impl Step {
                 runner.execute(*self, "DMS Plugins", || linux::run_dms_plugins(ctx))?
             }
             WindowsKritaNext
+            | WindowsKritaResources
             | WindowsPowerToysPreview
             | WindowsScoopRolling
+            | WindowsRake
             | WindowsNushellPlugins
             | WindowsOllamaModels
             | WindowsPythonPreview
@@ -418,6 +425,10 @@ impl Step {
                 })?
             }
             Dotnet => runner.execute(*self, ".NET", || generic::run_dotnet_upgrade(ctx))?,
+            DriverCheck => {
+                #[cfg(windows)]
+                runner.execute(*self, "DriverCheck", || windows::driver_check::run(ctx))?;
+            }
             DotnetDaily =>
             {
                 #[cfg(windows)]
@@ -897,6 +908,7 @@ pub(crate) fn default_steps() -> Vec<Step> {
         Chocolatey,
         Scoop,
         Winget,
+        DriverCheck,
         System,
         MicrosoftStore,
         Zerobrew,
@@ -1093,8 +1105,10 @@ pub(crate) fn default_steps() -> Vec<Step> {
         //  by falconf.
         Falconf,
         WindowsKritaNext,
+        WindowsKritaResources,
         WindowsPowerToysPreview,
         WindowsScoopRolling,
+        WindowsRake,
         WindowsNushellPlugins,
         WindowsOllamaModels,
         WindowsPythonPreview,

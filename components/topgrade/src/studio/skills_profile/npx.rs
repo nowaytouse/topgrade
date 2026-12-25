@@ -481,7 +481,14 @@ pub(super) fn run(home: &Path) -> Result<Option<crate::error::PartialStep>> {
     let report_path = work.path().canonicalize()?.join("deferred.json");
     command.env("DEVENV_STUDIO_SKILLS_REPORT", &report_path);
     let launcher = work.path().join("skills.mjs");
-    fs::write(&launcher, include_str!("skills-1.7.6.mjs"))?;
+    fs::write(
+        &launcher,
+        concat!(
+            include_str!("global-checkouts.mjs"),
+            "\n",
+            include_str!("skills-1.7.6.mjs")
+        ),
+    )?;
     let node = resolve_tool("node")?;
     let archive_root = directory(home, Path::new(".local/state/topgrade-skill-lock"), true)?;
     let archive = archive_lock(&archive_root, &original)?;
@@ -642,7 +649,7 @@ mod tests {
         out.set_read_timeout(Some(Duration::from_secs(5)))?;
         err.set_read_timeout(Some(Duration::from_secs(5)))?;
         let arg = resume.clone();
-        let worker = thread::spawn(move || {
+        let worker = std::thread::spawn(move || {
             capture_with(
                 crate::studio::command(Path::new("/bin/sh"))
                     .args([

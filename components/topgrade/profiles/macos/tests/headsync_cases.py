@@ -47,6 +47,11 @@ brew = r'''#!/usr/bin/python3
 import os, pathlib, signal, subprocess, sys
 args=sys.argv[1:]
 root=pathlib.Path(os.environ["TEST_ROOT"])
+if args[:2] == ["ruby", "-e"] and args[2].endswith(("CachePrune.run(ARGV, apply: true)", "KegPrune.run(ARGV, apply: true)")):
+ assert args[3] == "--" and os.environ["HOMEBREW_NO_INSTALL_CLEANUP"] == "1"
+ assert not (root/"state/brew-headsync/ggml-llama-upgrade-active.json").exists()
+ with (root/"events").open("a") as f: f.write("verified cleanup\n")
+ sys.exit(0)
 with (root/"events").open("a") as f: f.write("brew " + " ".join(args) + "\n")
 if args == ["--repo", "homebrew/core"]:
  print(root/"core")
@@ -116,6 +121,13 @@ elif args[:3] == ["fetch", "--formula", "--HEAD"]:
  assert (root/"var/homebrew/pinned/llvm").is_symlink()
  if os.environ.get("TEST_HEAD_FETCH_FAIL"): sys.exit(45)
  (root/"prefetched-heads").write_text("\n".join(args[3:]))
+elif args[:3] == ["fetch", "--formula", "--retry"]:
+ assert (root/"var/homebrew/pinned/llvm").is_symlink()
+ assert os.environ["HOMEBREW_DOWNLOAD_CONCURRENCY"] == "1"
+ assert args[3:] and all(name in os.environ.get("TEST_INSTALLED", "").splitlines() for name in args[3:])
+ assert all(not (root/"opt"/name.split("/")[-1]).resolve().name.startswith("HEAD-") for name in args[3:])
+ if any(name.startswith("vendor/") for name in args[3:]) and os.environ.get("TEST_TAP_FETCH_FAIL"): sys.exit(46)
+ if any("/" not in name or name.startswith("homebrew/core/") for name in args[3:]) and os.environ.get("TEST_CORE_FETCH_FAIL"): sys.exit(46)
 elif args[:1] == ["upgrade"]:
  if os.environ.get("HOMEBREW_NO_INSTALL_CLEANUP") != "1":
   print("missing cleanup protection", file=sys.stderr); sys.exit(31)
@@ -148,8 +160,8 @@ elif args[:1] == ["upgrade"]:
  if target == "llama.cpp": (root/"pair-installed").touch()
  if target == "bulk" and os.environ.get("TEST_HEADSYNC_NATIVE_CHILD"):
   if os.environ.get("TEST_ZSH_RACE"):
-   if "zsh" in args:
-    assert args[3:] == ["zsh"] and os.environ.get("HOMEBREW_MAKE_JOBS") == "1", "parallel zsh install targets raced"
+   if {"zsh", "miniupnpc"}.intersection(args):
+    assert len(args[3:]) == 1 and os.environ.get("HOMEBREW_MAKE_JOBS") == "1", "parallel install targets raced"
    else:
     assert os.environ.get("HOMEBREW_MAKE_JOBS") != "1", "unrelated formula was serialized"
   if args[-1] == "libgit2" and os.environ.get("TEST_CARGO_NEEDS_LIBGIT2"):
@@ -190,8 +202,9 @@ elif args[:1] == ["uses"]:
  if args[-1].split("/")[-1] == "jpeg-xl": print(os.environ.get("TEST_JXL_USERS", ""))
  elif args[-1] == "ggml": print(os.environ.get("TEST_GGML_USERS", ""))
  elif args[-1] == "llama.cpp": print(os.environ.get("TEST_LLAMA_USERS", ""))
+ elif args[-1].split("/")[-1] == "protobuf": print(os.environ.get("TEST_PROTOBUF_USERS", ""))
  else: print("topgrade\natuin")
-elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "repair", "pair-plan", "pair-repair", "pair-recover", "pair-upgrade", "pair-upgrade-recover"):
+elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "repair", "pair-plan", "pair-repair", "pair-recover", "pair-upgrade", "pair-upgrade-recover", "protobuf-repair", "protobuf-recover"):
  state = (root/"state/brew-headsync").resolve()
  assert pathlib.Path(args[1]).parent == state and pathlib.Path(args[1]).is_file()
  assert pathlib.Path(args[3]) == state
@@ -221,6 +234,11 @@ elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "rep
  elif args[2] == "pair-upgrade-recover":
   assert len(args) == 4
   (state/"ggml-llama-upgrade-active.json").unlink()
+ elif args[2] == "protobuf-recover":
+  assert len(args) == 4
+  (state/"protobuf-active.json").unlink()
+ elif args[2] == "protobuf-repair":
+  assert args[4:] == ["protobuf", "owner/tap/opencv"], args
  elif args[2] == "recover":
   assert len(args) == 4
   if os.environ.get("TEST_JXL_LEAVE_PENDING") != "1":
@@ -691,6 +709,26 @@ def rolling_z3_abi_boundary(f, fail=False):
     f.assert_restored()
 
 
+def protobuf_repair_order(f, failed=False):
+    f.state.mkdir(parents=True, exist_ok=True)
+    (f.state / "protobuf-active.json").write_text("{}")
+    result = f.run(TEST_INSTALLED="llvm\nprotobuf\nowner/tap/opencv",
+                   TEST_PROTOBUF_USERS="owner/tap/opencv", TEST_OUTDATED="protobuf",
+                   TEST_FAIL="bulk" if failed else "")
+    events = f.events()
+    assert " protobuf-recover " in events[0], events
+    assert not (f.state / "protobuf-active.json").exists(), events
+    [before, after] = [i for i, event in enumerate(events) if " protobuf-repair " in event]
+    upgrade = events.index("brew upgrade --formula --fetch-HEAD protobuf")
+    assert before < upgrade < after, events
+    assert (result.returncode != 0) == failed, result.stdout
+    if failed:
+        assert "injected upgrade failure" in result.stdout, result.stdout
+    else:
+        assert after < events.index("brew linkage --test"), events
+    f.assert_restored()
+
+
 def pair_consumer_repair_order(f):
     f.state.mkdir(parents=True, exist_ok=True)
     (f.state / "ggml-llama-active.json").write_text("{}")
@@ -945,15 +983,59 @@ def active_head_fetch_precedes_bulk_plan(f, fail=False):
     f.assert_restored()
 
 
+def tap_fetch_before_upgrade(f, fail=False):
+    for short, version in (("widget", "1.0"), ("custom", "HEAD-deadbee"), ("gh", "1.0")):
+        keg = f.root / "Cellar" / short / version
+        keg.mkdir(parents=True)
+        (f.root / "opt" / short).symlink_to(keg)
+    result = f.run(TEST_INSTALLED="llvm\nvendor/tools/widget\nvendor/tools/custom\ngh",
+                   TEST_OUTDATED="widget\ncustom\ngh", TEST_TAP_FETCH_FAIL="1" if fail else "",
+                   HOMEBREW_DOWNLOAD_CONCURRENCY="4")
+    events = f.events()
+    fetch = "brew fetch --formula --retry vendor/tools/widget"
+    assert events.count(fetch) == 1, result.stdout
+    plan = "brew upgrade --dry-run --formula --fetch-HEAD vendor/tools/widget vendor/tools/custom gh"
+    apply = plan.replace(" --dry-run", "")
+    if fail:
+        assert result.returncode and plan not in events and apply not in events, result.stdout
+    else:
+        assert result.returncode == 0 and events.index(fetch) < events.index(plan) < events.index(apply), result.stdout
+        assert events.count(apply) == 1
+        assert (f.root / "prefetched-heads").read_text() == "vendor/tools/custom"
+    assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
+    f.assert_restored()
+
+
+def core_fetch_before_upgrade(f, fail=False):
+    keg = f.root / "Cellar/protobuf/37.0"
+    keg.mkdir(parents=True)
+    (f.root / "opt/protobuf").symlink_to(keg)
+    result = f.run(TEST_INSTALLED="llvm\nprotobuf", TEST_OUTDATED="protobuf",
+                   TEST_CORE_FETCH_FAIL="1" if fail else "",
+                   HOMEBREW_DOWNLOAD_CONCURRENCY="4")
+    events = f.events()
+    fetch = "brew fetch --formula --retry protobuf"
+    plan = "brew upgrade --dry-run --formula --fetch-HEAD protobuf"
+    assert events.count(fetch) == 1, events
+    if fail:
+        assert result.returncode and plan not in events and plan.replace(" --dry-run", "") not in events, result.stdout
+    else:
+        assert result.returncode == 0 and events.index(fetch) < events.index(plan), result.stdout
+    f.assert_restored()
+
+
 def zsh_head_build_jobs(f, drift=False):
     (f.root / "Cellar/zsh/HEAD-deadbee").mkdir(parents=True)
     (f.root / "opt/zsh").symlink_to(f.root / "Cellar/zsh/HEAD-deadbee")
-    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh", TEST_OUTDATED="gh\nzsh", TEST_ZSH_RACE="1",
+    (f.root / "Cellar/miniupnpc/HEAD-deadbee").mkdir(parents=True)
+    (f.root / "opt/miniupnpc").symlink_to(f.root / "Cellar/miniupnpc/HEAD-deadbee")
+    result = f.run(TEST_INSTALLED="llvm\ngh\nzsh\nminiupnpc", TEST_OUTDATED="gh\nzsh\nminiupnpc", TEST_ZSH_RACE="1",
                    TEST_PLAN_DRIFT="1" if drift else "")
     assert (result.returncode != 0) == drift, result.stdout
     events = f.events()
     first = events.index("brew upgrade --formula --fetch-HEAD zsh")
     assert events.index("brew upgrade --dry-run --formula --fetch-HEAD zsh") < first
+    assert "brew upgrade --formula --fetch-HEAD miniupnpc" in events
     assert first < events.index("brew upgrade --dry-run --formula --fetch-HEAD gh")
     assert ("brew upgrade --formula --fetch-HEAD gh" in events) != drift, events
     assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
@@ -1439,6 +1521,8 @@ if native:
         ("unrecoverable Z3 ABI stops the next batch and restores the pin", lambda f: rolling_z3_abi_boundary(f, True)),
         ("broken linkage after a successful Homebrew command is a failure", broken_post_upgrade_linkage_fails),
         ("broken linkage with zero outdated formulae is still a failure", lambda f: broken_post_upgrade_linkage_fails(f, "")),
+        ("protobuf repair recovers before refresh and brackets ordinary upgrades", protobuf_repair_order),
+        ("protobuf repairs after partially failed bulk upgrade", lambda f: protobuf_repair_order(f, True)),
         ("pair repair recovers before refresh and brackets ordinary upgrades", pair_consumer_repair_order),
         ("pair repair failure recovers before reporting failure", pair_consumer_repair_failure_recovers),
         ("Whisper compatibility overlay is scoped and restored", whisper_compat_overlay_is_restored),
@@ -1453,7 +1537,11 @@ if native:
         ("an explicitly pinned libgit2 remains untouched when Cargo is broken", lambda f: cargo_linkage_before_llvm(f, True)),
         ("only active HEAD sources are fetched before the bulk plan", active_head_fetch_precedes_bulk_plan),
         ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
-        ("only Zsh HEAD uses a single make job in mixed formula upgrades", zsh_head_build_jobs),
+        ("prefetch third-party stable releases separately from active HEADs", tap_fetch_before_upgrade),
+        ("prefetch stable core bottles before formula mutations", core_fetch_before_upgrade),
+        ("failed core download prevents any formula writes", lambda f: core_fetch_before_upgrade(f, True)),
+        ("failed tap download prevents bulk writes", lambda f: tap_fetch_before_upgrade(f, True)),
+        ("Zsh and miniupnpc HEAD use single make jobs in mixed formula upgrades", zsh_head_build_jobs),
         ("an intervening write invalidates the second batch's dry-run", lambda f: zsh_head_build_jobs(f, True)),
         ("a successful upgrade must retain an exposed command", lambda f: lost_activation(f, "bin/tool")),
         ("an occupied public path is preserved across retries", lambda f: lost_activation(f, "bin/tool", foreign=True)),

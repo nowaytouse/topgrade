@@ -138,11 +138,26 @@ def llvm_confirm_head_revision(cache, revision, rolling:)
     raise "#{change}. Review the new revision first." unless rolling
 
     tip = llvm_upstream
-    raise "#{change}, official main is #{tip}." unless fetched == tip
     unless system(LLVM_GIT_ENV, git, "--no-replace-objects", "-C", cache.to_s, "merge-base", "--is-ancestor", revision, fetched)
-      raise "#{change}. Could not verify a fast-forward from the planned commit."
+      raise "#{change}, official main is #{tip}. Could not verify a fast-forward from the planned commit."
     end
-    puts "#{change}. Verified fast-forward to official main."
+    if fetched != tip
+      # A busy branch can advance from A to B to C during one fetch. Prove
+      # B belongs to the observed official C without moving the build checkout
+      # or asking Homebrew (whose downloader memoizes the commit) to refetch.
+      llvm_capture(git, "--no-replace-objects", "-C", cache.to_s, "fetch", "--no-tags",
+                   "--no-recurse-submodules", "--no-write-fetch-head", "--no-auto-maintenance",
+                   "--filter=blob:none", "--", LLVM_REMOTE, tip, env: LLVM_GIT_ENV)
+      unless system(LLVM_GIT_ENV, git, "--no-replace-objects", "-C", cache.to_s, "merge-base", "--is-ancestor", fetched, tip)
+        raise "#{change}, official main is #{tip}. Fetched commit is not its ancestor."
+      end
+      unless llvm_capture(git, "-C", cache.to_s, "rev-parse", "--verify", "HEAD", env: LLVM_GIT_ENV) == fetched
+        raise "LLVM source checkout changed during ancestry verification"
+      end
+      puts "#{change}. Verified snapshot is an ancestor of official main #{tip}; newer work is deferred."
+    else
+      puts "#{change}. Verified fast-forward to official main."
+    end
   end
   fetched
 end
@@ -443,8 +458,9 @@ def llvm_run(formula, snapshot, journal, rolling: false)
     prepared = llvm_prepare_head_cache(cache, version, rolling:) unless stable
     installer.fetch
     unless stable
-      # Allow only one verified advance across cache creation and Homebrew's fetch.
-      version = llvm_verify_head_candidate(formula, cache, prepared, rolling: rolling && prepared == version)
+      # The cache preparation and Homebrew fetch may each see newer commits.
+      # Each automatic advance must prove ancestry from the previous snapshot.
+      version = llvm_verify_head_candidate(formula, cache, prepared, rolling:)
       snapshot[:revision] = version
     end
     raise "LLVM candidate already exists at #{formula.prefix}; retaining it" if File.exist?(formula.prefix)

@@ -73,7 +73,23 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
     let dispatch = |args: &[&str]| dispatch(ctx, &script, args);
     dispatch(&["update"])?;
     crate::error::run_package_batch(
-        || dispatch(&["update", "*"]),
+        || {
+            if !ctx.run_type().dry() {
+                // A nightly URL can rotate before Versions catches up. Scoop aborts
+                // an entire wildcard run on the first invalid hash. Let independent
+                // applications finish first without rerunning a failed transaction.
+                let before = powershell
+                    .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
+                    .output_checked_utf8()?;
+                eprint!("{}", before.stderr);
+                if let Some(mut others) = before_nightly(&before.stdout)? {
+                    others.insert(0, "update".to_owned());
+                    dispatch(&others.iter().map(String::as_str).collect::<Vec<_>>())?;
+                    return dispatch(&["update", "neovim-nightly"]);
+                }
+            }
+            dispatch(&["update", "*"])
+        },
         || {
             if !ctx.run_type().dry() {
                 let status = powershell
@@ -122,6 +138,34 @@ struct PackageStatus {
     missing_dependencies: String,
 }
 
+fn before_nightly(json: &str) -> Result<Option<Vec<String>>> {
+    let rows: Vec<PackageStatus> = serde_json::from_str(json)?;
+    let mut pending = Vec::new();
+    let mut nightly = false;
+    for r in rows {
+        if r.failed
+            || r.removed
+            || !r.missing_dependencies.trim().is_empty()
+            || !r.name.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+            || !r
+                .name
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c))
+        {
+            return Ok(None);
+        }
+        if r.held || r.latest.is_empty() || r.installed == r.latest {
+            continue;
+        }
+        if r.name == "neovim-nightly" {
+            nightly = true
+        } else {
+            pending.push(r.name)
+        }
+    }
+    Ok((nightly && !pending.is_empty()).then_some(pending))
+}
+
 fn verify_status(json: &str) -> Result<()> {
     let rows: Vec<PackageStatus> = serde_json::from_str(json).wrap_err("Could not verify Scoop status JSON")?;
     let mut unresolved = Vec::new();
@@ -155,6 +199,14 @@ mod tests {
     use crate::execution_context::RunType;
     use crate::executor::ExecutorOutput;
 
+    #[test]
+    fn isolate_nightly_without_overriding_holds_or_passing_flags() {
+        let rows = serde_json::json!(["neovim-nightly", "uv", "held"]);
+        let status:Vec<_>=rows.as_array().unwrap().iter().map(|name|serde_json::json!({"name":name,"installed":"1","latest":"2","held":name=="held","failed":false,"removed":false,"missing_dependencies":""})).collect();
+        let text = serde_json::to_string(&status).unwrap();
+        assert_eq!(before_nightly(&text).unwrap().unwrap(), ["uv"]);
+        assert!(before_nightly(&text.replace("uv", "--skip")).unwrap().is_none());
+    }
     #[test]
     fn outdated_packages_after_zero_exit_are_incomplete() {
         let error = verify_status(

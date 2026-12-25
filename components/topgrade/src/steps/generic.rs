@@ -41,6 +41,9 @@ use crate::{
     terminal::print_warning,
 };
 
+mod cargo_output;
+#[cfg(any(windows, target_os = "macos"))]
+mod cursor_output;
 #[cfg(target_os = "macos")]
 mod cursor_update;
 
@@ -84,12 +87,17 @@ pub fn run_cargo_update(ctx: &ExecutionContext) -> Result<()> {
         return Err(SkipStep(message).into());
     };
 
-    ctx.execute(cargo_update)
+    let mut command = ctx.execute(cargo_update);
+    command
         .args(["install-update", "--all"])
         .arg_if(ctx.config().cargo_update_git(), "--git")
         .arg_if(ctx.config().cargo_update_quiet(), "--quiet")
-        .arg_if(ctx.config().cargo_update_locked(), "--locked")
-        .status_checked()?;
+        .arg_if(ctx.config().cargo_update_locked(), "--locked");
+    if ctx.config().cargo_update_git() && !ctx.config().cargo_update_quiet() {
+        cargo_output::run(&mut command)?;
+    } else {
+        command.status_checked()?;
+    }
 
     if ctx.config().cleanup() {
         let cargo_cache = require("cargo-cache")
@@ -866,12 +874,22 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
         .arg("--update-extensions");
     #[cfg(target_os = "macos")]
     if matches!(variant, VSCodeVariant::Cursor) {
-        cursor_update::run(&mut command, std::time::Duration::from_secs(360))
-            .inspect_err(|error| eprintln!("Cursor extensions: {error:#}"))?;
+        cursor_update::run(
+            &mut command,
+            std::time::Duration::from_secs(360),
+            ctx.config().verbose(),
+        )
+        .inspect_err(|error| eprintln!("Cursor extensions: {error:#}"))?;
     } else {
         command.status_checked()?;
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(windows)]
+    if matches!(variant, VSCodeVariant::Cursor) {
+        cursor_output::run(&mut command, ctx.config().verbose())?;
+    } else {
+        command.status_checked()?;
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
     command.status_checked()?;
 
     if !ctx.config().vscode_cleanup_obsolete_extensions() {
@@ -1518,6 +1536,14 @@ pub fn run_tldr(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("tldr");
 
+    #[cfg(target_os = "macos")]
+    if !ctx.run_type().dry() {
+        let cache = env::var_os("XDG_CACHE_HOME")
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+            .unwrap_or_else(|| HOME_DIR.join("Library/Caches"));
+        return crate::studio::tldr::update(&XDG_DIRS.config_dir(), &cache, || Ok(ctx.execute(&tldr)));
+    }
     ctx.execute(tldr).arg("--update").status_checked()
 }
 
@@ -1600,6 +1626,52 @@ pub fn run_myrepos_update(ctx: &ExecutionContext) -> Result<()> {
         .status_checked()
 }
 
+// A terminal can pass pwsh's built-in modules through an intermediate shell
+// (e.g. Nushell). Windows PowerShell then fails to import its own Utility module.
+#[cfg(windows)]
+fn filter_pwsh_modules(shell: &Path, inherited: &OsStr) -> Result<Option<OsString>> {
+    if !shell
+        .file_stem()
+        .is_some_and(|name| name.eq_ignore_ascii_case("powershell"))
+    {
+        return Ok(None);
+    }
+    let mut changed = false;
+    let paths: Vec<_> = env::split_paths(inherited)
+        .filter(|dir| {
+            let foreign = dir.is_absolute()
+                && dir.file_name().is_some_and(|name| name.eq_ignore_ascii_case("Modules"))
+                && dir.parent().is_some_and(|root| root.join("pwsh.exe").is_file());
+            changed |= foreign;
+            !foreign
+        })
+        .collect();
+    if changed {
+        Ok(Some(env::join_paths(paths)?))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(all(test, windows))]
+#[test]
+fn windows_shell_isolates_pwsh_runtime_without_losing_custom_modules() -> Result<()> {
+    let root = tempdir()?;
+    let foreign = root.path().join("preview").join("Modules");
+    fs::create_dir_all(&foreign)?;
+    fs::write(root.path().join("preview/pwsh.exe"), [])?;
+    let native = root.path().join("WindowsPowerShell/v1.0/Modules");
+    let custom = root.path().join("User Modules");
+    let old = env::join_paths([&custom, &foreign, &native])?;
+    let ps = Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\PowerShell.EXE");
+    let clean = env::join_paths([&custom, &native])?;
+    assert_eq!(filter_pwsh_modules(ps, &old)?, Some(clean.clone()));
+    assert_eq!(filter_pwsh_modules(ps, &clean)?, None);
+    assert_eq!(filter_pwsh_modules(Path::new("pwsh.exe"), &old)?, None);
+    assert_eq!(filter_pwsh_modules(ps, foreign.as_os_str())?, Some(OsString::new()));
+    Ok(())
+}
+
 pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> Result<()> {
     print_separator(name);
 
@@ -1609,8 +1681,10 @@ pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> 
     if let Some(id) = command.strip_prefix("@studio:") {
         #[cfg(target_os = "macos")]
         return crate::studio::run_native_profile(id, ctx.run_type());
-        #[cfg(not(target_os = "macos"))]
-        bail!("Studio native task {id} is available only on macOS");
+        #[cfg(windows)]
+        return crate::steps::os::windows::profile::automation::run(ctx, id);
+        #[cfg(not(any(windows, target_os = "macos")))]
+        bail!("Studio native task {id} is unavailable on this platform");
     }
 
     #[cfg(unix)]
@@ -1622,7 +1696,20 @@ pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> 
     #[cfg(not(unix))]
     let put_i = false;
 
-    ctx.execute(shell()?)
+    let shell = shell()?;
+    let mut child = ctx.execute(&shell);
+    #[cfg(windows)]
+    if let Some(paths) = env::var_os("PSModulePath")
+        && let Some(filtered) = filter_pwsh_modules(&shell, &paths)?
+    {
+        if filtered.is_empty() {
+            child.env_remove("PSModulePath");
+        } else {
+            child.env("PSModulePath", filtered);
+        }
+    }
+
+    child
         .arg_if(put_i, "-i")
         .env_if(ctx.config().yes(Step::CustomCommands), "TOPGRADE_YES", "1")
         .env_if(ctx.config().cleanup(), "TOPGRADE_CLEANUP", "1")
@@ -2930,8 +3017,14 @@ pub fn run_uv(ctx: &ExecutionContext) -> Result<()> {
         }
     };
 
-    // Update the installed tools
+    // Limit concurrent index requests on constrained connections. Respect explicit uv settings.
     ctx.execute(&uv_exec)
+        .env_if(
+            std::env::var_os("UV_CONCURRENT_DOWNLOADS").is_none(),
+            "UV_CONCURRENT_DOWNLOADS",
+            "4",
+        )
+        .env_if(std::env::var_os("UV_HTTP_TIMEOUT").is_none(), "UV_HTTP_TIMEOUT", "60")
         .args(["tool", "upgrade", "--all"])
         .status_checked()?;
 
@@ -2960,6 +3053,18 @@ pub fn run_zvm(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(zvm).arg("upgrade").status_checked()
 }
 
+fn bun_is_canary(revision: &str) -> Result<bool> {
+    let version = Version::parse(revision.trim()).wrap_err("Invalid bun --revision output")?;
+    Ok(version.pre.as_str().split('.').next() == Some("canary"))
+}
+
+fn verify_bun_channel(before: &str, after: &str) -> Result<()> {
+    if bun_is_canary(before)? != bun_is_canary(after)? {
+        bail!("Bun changed release channel during upgrade: {before} -> {after}");
+    }
+    Ok(())
+}
+
 pub fn run_bun(ctx: &ExecutionContext) -> Result<()> {
     let bun = require("bun")?;
 
@@ -2975,12 +3080,51 @@ pub fn run_bun(ctx: &ExecutionContext) -> Result<()> {
 
     // If `bun` is a descendant of `bun_install_env`, then Bun is installed
     // through the official script
-    if bun.is_descendant_of(&bun_install_env) {
-        print_separator("Bun");
+    if bun_install_env.as_os_str().is_empty() || !bun.starts_with(&bun_install_env) {
+        return Err(SkipStep("Not installed through the official script".to_string()).into());
+    }
+    print_separator("Bun");
+    let revision = || -> Result<String> {
+        let output = ctx.execute(&bun).always().arg("--revision").output_checked_utf8()?;
+        Ok(output.stdout.trim().to_owned())
+    };
+    let before = revision()?;
+    let mut upgrade = ctx.execute(&bun);
+    upgrade.arg("upgrade");
+    if bun_is_canary(&before)? {
+        upgrade.arg("--canary");
+    }
+    upgrade.status_checked()?;
+    if !ctx.run_type().dry() {
+        let after = revision()?;
+        verify_bun_channel(&before, &after)?;
+        println!("Bun: {after}");
+    }
+    Ok(())
+}
 
-        ctx.execute(bun).arg("upgrade").status_checked()
-    } else {
-        Err(SkipStep("Not installed through the official script".to_string()).into())
+#[cfg(test)]
+mod bun_tests {
+    use super::*;
+
+    #[test]
+    fn channel_is_determined_by_prerelease_not_build_metadata() -> Result<()> {
+        assert!(bun_is_canary("1.5.0-canary.1+abc1234\r\n")?);
+        assert!(!bun_is_canary("1.4.5+canary")?);
+        assert!(!bun_is_canary("1.4.5-canaryish")?);
+        assert!(bun_is_canary("unknown").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn channel_check_allows_new_commits_and_detects_channel_switches() -> Result<()> {
+        let preview = "1.5.0-canary.1+abc1234";
+        verify_bun_channel(preview, "1.5.0-canary.1+ffeedd0")?;
+        verify_bun_channel("1.4.4+abc1234", "1.4.5")?;
+        assert!(verify_bun_channel(preview, "1.4.5").is_err());
+        assert!(verify_bun_channel("1.4.5", preview).is_err());
+        assert!(verify_bun_channel(preview, "").is_err());
+        Ok(())
     }
 }
 
@@ -3340,7 +3484,7 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
         )
     })?;
     let marketplaces: HashSet<String> = marketplaces.into_iter().map(|m| m.name).collect();
-    claude_marketplace::refresh(ctx, &claude, &marketplaces)?;
+    let directory_skipped = claude_marketplace::refresh(ctx, &claude, &marketplaces)?;
 
     // The list was reported cut at 64 KiB when read from a pipe, so it goes through a file:
     // https://github.com/topgrade-rs/topgrade/pull/2062#issuecomment-4703754240
@@ -3396,7 +3540,14 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
     }
 
     if success {
-        Ok(())
+        if directory_skipped {
+            Err(
+                PartialStep("Claude plugins checked; Anthropic Directory (built in) could not be refreshed".into())
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
     } else {
         Err(crate::error::NoAutomaticRetry(
             "One or more Claude plugins failed to update after the marketplaces were refreshed".into(),

@@ -34,7 +34,7 @@ jobs:
 
       - name: Set up Homebrew
         id: set-up-homebrew
-        uses: Homebrew/actions/setup-homebrew@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
+        uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
           # brew bump resolves dependencies from Ruby formulae with the API disabled.
@@ -75,7 +75,7 @@ jobs:
 
       - name: Set up git
         id: git_setup
-        uses: Homebrew/actions/git-user-config@f8d4222eb633e65c2a0157383cf80861fc7fae7f # 2026.09.07.1
+        uses: Homebrew/actions/git-user-config@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
 
       - name: Check out the formulae under their installed tap name
         id: tap
@@ -85,6 +85,11 @@ jobs:
           brew tap nyamiiko/headfixes "https://github.com/${GITHUB_REPOSITORY}.git"
           tap_path="$(brew --repository nyamiiko/headfixes)"
           test "$(git -C "$tap_path" rev-parse HEAD)" = "$GITHUB_SHA"
+          for path in "$tap_path"/Formula/*.rb; do
+            git -C "$tap_path" ls-files --error-unmatch "Formula/${path##*/}" >/dev/null
+            name=${path##*/}
+            brew trust --formula "nyamiiko/headfixes/${name%.rb}"
+          done
           echo "path=$tap_path" >> "$GITHUB_OUTPUT"
 
       - name: Test autobump dispatch

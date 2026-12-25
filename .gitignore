@@ -9,3 +9,5 @@
 /recovery/
 /.local/
 .agents
+
+/.smart-build/

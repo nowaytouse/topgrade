@@ -262,15 +262,27 @@ class JpegXlTransaction
     file.file? && file.realpath.to_s.start_with?("#{jpeg}/")
   end
 
+  def source_build_formulae(formula)
+    [formula.full_name]
+  end
+
   def install_context(row)
     formula = resolve(row)
     options = row.fetch("source").last
     context = Homebrew::Reinstall.build_install_context(
-      formula, flags: options, build_from_source_formulae: [formula.full_name],
+      formula, flags: options, build_from_source_formulae: source_build_formulae(formula),
     )
     raise "Homebrew would drop build options for #{row.fetch('full')}" unless context.options.as_flags.sort == options
 
     context
+  end
+
+  def build_tools
+    BUILD_TOOLS
+  end
+
+  def allow_missing_build_tool?(_owner, dep, short)
+    dep.build? && build_tools.include?(short)
   end
 
   def dependency_write(owner, dep, target)
@@ -296,7 +308,7 @@ class JpegXlTransaction
       options |= Options.create(saved_options) if row.fetch("linked") || version == previous
       raise error unless (options & target.options).as_flags.sort == saved_options
     else
-      raise error unless dep.build? && tap == "homebrew/core" && BUILD_TOOLS.include?(short) &&
+      raise error unless tap == "homebrew/core" && allow_missing_build_tool?(owner, dep, short) &&
         !present?(rack(short)) && !present?(opt(short)) && !present?(linked(short)) &&
         (options & target.options).empty?
 
@@ -327,7 +339,7 @@ class JpegXlTransaction
       # A dependency's bottle receipt can add minimum version requirements of its own.
       dependency_installer = FormulaInstaller.new(
         target, options: Options.create(write.fetch("source").last),
-        build_from_source_formulae: [installer.formula.full_name],
+        build_from_source_formulae: source_build_formulae(installer.formula),
       )
       pending.concat(dependency_installer.compute_dependencies)
     end
@@ -357,7 +369,7 @@ class JpegXlTransaction
         rows << row.merge("replacement" => write.fetch("version"))
       else
         raise "Homebrew dependency disappeared while planning: #{short}" unless
-          BUILD_TOOLS.include?(short) && write.fetch("source") == ["homebrew/core", "stable", []] &&
+          build_tools.include?(short) && write.fetch("source") == ["homebrew/core", "stable", []] &&
           !present?(opt(short)) && !present?(linked(short))
 
         tools[short] = write.fetch("version")
@@ -679,7 +691,7 @@ class JpegXlTransaction
     end
     raise "Invalid #{transaction_name} journal package group" unless names.take(providers.size) == providers &&
       names.uniq == names && names.drop(providers.size).none? { |short| protected?(short) } &&
-      tools.is_a?(Hash) && (tools.keys - BUILD_TOOLS).empty? && tools.values.all? { |version| NAME.match?(version) } &&
+      tools.is_a?(Hash) && (tools.keys - build_tools).empty? && tools.values.all? { |version| NAME.match?(version) } &&
       (tools.keys & names).empty? && (touched - names).empty? && touched.uniq == touched &&
       [true, false].include?(@record.fetch("committed")) &&
       [true, false].include?(repair) && (provider_upgrades? || repair) &&
@@ -957,6 +969,73 @@ class GgmlLlamaRepair < JpegXlTransaction
   end
 end
 
+# Protobuf's dylib install names can change even when a consumer's HEAD SHA
+# does not. Keep the selected provider read-only, and rebuild only consumers
+# whose actual load commands no longer resolve to that provider.
+class ProtobufRepair < GgmlLlamaRepair
+  PROTOBUF_LIBRARY = /\Alib(?:protobuf(?:-lite)?|protoc|utf8_(?:validity|range))(?:\.[0-9]+)*\.dylib\z/
+
+  def transaction_name
+    "protobuf"
+  end
+
+  def linkage_group
+    "protobuf"
+  end
+
+  def providers
+    ["protobuf"]
+  end
+
+  def direct_links(keg)
+    dylib_links(keg).select do |link|
+      link.start_with?("#{opt('protobuf')}/", "#{rack('protobuf')}/") ||
+        (link.start_with?("@") && PROTOBUF_LIBRARY.match?(File.basename(link)))
+    end
+  end
+
+  def build_tools
+    super + %w[xmlto gnu-getopt]
+  end
+
+  def dependency_writes(owner, installer)
+    # Homebrew flattens a build tool's runtime dependencies into the plan,
+    # where gnu-getopt is no longer marked :build. Admit that one known,
+    # official dependency only when xmlto is genuinely a build tool in this
+    # OpenCV plan and its currently selected formula still declares it.
+    @xmlto_build_only = owner.fetch("name") == "opencv" &&
+      installer.compute_dependencies.any? do |dep|
+        dep.build? && name(dep.name) == "xmlto" && dep.to_formula.tap.to_s == "homebrew/core" &&
+          dep.to_formula.deps.any? { |child| name(child.name) == "gnu-getopt" && !child.build? }
+      end
+    super
+  end
+
+  def allow_missing_build_tool?(owner, dep, short)
+    return @xmlto_build_only == true && owner.fetch("name") == "opencv" if short == "gnu-getopt" && !dep.build?
+
+    super
+  end
+
+  def repair_protobuf(full, users)
+    %w[INT TERM HUP].each { |signal| Signal.trap(signal) { @signal ||= signal } }
+    provider_rows, active, broken = pair_group([full], users)
+    return if broken.empty?
+
+    puts "protobuf linkage repair: #{broken.map { |row| row.fetch('full') }.join(', ')}"
+    rows = provider_rows + broken
+    tools = plan_dependencies(rows, broken)
+    transact(rows, tools, repair: true) do
+      provider_rows.each { |row| verify_original(row) }
+      rebuild_consumers(dependency_order(broken), active)
+      reset_linkage_cache(rows)
+      verify_linkage(rows.map { |row| row.fetch("full") } + @record.fetch("touched_tools"))
+      provider_rows.each { |row| verify_original(row) }
+    end
+    puts "protobuf consumer linkage repaired and verified"
+  end
+end
+
 # The formula journal pins both builds. This journal separately protects the
 # installed provider kegs, which restoring formula source cannot roll back.
 class GgmlLlamaUpgrade < GgmlLlamaRepair
@@ -1172,6 +1251,18 @@ if $PROGRAM_NAME == __FILE__
 
     pair = GgmlLlamaUpgrade.new(state)
     mode == "pair-upgrade" ? pair.upgrade_pair(full) : pair.recover
+    exit
+  end
+  if mode == "protobuf-repair"
+    ProtobufRepair.new(state).repair_protobuf(full, users)
+    exit
+  elsif mode == "protobuf-recover"
+    raise "Unexpected protobuf recovery arguments" unless full.nil? && users.empty?
+
+    ProtobufRepair.new(state).recover
+    exit
+  elsif mode == "protobuf-install"
+    ProtobufRepair.new(state).run_install(full, users.fetch(0))
     exit
   end
   if %w[jpeg-xl-install ggml-llama-install].include?(mode)

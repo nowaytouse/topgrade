@@ -43,22 +43,22 @@ impl View {
         windows_updates::commands(package)
     }
 
+    pub(super) fn has_inventory(&self) -> bool {
+        self.inventory.is_some()
+    }
+
     pub(super) fn show(&mut self, ui: &mut egui::Ui, busy: bool) -> bool {
-        ui.heading(tx("Windows 已安装软件", "Installed Windows software"));
-        ui.label(tx(
-            "清单来自 WinGet 导出，覆盖它能匹配到来源的软件。版本可能缺失，清单不包含可用更新状态。",
-            "The WinGet export covers software it can match to a source. Versions may be missing, and the inventory does not report update availability.",
-        ));
-        let refresh = primary(
+        let refresh = presentation::inventory_intro(
             ui,
-            if self.inventory.is_some() {
-                tx("刷新清单", "Refresh inventory")
-            } else {
-                tx("读取 WinGet 清单", "Read WinGet inventory")
-            },
-            !busy,
-        )
-        .clicked();
+            "WinGet",
+            tx(
+                "查看 WinGet 能识别的软件、来源和已安装版本。部分软件缺少版本信息，可用更新需单独检查。",
+                "Browse packages and sources recognized by WinGet. Some installed versions may be missing. Available updates are checked separately.",
+            ),
+            tx("读取 WinGet 清单", "Read WinGet inventory"),
+            self.has_inventory(),
+            busy,
+        );
         if let Some(error) = &self.error {
             ui.colored_label(palette().danger, error);
             if self.inventory.is_some() {
@@ -77,12 +77,14 @@ impl View {
             "WinGet exported {} packages",
             inventory.packages.len()
         ));
-        let changed = ui
-            .add(egui::TextEdit::singleline(&mut self.query).hint_text(tx(
+        let changed = presentation::inventory_search(
+            ui,
+            &mut self.query,
+            tx(
                 "搜索包 ID、来源或版本",
                 "Search package ID, source, or version",
-            )))
-            .changed();
+            ),
+        );
         if changed {
             self.selected = None;
         }

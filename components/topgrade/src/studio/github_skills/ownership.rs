@@ -345,6 +345,7 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
     let mut seen = BTreeSet::new();
     let mut selected = Vec::new();
     let mut delegated = Delegated::default();
+    let mut stale_cursor = Vec::new();
     for row in rows {
         let name = row
             .path
@@ -399,11 +400,15 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
         if row.path == canonical && registered && name_matches(&row.path, name)? {
             delegated.npx += 1;
         } else if row.path == canonical && CURSOR_NAMES.contains(&name) {
-            ensure!(
-                cursor_equivalent(&home.join(".cursor/skills-cursor").join(name), &row.path, name)?,
-                "Cursor native skill mirror is not verified: {}",
-                row.path.display()
-            );
+            let native = home.join(".cursor/skills-cursor").join(name);
+            if !cursor_equivalent(&native, &row.path, name)? {
+                ensure!(
+                    !lock.has_entry(name) && name_matches(&native, name)? && name_matches(&row.path, name)?,
+                    "Cursor native skill mirror ownership is not verified: {}",
+                    row.path.display()
+                );
+                stale_cursor.push(name.to_owned());
+            }
             delegated.cursor += 1;
         } else if (name == "rex" && reviewed_local_rex(home, &row.path, &row.scope, REVIEWED_REX_SHA)?)
             || reviewed_local(home, &row.path, &row.scope, name)?
@@ -415,6 +420,19 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
                 row.path.display()
             );
         }
+    }
+    // Validate the complete inventory before changing any stale mirror. The
+    // Cursor owner, not GH, performs the existing transactional reconciliation.
+    super::super::skills_profile::cursor::repair_before_github(home, &stale_cursor)?;
+    for name in &stale_cursor {
+        ensure!(
+            cursor_equivalent(
+                &home.join(".cursor/skills-cursor").join(name),
+                &home.join(".agents/skills").join(name),
+                name
+            )?,
+            "Cursor native skill mirror is not verified after reconciliation: {name}"
+        );
     }
     Ok((selected, delegated))
 }

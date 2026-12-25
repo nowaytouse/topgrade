@@ -517,7 +517,9 @@ pub(in crate::studio) fn krita_next() -> Result<()> {
         "Krita Next: UNVERIFIED — installed application does not match its trusted receipt"
     );
     if installed.team.is_some() {
-        signature(&app, None)?;
+        signature(&app, None).wrap_err(crate::error::NoAutomaticRetry(
+            "Installed Krita failed signature verification. Inspect the reported resources before updating.".into(),
+        ))?;
     }
     let scratch = tempfile::tempdir()?;
     let release = source::release(scratch.path())?;

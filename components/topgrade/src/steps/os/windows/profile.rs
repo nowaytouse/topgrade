@@ -10,10 +10,13 @@ use std::{
     path::{Path, PathBuf},
 };
 
+pub(crate) mod automation;
 mod creative;
+mod krita;
 mod legacy;
 mod ollama;
 mod python;
+mod rake;
 mod scoop;
 
 const LOG: &str = r"设备维护与记录\软件更新日志";
@@ -22,10 +25,12 @@ const FRONTIER: &str = r"设备维护与记录\前沿生态改进-20261115";
 pub(crate) fn name(step: Step) -> &'static str {
     match step {
         Step::WindowsKritaNext => "Krita Next",
+        Step::WindowsKritaResources => "Krita Plugins and Brushes",
         Step::WindowsPowerToysPreview => "PowerToys preview",
         Step::WindowsPythonPreview => "Python preview (uv)",
         Step::WindowsPythonLauncher => "Python launcher registrations",
         Step::WindowsScoopRolling => "Scoop rolling runtimes",
+        Step::WindowsRake => "Ruby tools (Rake)",
         Step::WindowsNushellPlugins => "Nushell bundled plugins",
         Step::WindowsOllamaModels => "Local Ollama models",
         _ => unreachable!(),
@@ -43,7 +48,9 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     let dir = env_path("LOCALAPPDATA")?.join("Topgrade/locks");
     fs::create_dir_all(&dir)?;
     // Python preview verifies the same registration as the launcher step.
-    let lock_name = if step == Step::WindowsPythonPreview {
+    let lock_name = if step == Step::WindowsKritaResources {
+        Step::WindowsKritaNext
+    } else if step == Step::WindowsPythonPreview {
         Step::WindowsPythonLauncher
     } else {
         step
@@ -57,6 +64,7 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     lock.try_lock()
         .wrap_err("Another Windows profile operation is active")?;
     let (outcome, receipt) = match step {
+        Step::WindowsKritaResources => (krita::run(check), Path::new(LOG).join("KritaResources-latest.json")),
         Step::WindowsKritaNext => (
             creative::krita(mode, check),
             Path::new(LOG).join("KritaNext-latest.json"),
@@ -77,6 +85,7 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
             scoop::rolling(ctx, check),
             Path::new(LOG).join("ScoopRolling-latest.json"),
         ),
+        Step::WindowsRake => (rake::update(mode, check), Path::new(LOG).join("Rake-latest.json")),
         Step::WindowsNushellPlugins => (
             scoop::plugins(mode, check),
             Path::new(LOG).join("NushellPlugins-latest.json"),
@@ -94,9 +103,13 @@ pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     let mut report = report;
     report["check_only"] = json!(check);
     report["checked"] = json!(chrono::Utc::now().to_rfc3339());
-    report["success"] = json!(outcome.is_ok());
+    let partial = report["status"] == "Partial";
+    report["success"] = json!(outcome.is_ok() && !partial);
     write_report(&desktop()?.join(receipt), &report)?;
     outcome?;
+    if partial {
+        return Err(crate::error::PartialStep(field(&report, "reason")?.to_owned()).into());
+    }
     println!("{}", field(&report, "status")?);
     Ok(())
 }

@@ -264,6 +264,69 @@ fn rejected_lock_schema_and_post_update_clobber_are_failures() {
 }
 
 #[test]
+fn stale_cursor_mirror_is_reconciled_before_github_remote_preflight() {
+    let mut fixture = Fixture::new(OLD);
+    let shared = fixture.home.join(".agents/skills/autopilot");
+    let native = fixture.home.join(".cursor/skills-cursor/autopilot");
+    skill(&shared, "autopilot", None);
+    skill(&native, "autopilot", None);
+    fs::write(
+        native.join("SKILL.md"),
+        b"---\nname: autopilot\n---\nUpdated native fixture\n",
+    )
+    .unwrap();
+    fs::write(shared.join("settings.local.json"), b"local fixture").unwrap();
+    fixture.rows.push(row(&shared, "autopilot", ""));
+    let lock = fixture.lock(&json!({"version":3,"skills":{}}));
+    let baseline = fs::read(&lock).unwrap();
+    let result = update(&fixture.home, &mut |args| {
+        if args.first() != Some(&"skill") {
+            assert_eq!(
+                fs::read(shared.join("SKILL.md")).unwrap(),
+                fs::read(native.join("SKILL.md")).unwrap()
+            );
+            assert_eq!(fs::read(shared.join("settings.local.json")).unwrap(), b"local fixture");
+        }
+        if args.starts_with(&["skill", "update"]) {
+            assert_eq!(args.last(), Some(&"demo"));
+            return Ok(output("All skills are up to date.\n".into(), 0));
+        }
+        fake_read(args, &fixture.rows, OLD)
+    })
+    .unwrap();
+    assert_eq!(result.cursor, 1);
+    assert_eq!(result.updated, 0);
+    assert_eq!(fs::read(lock).unwrap(), baseline);
+}
+
+#[test]
+fn stale_cursor_mirror_is_untouched_when_other_inventory_entry_is_invalid() {
+    let mut fixture = Fixture::new(OLD);
+    let shared = fixture.home.join(".agents/skills/autopilot");
+    let native = fixture.home.join(".cursor/skills-cursor/autopilot");
+    let unexpected = fixture.home.join(".agents/skills/unknown-owner");
+    skill(&shared, "autopilot", None);
+    skill(&native, "autopilot", None);
+    skill(&unexpected, "unknown-owner", None);
+    fs::write(
+        native.join("SKILL.md"),
+        b"---\nname: autopilot\n---\nUpdated native fixture\n",
+    )
+    .unwrap();
+    let before = fs::read(shared.join("SKILL.md")).unwrap();
+    fixture
+        .rows
+        .extend([row(&shared, "autopilot", ""), row(&unexpected, "unknown-owner", "")]);
+    let error = update(&fixture.home, &mut |args| {
+        assert!(args.starts_with(&["skill", "list"]));
+        fake_read(args, &fixture.rows, OLD)
+    })
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("No verified updater owns"));
+    assert_eq!(fs::read(shared.join("SKILL.md")).unwrap(), before);
+}
+
+#[test]
 fn local_ownership_drift_stops_before_network_or_update() {
     let mut fixture = Fixture::new(OLD);
     let shared = fixture.home.join(".agents/skills/automate");

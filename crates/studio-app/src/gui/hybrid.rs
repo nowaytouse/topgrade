@@ -811,8 +811,7 @@ mod tests {
         app.hybrid.path = "relative.json".into();
         app.start_migration_analysis();
         assert!(app.worker.is_none() && app.hybrid.error.is_some());
-        app.hybrid.path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../examples/winget-export.json")
+        app.hybrid.path = std::fs::canonicalize("../../examples/winget-export.json")?
             .display()
             .to_string();
         app.deployment_selected
@@ -1048,7 +1047,7 @@ mod tests {
                             .nodes,
                     );
                 }
-                for title in [t("取消任务"), tx("? 使用帮助", "? How to use")] {
+                for title in [t("取消任务"), tx("使用帮助", "How to use")] {
                     let bounds = nodes
                         .values()
                         .find(|node| node.label() == Some(title))

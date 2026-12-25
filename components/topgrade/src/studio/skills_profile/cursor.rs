@@ -428,7 +428,45 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
     Ok(())
 }
 
+fn sync_lock(home: &Path) -> Result<SkillLock> {
+    use std::os::unix::fs::OpenOptionsExt as _;
+    let root = directory(home, Path::new(".local/state/topgrade-cursor-skills"), true)?;
+    let path = root.join("sync.lock");
+    let file = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
+        .open(&path)?;
+    super::super::check_file(&file, &path, true, 0)?;
+    SkillLock::acquire(file).wrap_err("Another Cursor skill sync is running")
+}
+
+pub(in crate::studio) fn repair_before_github(home: &Path, names: &[String]) -> Result<()> {
+    if names.is_empty() {
+        return Ok(());
+    }
+    ensure!(
+        names.iter().all(|name| CURSOR_NAMES.contains(&name.as_str())),
+        "Unknown Cursor skill owner"
+    );
+    let _guard = sync_lock(home)?;
+    let native = directory(home, Path::new(NATIVE), false)?;
+    let shared = directory(home, Path::new(SHARED), false)?;
+    let report = report_dir(home, ".local/state/topgrade-cursor-skills")?;
+    let backup = directory(&report, Path::new("backups"), true)?;
+    for name in names {
+        let status = mirror(&native, &shared, name, &backup)
+            .wrap_err_with(|| format!("Cursor mirror preflight failed for {name}"))?;
+        println!("Cursor preflight {status}: {name}");
+    }
+    Ok(())
+}
+
 pub(super) fn run(home: &Path) -> Result<()> {
+    let _guard = sync_lock(home)?;
     let native = directory(home, Path::new(NATIVE), false)?;
     let shared = directory(home, Path::new(SHARED), false)?;
     let report = report_dir(home, ".local/state/topgrade-cursor-skills")?;
@@ -473,6 +511,21 @@ pub(super) fn run(home: &Path) -> Result<()> {
     );
     audit(home, &native, &shared)?;
     ensure!(!failed, "At least one Cursor skill did not synchronize");
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn github_preflight_and_coverage_share_cursor_sync_lock() -> Result<()> {
+    let fixture = tempfile::tempdir()?;
+    let home = fixture.path().canonicalize()?;
+    let guard = sync_lock(&home)?;
+    let error = repair_before_github(&home, &["autopilot".to_owned()]).unwrap_err();
+    assert!(format!("{error:#}").contains("Another Cursor skill sync is running"));
+    let error = run(&home).unwrap_err();
+    assert!(format!("{error:#}").contains("Another Cursor skill sync is running"));
+    drop(guard);
+    let _next = sync_lock(&home)?;
     Ok(())
 }
 

@@ -40,7 +40,8 @@ impl Managed {
         };
         Ok(Self {
             mode,
-            uv: scoop.join("apps/uv/current/uv.exe"),
+            // Use the same manager as the uv step. A second Scoop copy can lag its catalog.
+            uv: crate::utils::which("uv")?.unwrap_or_else(|| scoop.join("apps/uv/current/uv.exe")),
             exe: dir("UV_PYTHON_BIN_DIR", "persist/uv/python/shims")?.join("python.exe"),
             root: dir("UV_PYTHON_INSTALL_DIR", "persist/uv/python/versions")?,
         })
@@ -118,8 +119,22 @@ pub(super) fn launcher(mode: RunType, check: bool) -> Result<Value> {
     }
     Ok(json!({"status":"Healthy","runtime":runtime,"legacy":legacy}))
 }
+fn preview_rank(version: &str) -> Option<(u32, u32, u8, u32)> {
+    let re = Regex::new(r"^3\.(\d+)\.(\d+)(a|b|rc)(\d+)$").ok()?;
+    let c = re.captures(version)?;
+    Some((
+        c[1].parse().ok()?,
+        c[2].parse().ok()?,
+        match &c[3] {
+            "a" => 0,
+            "b" => 1,
+            _ => 2,
+        },
+        c[4].parse().ok()?,
+    ))
+}
+
 fn select(list: &Value) -> Result<&Value> {
-    let pattern = Regex::new(r"^3\.(\d+)\.(\d+)(a|b|rc)(\d+)$")?;
     let mut best = None;
     for item in list.as_array().ok_or_else(|| eyre!("Invalid uv download catalog"))? {
         if item["implementation"] != "cpython"
@@ -129,19 +144,9 @@ fn select(list: &Value) -> Result<&Value> {
         {
             continue;
         }
-        let Some(c) = pattern.captures(field(item, "version")?) else {
+        let Some(rank) = preview_rank(field(item, "version")?) else {
             continue;
         };
-        let rank = (
-            c[1].parse::<u32>()?,
-            c[2].parse::<u32>()?,
-            match &c[3] {
-                "a" => 0,
-                "b" => 1,
-                _ => 2,
-            },
-            c[4].parse::<u32>()?,
-        );
         if best.is_none_or(|(prior, _)| rank > prior) {
             best = Some((rank, item));
         }
@@ -171,13 +176,22 @@ pub(super) fn preview(mode: RunType, check: bool) -> Result<Value> {
     let selected = select(&catalog)?;
     let version = field(selected, "version")?;
     let previous = if m.exe.try_exists()? { Some(m.runtime()?) } else { None };
+    if let Some(installed) = previous.as_ref().and_then(|v| v["version"].as_str())
+        && preview_rank(installed) > preview_rank(version)
+    {
+        let registration = launcher(mode, true)?;
+        println!("{manager}: retained verified CPython {installed} (catalog lists {version})");
+        return Ok(
+            json!({"status":"AheadOfCatalog","manager":manager,"selected_version":installed,"catalog_version":version,"runtime":previous,"launcher":registration}),
+        );
+    }
     let pending = previous.as_ref().is_none_or(|v| v["version"] != version);
     if check && pending {
         return Ok(
             json!({"status":"UpdateAvailable","selected_version":version,"previous":previous,"manager":manager}),
         );
     }
-    if !check {
+    if !check && (pending || !m.registered(version)?) {
         m.install(version)?;
     }
     let runtime = m.runtime()?;
@@ -195,6 +209,12 @@ pub(super) fn preview(mode: RunType, check: bool) -> Result<Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn older_catalog_must_not_downgrade_a_newer_preview() {
+        assert!(preview_rank("3.16.0a3") > preview_rank("3.16.0a2"));
+        assert!(preview_rank("3.16.0b1") > preview_rank("3.16.0a10"));
+        assert!(preview_rank("3.16.0rc1") < preview_rank("3.17.0a1"));
+    }
     #[test]
     fn selection_orders_prereleases_and_rejects_untrusted_owner() {
         let item = |v: &str| json!({"version":v,"implementation":"cpython","os":"windows","arch":"x86_64","variant":"default","url":"https://github.com/astral-sh/python-build-standalone/releases/download/build/python.tar.gz"});
