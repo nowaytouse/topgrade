@@ -87,6 +87,7 @@ fn preview_transfer(
     mut attempt: impl FnMut(bool) -> Result<(ExitStatus, String, String)>,
 ) -> Result<String> {
     let mut fallback = false;
+    let mut fallback_retried = false;
     let mut retries = 0;
     loop {
         ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
@@ -103,7 +104,15 @@ fn preview_transfer(
         ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
         let transient = (code == Some(28) && bytes == Some("0"))
             || (code.is_none() && matches!(http, "408" | "429" | "500" | "502" | "503" | "504"));
-        if !fallback && transient && retries < 2 && status.code().is_some() {
+        let early_transport_failure = http == "000"
+            && bytes == Some("0")
+            && status.code().is_some()
+            && matches!(code, Some(35 | 52 | 55 | 56 | 92));
+        // A protocol fallback can hit the same temporary handshake failure.
+        // Permit one delayed retry on the same verified HTTPS route, only before
+        // any data arrived; never retry certificate errors or partial transfers.
+        let retry_fallback = fallback && early_transport_failure && !fallback_retried;
+        if ((!fallback && transient && retries < 2) || retry_fallback) && status.code().is_some() {
             let delay = retry_delay(&report, retries);
             if let Some(next) = Instant::now().checked_add(delay).filter(|t| *t < retry_until) {
                 while let Some(left) = next.checked_duration_since(Instant::now()) {
@@ -111,7 +120,14 @@ fn preview_transfer(
                     std::thread::sleep(left.min(Duration::from_millis(100)));
                 }
                 if Instant::now() < retry_until {
-                    retries += 1;
+                    if retry_fallback {
+                        fallback_retried = true;
+                        eprintln!(
+                            "Preview: {host} HTTP/1.1 connection failed before receiving data; retrying once after backoff"
+                        );
+                    } else {
+                        retries += 1;
+                    }
                     continue;
                 }
             }
@@ -176,6 +192,55 @@ fn preview_retries_a_masked_handshake_failure_only_once_across_redirects() -> Re
     .unwrap_err();
     assert_eq!(error.to_string(), "Preview TLS handshake failed at cdn.test (curl 35)");
     Ok(())
+}
+
+#[test]
+fn preview_retries_one_persisting_early_handshake_after_http1_fallback() -> Result<()> {
+    use std::os::unix::process::ExitStatusExt;
+    let mut attempts = Vec::new();
+    let mut available = true;
+    let report = preview_transfer(
+        "example.test",
+        &mut available,
+        Instant::now() + Duration::from_secs(5),
+        |fallback| {
+            attempts.push(fallback);
+            Ok(if attempts.len() < 3 {
+                (
+                    ExitStatus::from_raw(35 << 8),
+                    "000\n0\n\n\n".into(),
+                    "curl: (35) TLS handshake error".into(),
+                )
+            } else {
+                (ExitStatus::from_raw(0), "200\n5\n\n\n".into(), String::new())
+            })
+        },
+    )?;
+    assert_eq!(attempts, [false, true, true]);
+    assert!(report.starts_with("200\n5\n"));
+    assert!(!available);
+    Ok(())
+}
+
+#[test]
+fn preview_fallback_retry_is_bounded_and_never_retries_certificate_errors() {
+    use std::os::unix::process::ExitStatusExt;
+    for (fallback_code, expected_attempts) in [(35, 3), (60, 2)] {
+        let mut calls = 0;
+        let mut available = true;
+        let result = preview_transfer(
+            "example.test",
+            &mut available,
+            Instant::now() + Duration::from_secs(5),
+            |fallback| {
+                calls += 1;
+                let code = if fallback { fallback_code } else { 35 };
+                Ok((ExitStatus::from_raw(code << 8), "000\n0\n\n\n".into(), String::new()))
+            },
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, expected_attempts);
+    }
 }
 
 #[test]
@@ -295,7 +360,7 @@ fn download_to(
         let retry_until = start + Duration::from_secs(retry_window(max_time));
         let host = url.split('/').nth(2).unwrap_or_default();
         let report = preview_transfer(host, &mut retry_available, retry_until, |fallback| {
-            if fallback {
+            if fallback && !curl.get_args().any(|arg| arg == "--http1.1") {
                 curl.arg("--http1.1");
             }
             let remaining = deadline

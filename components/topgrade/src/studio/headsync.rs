@@ -29,6 +29,7 @@ mod journal;
 mod llvm_pin;
 #[cfg(test)]
 mod tests;
+mod zvbi;
 
 const LLAMA_REMOTE: &str = "https://github.com/ggml-org/llama.cpp.git";
 const REF: &str = "refs/heads/master";
@@ -44,6 +45,7 @@ const MEDIA_FORMULAE: &[&str] = &[
     "exiftool",
 ];
 const JPEG_JOURNAL: &str = "jpeg-xl-active.json";
+const PROTOBUF_JOURNAL: &str = "protobuf-active.json";
 const PAIR_JOURNAL: &str = "ggml-llama-active.json";
 const PAIR_UPGRADE_JOURNAL: &str = "ggml-llama-upgrade-active.json";
 static DEFERRED_SIGNAL: AtomicI32 = AtomicI32::new(0);
@@ -161,7 +163,11 @@ impl Headsync {
             llvm_pin::recover(&brew_prefix)?;
             self.abi_transaction("pair-upgrade-recover", PAIR_UPGRADE_JOURNAL, &[])?;
         }
-        for (journal, mode) in [(PAIR_JOURNAL, "pair-recover"), (JPEG_JOURNAL, "recover")] {
+        for (journal, mode) in [
+            (PAIR_JOURNAL, "pair-recover"),
+            (JPEG_JOURNAL, "recover"),
+            (PROTOBUF_JOURNAL, "protobuf-recover"),
+        ] {
             if self.abi_pending(journal)? {
                 self.abi_transaction(mode, journal, &[])?;
             }
@@ -235,7 +241,9 @@ impl Headsync {
         let mut candidates = Vec::new();
         for formula in installed {
             let name = basename(formula);
-            if (managed_formula(name) && !PAIR.contains(&name)) || (self.rolling_z3_for_llvm && name == "z3") {
+            if (managed_formula(name) && !PAIR.contains(&name) && name != "zvbi")
+                || (self.rolling_z3_for_llvm && name == "z3")
+            {
                 continue;
             }
             let rack = prefix.join("Cellar").join(name);
@@ -313,6 +321,7 @@ impl Headsync {
                 let recovery = match journal {
                     PAIR_UPGRADE_JOURNAL => "pair-upgrade-recover",
                     PAIR_JOURNAL => "pair-recover",
+                    PROTOBUF_JOURNAL => "protobuf-recover",
                     _ => "recover",
                 };
                 self.abi_transaction(recovery, journal, &[])
@@ -389,6 +398,13 @@ impl Headsync {
         has_compatibility_llvm: bool,
         catalogs: CatalogRefresh,
     ) -> Result<Vec<String>> {
+        // HEAD revision equality does not establish that its linked provider
+        // still exports the dylib names the binary was built against.
+        self.repair_protobuf_consumers(installed)?;
+        // Normalize the active provider before any managed consumer can be
+        // rebuilt. Install an outdated zvbi separately, never in the same
+        // batch as FFmpeg: Homebrew otherwise starts configure immediately.
+        self.prepare_zvbi(installed, pins)?;
         if has_compatibility_llvm {
             // Brewed Cargo loads libgit2 during LLVM verification. Update its consumer bottle
             // before another formula can replace llhttp with an ABI the old bottle cannot load.
@@ -512,6 +528,60 @@ impl Headsync {
             }
         }
         Ok(incomplete)
+    }
+
+    fn prepare_zvbi(&self, installed: &[String], pins: &[String]) -> Result<()> {
+        let mut providers = installed.iter().filter(|formula| basename(formula) == "zvbi");
+        let Some(provider) = providers.next() else {
+            return Ok(());
+        };
+        ensure!(
+            providers.next().is_none() && matches!(provider.as_str(), "zvbi" | "homebrew/core/zvbi"),
+            "Ambiguous or unsupported installed zvbi formula identity"
+        );
+        let prefix = command_path(self.brew(&["--prefix"]))?;
+        self.repair_zvbi(&prefix)?;
+        if pins.iter().any(|pin| basename(pin) == "zvbi") {
+            println!("Skipping pinned zvbi upgrade");
+            return Ok(());
+        }
+        let pending = self.outdated(&[provider])?;
+        if pending.is_empty() {
+            return Ok(());
+        }
+        println!("Updating zvbi separately before dependent formulae");
+        self.prefetch_formulae(&prefix, &pending)?;
+        self.apply_formula_batch(
+            &prefix,
+            &[provider],
+            &[
+                ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
+                ("HOMEBREW_NO_AUTOREMOVE", "1"),
+            ],
+            || {},
+        )?;
+        self.repair_zvbi(&prefix)?;
+        ensure!(
+            self.outdated(&[provider])?.is_empty(),
+            "zvbi remains outdated after its managed upgrade"
+        );
+        Ok(())
+    }
+
+    fn repair_zvbi(&self, prefix: &Path) -> Result<()> {
+        let changed = zvbi::repair(prefix, &self.state)?;
+        let pkg_config = prefix.join("bin/pkg-config");
+        // Recheck even after a previous successful atomic replacement. An
+        // interrupted run must not skip verification on the next invocation.
+        if !pkg_config.is_file() && !changed {
+            return Ok(()); // a build without pkg-config will check its own dependency
+        }
+        let mut cmd = self.command(pkg_config);
+        cmd.args(["--libs", "zvbi-0.2"])
+            .env("PKG_CONFIG_LIBDIR", prefix.join("opt/zvbi/lib/pkgconfig"))
+            .env_remove("PKG_CONFIG_PATH")
+            .env_remove("PKG_CONFIG_SYSROOT_DIR");
+        zvbi::verify_flags(&command_text(cmd)?, changed)
     }
 
     fn restore_z3_runtime(&self, prefix: &Path) -> Result<()> {
@@ -911,6 +981,9 @@ impl Headsync {
             }
         }
         let repair_consumers = || {
+            // Check even after a partially successful brew invocation and
+            // when the outdated scan contains no consumer needing an update.
+            self.repair_protobuf_consumers(installed)?;
             if !outdated.is_empty() {
                 self.repair_pair_consumers(txn)?;
             }
@@ -963,6 +1036,24 @@ impl Headsync {
             println!("{status} {formula}");
         }
         Ok(residual)
+    }
+
+    fn repair_protobuf_consumers(&self, installed: &[String]) -> Result<()> {
+        let mut providers = installed.iter().filter(|formula| basename(formula) == "protobuf");
+        let Some(provider) = providers.next() else {
+            return Ok(());
+        };
+        ensure!(
+            providers.next().is_none() && matches!(provider.as_str(), "protobuf" | "homebrew/core/protobuf"),
+            "Ambiguous or unsupported installed protobuf formula identity"
+        );
+        let mut group = self.abi_consumers(provider)?;
+        if group.is_empty() {
+            return Ok(());
+        }
+        group.insert(0, provider.clone());
+        self.abi_transaction("protobuf-repair", PROTOBUF_JOURNAL, &group)
+            .wrap_err("protobuf consumer linkage repair failed")
     }
 
     fn repair_pair_consumers(&self, txn: &journal::Journal) -> Result<()> {
@@ -1101,6 +1192,7 @@ impl Headsync {
         // cached checkout. Plan in a fresh Brew process after fetching the selected HEADs.
         let mut heads = Vec::new();
         let mut tap_releases = Vec::new();
+        let mut core_releases = Vec::new();
         for formula in outdated {
             match fs::read_link(prefix.join("opt").join(basename(formula))) {
                 Ok(target)
@@ -1114,7 +1206,7 @@ impl Headsync {
                 Ok(_) if formula.contains('/') && !formula.starts_with("homebrew/core/") => {
                     tap_releases.push(formula.as_str());
                 }
-                Ok(_) => {}
+                Ok(_) => core_releases.push(formula.as_str()),
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
                 Err(error) => return Err(error).wrap_err_with(|| format!("Inspect active Homebrew keg for {formula}")),
             }
@@ -1133,6 +1225,18 @@ impl Headsync {
                     .args(&tap_releases),
             )
             .wrap_err("Prefetch third-party releases before formula upgrades")?;
+        }
+        // A transient GHCR TLS failure during a mixed install otherwise
+        // leaves a partially committed set of providers and consumers.
+        // Retry only downloads, with one worker, before any keg is touched.
+        if !core_releases.is_empty() {
+            interrupted()?;
+            status(
+                self.brew(&["fetch", "--formula", "--retry"])
+                    .env("HOMEBREW_DOWNLOAD_CONCURRENCY", "1")
+                    .args(&core_releases),
+            )
+            .wrap_err("Prefetch Homebrew core releases before formula upgrades")?;
         }
         Ok(heads)
     }
@@ -1303,12 +1407,15 @@ impl Headsync {
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
-        let allowed = if outdated.iter().any(|f| matches!(*f, "z3" | "homebrew/core/z3")) {
-            &["z3"][..]
-        } else {
-            &[]
-        };
-        check_managed_plan(&plan, allowed, self.rolling_z3_for_llvm)
+        let allowed: Vec<_> = ["z3", "zvbi"]
+            .into_iter()
+            .filter(|&name| {
+                outdated
+                    .iter()
+                    .any(|&f| f == name || f.strip_prefix("homebrew/core/") == Some(name))
+            })
+            .collect();
+        check_managed_plan(&plan, &allowed, self.rolling_z3_for_llvm)
     }
 
     fn verify_no_missing_dependencies(&self) -> Result<()> {
@@ -1442,7 +1549,7 @@ fn managed_formula(name: &str) -> bool {
     name.eq_ignore_ascii_case("llvm")
         || name.starts_with("llvm@")
         || PAIR.contains(&name)
-        || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl")
+        || matches!(name, "llvm-head" | "topgrade" | "jpeg-xl" | "zvbi")
 }
 
 fn check_managed_plan(plan: &str, allowed: &[&str], rolling_z3_for_llvm: bool) -> Result<()> {
@@ -1465,6 +1572,7 @@ fn plans_respect_the_owner_of_implicit_dependencies() {
         "example/tools/llvm-head",
         "jpeg-xl",
         "z3",
+        "zvbi",
         "topgrade",
         "ggml",
         "llama.cpp",
@@ -1480,6 +1588,8 @@ fn plans_respect_the_owner_of_implicit_dependencies() {
         .is_ok()
     );
     assert!(check_managed_plan("third/tap/ggml", &PAIR, true).is_err());
+    assert!(check_managed_plan("homebrew/core/zvbi 0.2.46 -> 0.2.47", &["zvbi"], true).is_ok());
+    assert!(check_managed_plan("third/tap/zvbi", &["zvbi"], true).is_err());
     assert!(check_managed_plan("llama.cpp-tools --with-ggml jpeg-xl-helper", &[], true).is_ok());
 }
 

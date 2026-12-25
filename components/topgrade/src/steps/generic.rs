@@ -3484,7 +3484,7 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
         )
     })?;
     let marketplaces: HashSet<String> = marketplaces.into_iter().map(|m| m.name).collect();
-    claude_marketplace::refresh(ctx, &claude, &marketplaces)?;
+    let directory_skipped = claude_marketplace::refresh(ctx, &claude, &marketplaces)?;
 
     // The list was reported cut at 64 KiB when read from a pipe, so it goes through a file:
     // https://github.com/topgrade-rs/topgrade/pull/2062#issuecomment-4703754240
@@ -3540,7 +3540,14 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
     }
 
     if success {
-        Ok(())
+        if directory_skipped {
+            Err(
+                PartialStep("Claude plugins checked; Anthropic Directory (built in) could not be refreshed".into())
+                    .into(),
+            )
+        } else {
+            Ok(())
+        }
     } else {
         Err(crate::error::NoAutomaticRetry(
             "One or more Claude plugins failed to update after the marketplaces were refreshed".into(),

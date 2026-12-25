@@ -124,8 +124,10 @@ elif args[:3] == ["fetch", "--formula", "--HEAD"]:
 elif args[:3] == ["fetch", "--formula", "--retry"]:
  assert (root/"var/homebrew/pinned/llvm").is_symlink()
  assert os.environ["HOMEBREW_DOWNLOAD_CONCURRENCY"] == "1"
- assert args[3:] == ["vendor/tools/widget"]
- if os.environ.get("TEST_TAP_FETCH_FAIL"): sys.exit(46)
+ assert args[3:] and all(name in os.environ.get("TEST_INSTALLED", "").splitlines() for name in args[3:])
+ assert all(not (root/"opt"/name.split("/")[-1]).resolve().name.startswith("HEAD-") for name in args[3:])
+ if any(name.startswith("vendor/") for name in args[3:]) and os.environ.get("TEST_TAP_FETCH_FAIL"): sys.exit(46)
+ if any("/" not in name or name.startswith("homebrew/core/") for name in args[3:]) and os.environ.get("TEST_CORE_FETCH_FAIL"): sys.exit(46)
 elif args[:1] == ["upgrade"]:
  if os.environ.get("HOMEBREW_NO_INSTALL_CLEANUP") != "1":
   print("missing cleanup protection", file=sys.stderr); sys.exit(31)
@@ -200,8 +202,9 @@ elif args[:1] == ["uses"]:
  if args[-1].split("/")[-1] == "jpeg-xl": print(os.environ.get("TEST_JXL_USERS", ""))
  elif args[-1] == "ggml": print(os.environ.get("TEST_GGML_USERS", ""))
  elif args[-1] == "llama.cpp": print(os.environ.get("TEST_LLAMA_USERS", ""))
+ elif args[-1].split("/")[-1] == "protobuf": print(os.environ.get("TEST_PROTOBUF_USERS", ""))
  else: print("topgrade\natuin")
-elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "repair", "pair-plan", "pair-repair", "pair-recover", "pair-upgrade", "pair-upgrade-recover"):
+elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "repair", "pair-plan", "pair-repair", "pair-recover", "pair-upgrade", "pair-upgrade-recover", "protobuf-repair", "protobuf-recover"):
  state = (root/"state/brew-headsync").resolve()
  assert pathlib.Path(args[1]).parent == state and pathlib.Path(args[1]).is_file()
  assert pathlib.Path(args[3]) == state
@@ -231,6 +234,11 @@ elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "rep
  elif args[2] == "pair-upgrade-recover":
   assert len(args) == 4
   (state/"ggml-llama-upgrade-active.json").unlink()
+ elif args[2] == "protobuf-recover":
+  assert len(args) == 4
+  (state/"protobuf-active.json").unlink()
+ elif args[2] == "protobuf-repair":
+  assert args[4:] == ["protobuf", "owner/tap/opencv"], args
  elif args[2] == "recover":
   assert len(args) == 4
   if os.environ.get("TEST_JXL_LEAVE_PENDING") != "1":
@@ -701,6 +709,26 @@ def rolling_z3_abi_boundary(f, fail=False):
     f.assert_restored()
 
 
+def protobuf_repair_order(f, failed=False):
+    f.state.mkdir(parents=True, exist_ok=True)
+    (f.state / "protobuf-active.json").write_text("{}")
+    result = f.run(TEST_INSTALLED="llvm\nprotobuf\nowner/tap/opencv",
+                   TEST_PROTOBUF_USERS="owner/tap/opencv", TEST_OUTDATED="protobuf",
+                   TEST_FAIL="bulk" if failed else "")
+    events = f.events()
+    assert " protobuf-recover " in events[0], events
+    assert not (f.state / "protobuf-active.json").exists(), events
+    [before, after] = [i for i, event in enumerate(events) if " protobuf-repair " in event]
+    upgrade = events.index("brew upgrade --formula --fetch-HEAD protobuf")
+    assert before < upgrade < after, events
+    assert (result.returncode != 0) == failed, result.stdout
+    if failed:
+        assert "injected upgrade failure" in result.stdout, result.stdout
+    else:
+        assert after < events.index("brew linkage --test"), events
+    f.assert_restored()
+
+
 def pair_consumer_repair_order(f):
     f.state.mkdir(parents=True, exist_ok=True)
     (f.state / "ggml-llama-active.json").write_text("{}")
@@ -975,6 +1003,24 @@ def tap_fetch_before_upgrade(f, fail=False):
         assert events.count(apply) == 1
         assert (f.root / "prefetched-heads").read_text() == "vendor/tools/custom"
     assert (f.root / "var/homebrew/pinned/llvm").is_symlink()
+    f.assert_restored()
+
+
+def core_fetch_before_upgrade(f, fail=False):
+    keg = f.root / "Cellar/protobuf/37.0"
+    keg.mkdir(parents=True)
+    (f.root / "opt/protobuf").symlink_to(keg)
+    result = f.run(TEST_INSTALLED="llvm\nprotobuf", TEST_OUTDATED="protobuf",
+                   TEST_CORE_FETCH_FAIL="1" if fail else "",
+                   HOMEBREW_DOWNLOAD_CONCURRENCY="4")
+    events = f.events()
+    fetch = "brew fetch --formula --retry protobuf"
+    plan = "brew upgrade --dry-run --formula --fetch-HEAD protobuf"
+    assert events.count(fetch) == 1, events
+    if fail:
+        assert result.returncode and plan not in events and plan.replace(" --dry-run", "") not in events, result.stdout
+    else:
+        assert result.returncode == 0 and events.index(fetch) < events.index(plan), result.stdout
     f.assert_restored()
 
 
@@ -1475,6 +1521,8 @@ if native:
         ("unrecoverable Z3 ABI stops the next batch and restores the pin", lambda f: rolling_z3_abi_boundary(f, True)),
         ("broken linkage after a successful Homebrew command is a failure", broken_post_upgrade_linkage_fails),
         ("broken linkage with zero outdated formulae is still a failure", lambda f: broken_post_upgrade_linkage_fails(f, "")),
+        ("protobuf repair recovers before refresh and brackets ordinary upgrades", protobuf_repair_order),
+        ("protobuf repairs after partially failed bulk upgrade", lambda f: protobuf_repair_order(f, True)),
         ("pair repair recovers before refresh and brackets ordinary upgrades", pair_consumer_repair_order),
         ("pair repair failure recovers before reporting failure", pair_consumer_repair_failure_recovers),
         ("Whisper compatibility overlay is scoped and restored", whisper_compat_overlay_is_restored),
@@ -1490,6 +1538,8 @@ if native:
         ("only active HEAD sources are fetched before the bulk plan", active_head_fetch_precedes_bulk_plan),
         ("failed HEAD fetch stops before the ordinary package plan or writes", lambda f: active_head_fetch_precedes_bulk_plan(f, True)),
         ("prefetch third-party stable releases separately from active HEADs", tap_fetch_before_upgrade),
+        ("prefetch stable core bottles before formula mutations", core_fetch_before_upgrade),
+        ("failed core download prevents any formula writes", lambda f: core_fetch_before_upgrade(f, True)),
         ("failed tap download prevents bulk writes", lambda f: tap_fetch_before_upgrade(f, True)),
         ("Zsh and miniupnpc HEAD use single make jobs in mixed formula upgrades", zsh_head_build_jobs),
         ("an intervening write invalidates the second batch's dry-run", lambda f: zsh_head_build_jobs(f, True)),

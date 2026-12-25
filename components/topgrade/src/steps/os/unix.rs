@@ -411,6 +411,22 @@ pub fn run_brew_formula(ctx: &ExecutionContext, variant: BrewVariant) -> Result<
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+fn brew_cask_batch(update: impl FnOnce() -> Result<()>, cleanup: impl FnOnce() -> Result<()>) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // A Cask upgrade can move or remove an application before failing. In
+        // particular, a missing installed artifact is not a transient download
+        // error. Never replay the batch or force-reinstall an app automatically.
+        crate::error::run_package_batch(update, cleanup)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        update()?;
+        cleanup()
+    }
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn run_brew_cask(ctx: &ExecutionContext, variant: BrewVariant) -> Result<()> {
     let brew = Brew::new(variant)?;
 
@@ -495,13 +511,15 @@ pub fn run_brew_cask(ctx: &ExecutionContext, variant: BrewVariant) -> Result<()>
     {
         upgrade.env("HOMEBREW_NO_AUTO_UPDATE", "1");
     }
-    upgrade.args(&brew_args).status_checked()?;
-
-    if ctx.config().cleanup() {
-        brew.execute(ctx)?.arg("cleanup").status_checked()?;
-    }
-
-    Ok(())
+    brew_cask_batch(
+        || upgrade.args(&brew_args).status_checked(),
+        || {
+            if ctx.config().cleanup() {
+                brew.execute(ctx)?.arg("cleanup").status_checked()?;
+            }
+            Ok(())
+        },
+    )
 }
 
 pub fn run_zerobrew(ctx: &ExecutionContext) -> Result<()> {
@@ -1211,6 +1229,30 @@ pub fn run_install_release(ctx: &ExecutionContext) -> Result<()> {
 mod tests {
     use super::*;
     use std::process::{Command, Stdio};
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cask_missing_application_does_not_retry_mutating_batch_or_run_cleanup() {
+        let failure = brew_cask_batch(
+            || {
+                Err(eyre!(
+                    "It seems the App source '/Applications/Example.app' is not there."
+                ))
+            },
+            || panic!("Cask cleanup must not run after a failed upgrade"),
+        )
+        .unwrap_err();
+        assert!(failure.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
+        assert!(format!("{failure:#}").contains("Example.app"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn cask_cleanup_failure_does_not_replay_successful_installation() {
+        let failure = brew_cask_batch(|| Ok(()), || Err(eyre!("cleanup failed"))).unwrap_err();
+        assert!(failure.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
+        assert!(format!("{failure:#}").contains("cleanup failed"));
+    }
 
     #[test]
     #[expect(clippy::disallowed_methods, reason = "runs a real bash outside any ExecutionContext")]

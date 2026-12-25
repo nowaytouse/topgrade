@@ -603,3 +603,75 @@ with_fixture(:success) do |_, state|
   check(!repaired.present?(state/"ggml-llama-active.json"), "Successful pair repair left a pending journal")
 end
 puts "ggml/llama.cpp consumer repair fixtures passed"
+
+# A rolling provider can change its library ID without the HEAD consumer changing
+# revision. Exercise the same-version consumer rebuild and rollback journal.
+class ProtobufFixture < ProtobufRepair
+  def preflight(_row) = {}
+  def dependency_order(consumers) = consumers
+  def dylib_links(keg) = (keg/"links").file? ? (keg/"links").readlines.map(&:chomp) : []
+  def run_command(*args)
+    case args.first
+    when "/usr/bin/ditto" then FileUtils.cp_r(args[1], args[2], preserve: true)
+    when "/bin/sync" then nil
+    else raise "Unexpected fixture command: #{args.inspect}"
+    end
+  end
+  def reset_linkage_cache(_rows); end
+  def verify_linkage(formulae)
+    raise "Synthetic verification failure" if @fail
+    check(formulae.include?("opencv"), "Missing consumer in post-repair verification")
+  end
+  def install(short, links: [])
+    path = rack(short)/"1.0"
+    FileUtils.mkdir_p(path/"lib")
+    (path/"INSTALL_RECEIPT.json").write(JSON.generate("source" => { "tap" => "homebrew/core", "spec" => "stable" }, "used_options" => []))
+    (path/"links").write(links.join("\n"))
+    Keg.new(path).link unless linked(short).symlink?
+    path
+  end
+  def brew(action, row)
+    raise "Unexpected rebuild request" unless action == "reinstall" && row.fetch("full") == "opencv"
+    mark(row)
+    install("opencv", links: [opt("protobuf")/"lib/libprotobuf.37.1.0.dylib", opt("protobuf")/"lib/libutf8_validity.37.1.0.dylib"])
+  end
+  def fail_verification! = @fail = true
+end
+
+with_fixture(:success) do |_, state|
+  tx = ProtobufFixture.new(state)
+  provider = tx.install("protobuf")
+  %w[libprotobuf libutf8_validity].each { |lib| (provider/"lib/#{lib}.37.1.0.dylib").write("fixture") }
+  consumer = tx.install("opencv", links: [tx.opt("protobuf")/"lib/libprotobuf.37.0.0.dylib", tx.opt("protobuf")/"lib/libutf8_validity.37.0.0.dylib"])
+  unrelated = tx.install("other", links: ["/usr/lib/libSystem.B.dylib"])
+  before = tx.manifest(consumer)
+  untouched = tx.manifest(unrelated)
+  tx.fail_verification!
+  begin
+    tx.repair_protobuf("protobuf", %w[opencv other])
+    raise "Post-repair verification should fail"
+  rescue RuntimeError => error
+    check(error.message == "Synthetic verification failure", error.message)
+  end
+  check(tx.manifest(consumer) == before, "Broken protobuf consumer was not restored on failed verification")
+  check(!tx.present?(state/"protobuf-active.json"), "Rollback left a pending protobuf journal")
+  tx = ProtobufFixture.new(state)
+  2.times { tx.repair_protobuf("protobuf", %w[opencv other]) }
+  check(tx.direct_links(consumer).length == 2 && tx.direct_links(consumer).all? { |link| File.file?(link) }, "Protobuf consumer remains broken")
+  check(tx.manifest(unrelated) == untouched, "Unrelated formula was modified")
+  check(!tx.present?(state/"protobuf-active.json"), "Successful protobuf repair left a pending journal")
+end
+puts "Protobuf consumer repair fixtures passed"
+
+with_fixture(:success) do |_, state|
+  tx = ProtobufRepair.new(state)
+  formula = Struct.new(:full_name).new("owner/tap/opencv")
+  check(tx.source_build_formulae(formula) == ["owner/tap/opencv"], "Build tool must not silently fall back to source")
+  check(JpegXlTransaction.new(state).source_build_formulae(formula) == ["owner/tap/opencv"], "Changed unrelated build scope")
+  runtime = Struct.new(:build?).new(false)
+  build = Struct.new(:build?).new(true)
+  check(!tx.allow_missing_build_tool?({"name" => "opencv"}, runtime, "gnu-getopt"), "Unproven runtime dependency admitted")
+  check(tx.allow_missing_build_tool?({"name" => "opencv"}, build, "xmlto"), "Known build tool rejected")
+  check(!tx.allow_missing_build_tool?({"name" => "opencv"}, build, "arbitrary"), "Unexpected build tool admitted")
+end
+puts "Protobuf build-tool scope fixtures passed"

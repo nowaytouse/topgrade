@@ -159,3 +159,39 @@ fn legacy_fixture_parity() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn protobuf_repair_is_scoped_to_the_installed_provider_and_consumer_names() -> color_eyre::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir()?;
+    let sync = Headsync {
+        brew: root.path().join("brew"),
+        state: root.path().to_owned(),
+        git_config_index: None,
+        rolling_z3_for_llvm: false,
+    };
+    fs::write(
+        &sync.brew,
+        r#"#!/bin/sh
+set -eu
+if [ "$1" = uses ]; then
+    [ "$7" = protobuf ] || [ "$7" = homebrew/core/protobuf ]
+    printf '%s\n' 'owner/tap/opencv' 'onnx'
+elif [ "$1" = ruby ]; then
+    printf '%s\n' "$@" > "$(dirname "$0")/repair-args"
+else
+    exit 2
+fi
+"#,
+    )?;
+    fs::set_permissions(&sync.brew, fs::Permissions::from_mode(0o755))?;
+    sync.repair_protobuf_consumers(&["opencv".into()])?;
+    assert!(!root.path().join("repair-args").exists());
+    assert!(sync.repair_protobuf_consumers(&["third/tap/protobuf".into()]).is_err());
+    sync.repair_protobuf_consumers(&["protobuf".into(), "owner/tap/opencv".into(), "onnx".into()])?;
+    let args = fs::read_to_string(root.path().join("repair-args"))?;
+    let args: Vec<_> = args.lines().collect();
+    assert_eq!(args[2], "protobuf-repair");
+    assert_eq!(&args[4..], ["protobuf", "owner/tap/opencv", "onnx"]);
+    Ok(())
+}
