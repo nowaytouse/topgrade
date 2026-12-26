@@ -40,7 +40,7 @@ mod skills_profile;
 mod sqlite;
 mod strict_json;
 mod terminal_profile;
-pub(crate) use terminal_profile::run_mas;
+pub(crate) use terminal_profile::{run_mas, run_verified_mas};
 #[cfg(test)]
 mod tests;
 pub(crate) mod tldr;

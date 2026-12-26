@@ -45,7 +45,7 @@ pub fn run_mas(ctx: &ExecutionContext) -> Result<()> {
     let mas = require("mas")?;
     print_separator(t!("Mac App Store"));
 
-    crate::studio::run_mas(&mas, ctx.run_type())
+    crate::studio::run_mas(&mas, ctx.run_type(), ctx.config().krita_updates())
 }
 
 pub fn run_microsoft_office(ctx: &ExecutionContext) -> Result<()> {

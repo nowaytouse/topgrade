@@ -88,7 +88,7 @@
     {
       "source": "bin/topgrade-mas-verified",
       "destination": ".local/bin/topgrade-mas-verified",
-      "sha256": "beb5396383fcde06c471b586a64a5df9ab8c22dfa01dd2716aaafbcae0bc1761",
+      "sha256": "6c657e7f43a09610e266090d9770ef5c6b82a19528aa2af455eb245a5231133a",
       "mode": 448,
       "adoptSha256": "03dacdf56ab4adaa8c5fbf2cf9901df7bf8158b9ff697628f835f6aac3ca654c"
     },

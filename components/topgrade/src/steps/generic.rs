@@ -1682,6 +1682,15 @@ pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> 
     if command == "@studio:gcloud_verified" {
         return run_gcloud_components_update(ctx);
     }
+    #[cfg(target_os = "macos")]
+    // Older managed profiles called the pre-freeze helper directly. Only recognize
+    // the shipped binding here, leaving arbitrary shell commands to the user.
+    if matches!(
+        command.trim(),
+        "@studio:mas_verified" | "$HOME/.local/bin/topgrade-mas-verified"
+    ) {
+        return crate::studio::run_verified_mas(ctx.run_type(), ctx.config().krita_updates());
+    }
     if let Some(id) = command.strip_prefix("@studio:") {
         #[cfg(target_os = "macos")]
         return crate::studio::run_native_profile(id, ctx.run_type());

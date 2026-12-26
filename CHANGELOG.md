@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- macOS 的内置和受管 Mac App Store 步骤在首次精确查询前排除被冻结的 Krita。无法安全筛选的旧客户端默认暂缓升级。其他候选继续按 ID 核验。
+
 ## 0.11.0 — 2026-12-26
 
 - Topgrade 默认冻结 Krita Next 和 Windows 插件、笔刷自动更新。已有 profile、重命名的命令和单独选择步骤均遵守冻结。若要恢复已选步骤，显式设置 `[misc]` 下的 `krita_updates = true`。Windows 只读检查仍可单独运行。

@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -10,6 +11,7 @@ from pathlib import Path
 from typing import Any, Optional, Set
 
 MAS = Path("/opt/homebrew/bin/mas")
+KRITA_ADAM_ID = 1594607976  # https://apps.apple.com/app/id1594607976
 
 
 class MasGateError(Exception):
@@ -72,11 +74,20 @@ def query(args: list[str], label: str, allowed_ids: Optional[Set[int]] = None) -
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--enable-krita-updates", action="store_true", help="Include Krita for this run only")
+    args = parser.parse_args()
     try:
         candidates = query(["outdated", "--inaccurate", "--json"], "inaccurate MAS query")
         if not candidates:
             print("MAS: current (inaccurate catalog found no candidates)")
             return 0
+        # Accurate lookup can initiate a download. Never pass an empty selection to mas.
+        if not args.enable_krita_updates and KRITA_ADAM_ID in candidates:
+            print("MAS: Krita updates frozen (use --enable-krita-updates for this run)")
+            candidates.remove(KRITA_ADAM_ID)
+            if not candidates:
+                return 0
 
         candidate_args = [str(app_id) for app_id in candidates]
         candidate_set = set(candidates)
