@@ -1675,6 +1675,10 @@ fn windows_shell_isolates_pwsh_runtime_without_losing_custom_modules() -> Result
 pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> Result<()> {
     print_separator(name);
 
+    if !ctx.config().krita_updates() && crate::krita_policy::managed_command(command) {
+        return Err(SkipStep(crate::krita_policy::FROZEN.to_owned()).into());
+    }
+
     if command == "@studio:gcloud_verified" {
         return run_gcloud_components_update(ctx);
     }

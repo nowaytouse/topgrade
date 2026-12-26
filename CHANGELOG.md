@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 0.11.0 — 2026-12-26
+
+- Topgrade 默认冻结 Krita Next 和 Windows 插件、笔刷自动更新。已有 profile、重命名的命令和单独选择步骤均遵守冻结。若要恢复已选步骤，显式设置 `[misc]` 下的 `krita_updates = true`。Windows 只读检查仍可单独运行。
+- Homebrew Cask、Scoop 与 Chocolatey 保护已知 Krita 包并保留原有排除项。WinGet 发现 Krita 待升级时暂缓无法排除单个应用的批次，报告部分完成，不更改用户固定设置。
+- 桌面打包使用 Smart Build 0.12.1 的固定提交。保留旧命令、存储目录与 bundle identity，组件版本单独维护。
+
 - macOS GitHub CLI Skills 在网络检查前先校验完整技能所有权清单，对确认由 Cursor 管理但落后的原生镜像进行事务同步并再次核验；保留本地配置和旧树，拒绝不明来源或不安全的镜像。Cursor 同步与 Coverage Gate 共享互斥锁。
 
 - macOS Homebrew Cask 安装或清理失败时保留原始诊断，阻止自动重放可能已改变应用状态的整个升级批次；不会擅自强制重装缺失应用。

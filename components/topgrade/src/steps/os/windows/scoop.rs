@@ -71,6 +71,8 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
     print_separator("Scoop");
 
     let dispatch = |args: &[&str]| dispatch(ctx, &script, args);
+    let frozen = !ctx.config().krita_updates();
+    let protected = std::cell::Cell::new(false);
     dispatch(&["update"])?;
     crate::error::run_package_batch(
         || {
@@ -82,11 +84,24 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
                     .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
                     .output_checked_utf8()?;
                 eprint!("{}", before.stderr);
-                if let Some(mut others) = before_nightly(&before.stdout)? {
-                    others.insert(0, "update".to_owned());
-                    dispatch(&others.iter().map(String::as_str).collect::<Vec<_>>())?;
-                    return dispatch(&["update", "neovim-nightly"]);
+                if let Some(plan) = update_plan(&before.stdout, frozen)? {
+                    protected.set(plan.protected);
+                    if plan.protected {
+                        println!("{}", crate::krita_policy::FROZEN);
+                    }
+                    if !plan.others.is_empty() {
+                        let mut args = vec!["update"];
+                        args.extend(plan.others.iter().map(String::as_str));
+                        dispatch(&args)?;
+                    }
+                    if plan.nightly {
+                        dispatch(&["update", "neovim-nightly"])?;
+                    }
+                    return Ok(());
                 }
+            } else if frozen {
+                println!("Would query Scoop status and exclude frozen Krita packages");
+                return Ok(());
             }
             dispatch(&["update", "*"])
         },
@@ -96,7 +111,10 @@ pub(super) fn run(ctx: &ExecutionContext) -> Result<()> {
                     .build_command(ctx, &literal_command(STATUS, &script, &[])?, false)?
                     .output_checked_utf8()?;
                 eprint!("{}", status.stderr);
-                verify_status(&status.stdout)?;
+                let skipped = verify_status(&status.stdout, frozen)?;
+                if skipped || protected.get() {
+                    return Ok(());
+                }
             }
             if ctx.config().cleanup() {
                 dispatch(&["cleanup", "*"])?;
@@ -138,8 +156,15 @@ struct PackageStatus {
     missing_dependencies: String,
 }
 
-fn before_nightly(json: &str) -> Result<Option<Vec<String>>> {
+struct UpdatePlan {
+    others: Vec<String>,
+    nightly: bool,
+    protected: bool,
+}
+
+fn update_plan(json: &str, frozen: bool) -> Result<Option<UpdatePlan>> {
     let rows: Vec<PackageStatus> = serde_json::from_str(json)?;
+    let protected = frozen && rows.iter().any(|r| crate::krita_policy::package(&r.name));
     let mut pending = Vec::new();
     let mut nightly = false;
     for r in rows {
@@ -152,9 +177,16 @@ fn before_nightly(json: &str) -> Result<Option<Vec<String>>> {
                 .bytes()
                 .all(|c| c.is_ascii_alphanumeric() || b"_.+-".contains(&c))
         {
+            if frozen {
+                bail!("Cannot safely isolate Krita in an incomplete Scoop status report");
+            }
             return Ok(None);
         }
-        if r.held || r.latest.is_empty() || r.installed == r.latest {
+        if r.held
+            || r.latest.is_empty()
+            || r.installed == r.latest
+            || (protected && crate::krita_policy::package(&r.name))
+        {
             continue;
         }
         if r.name == "neovim-nightly" {
@@ -163,11 +195,18 @@ fn before_nightly(json: &str) -> Result<Option<Vec<String>>> {
             pending.push(r.name)
         }
     }
-    Ok((nightly && !pending.is_empty()).then_some(pending))
+    // Do not re-expand '*' after the status snapshot. Another manifest can
+    // become eligible between the query and the update.
+    Ok((frozen || (nightly && !pending.is_empty())).then_some(UpdatePlan {
+        others: pending,
+        nightly,
+        protected,
+    }))
 }
 
-fn verify_status(json: &str) -> Result<()> {
+fn verify_status(json: &str, frozen: bool) -> Result<bool> {
     let rows: Vec<PackageStatus> = serde_json::from_str(json).wrap_err("Could not verify Scoop status JSON")?;
+    let mut protected = false;
     let mut unresolved = Vec::new();
     for row in rows {
         if row.name.trim().is_empty() {
@@ -178,6 +217,8 @@ fn verify_status(json: &str) -> Result<()> {
                 "{} (failed={}, manifest_removed={}, missing_dependencies={})",
                 row.name, row.failed, row.removed, row.missing_dependencies
             ));
+        } else if frozen && crate::krita_policy::package(&row.name) {
+            protected = true;
         } else if !row.held && !row.latest.is_empty() && row.installed != row.latest {
             unresolved.push(format!("{} ({} -> {})", row.name, row.installed, row.latest));
         }
@@ -190,7 +231,7 @@ fn verify_status(json: &str) -> Result<()> {
         ))
         .into());
     }
-    Ok(())
+    Ok(protected)
 }
 
 #[cfg(test)]
@@ -204,13 +245,35 @@ mod tests {
         let rows = serde_json::json!(["neovim-nightly", "uv", "held"]);
         let status:Vec<_>=rows.as_array().unwrap().iter().map(|name|serde_json::json!({"name":name,"installed":"1","latest":"2","held":name=="held","failed":false,"removed":false,"missing_dependencies":""})).collect();
         let text = serde_json::to_string(&status).unwrap();
-        assert_eq!(before_nightly(&text).unwrap().unwrap(), ["uv"]);
-        assert!(before_nightly(&text.replace("uv", "--skip")).unwrap().is_none());
+        assert_eq!(update_plan(&text, false).unwrap().unwrap().others, ["uv"]);
+        assert!(update_plan(&text.replace("uv", "--skip"), false).unwrap().is_none());
     }
+    #[test]
+    fn frozen_krita_cannot_fall_back_to_a_wildcard() {
+        let row = |name: &str| serde_json::json!({"name":name,"installed":"1","latest":"2","held":false,"failed":false,"removed":false,"missing_dependencies":""});
+        let absent = update_plan("[]", true).unwrap().unwrap();
+        assert!(absent.others.is_empty() && !absent.nightly);
+        assert!(update_plan("[]", false).unwrap().is_none());
+        let only = serde_json::json!([row("Krita")]).to_string();
+        let empty = update_plan(&only, true).unwrap().unwrap();
+        assert!(empty.protected && empty.others.is_empty() && !empty.nightly);
+        assert!(verify_status(&only, true).unwrap());
+        assert!(verify_status(&only, false).is_err());
+        let mixed = serde_json::json!([row("krita"), row("uv"), row("neovim-nightly")]).to_string();
+        let plan = update_plan(&mixed, true).unwrap().unwrap();
+        assert!(plan.protected && plan.nightly);
+        assert_eq!(plan.others, ["uv"]);
+        assert!(verify_status(&mixed, true).is_err());
+        assert!(update_plan(&mixed.replace("uv", "--unsafe"), true).is_err());
+        let mut broken = row("krita");
+        broken["failed"] = true.into();
+        assert!(verify_status(&serde_json::json!([broken]).to_string(), true).is_err());
+    }
+
     #[test]
     fn outdated_packages_after_zero_exit_are_incomplete() {
         let error = verify_status(
-            r#"[{"name":"example","installed":"1","latest":"2","held":false,"failed":false,"removed":false,"missing_dependencies":""}]"#,
+            r#"[{"name":"example","installed":"1","latest":"2","held":false,"failed":false,"removed":false,"missing_dependencies":""}]"#, false,
         )
         .unwrap_err();
         assert!(error.downcast_ref::<PartialStep>().is_some());
@@ -223,15 +286,15 @@ mod tests {
             let json = format!(
                 r#"[{{"name":"example","installed":"1","latest":"2","held":true,"failed":{failed},"removed":false,"missing_dependencies":""}}]"#
             );
-            assert_eq!(verify_status(&json).is_ok(), expected_ok);
+            assert_eq!(verify_status(&json, false).is_ok(), expected_ok);
         }
-        assert!(verify_status("[]").is_ok());
+        assert!(verify_status("[]", false).is_ok());
     }
 
     #[test]
     fn invalid_or_incomplete_status_cannot_report_success() {
         for json in ["", "Everything is ok!", "{}", r#"[{"name":"example"}]"#] {
-            assert!(verify_status(json).is_err());
+            assert!(verify_status(json, false).is_err());
         }
     }
 
@@ -279,7 +342,7 @@ mod tests {
         let json = String::from_utf8(output.stdout)?;
         assert!(!json.contains("localized status text"));
         assert!(
-            verify_status(&json)
+            verify_status(&json, false)
                 .unwrap_err()
                 .downcast_ref::<PartialStep>()
                 .is_some()

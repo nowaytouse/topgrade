@@ -393,6 +393,8 @@ pub struct Vim {
 pub struct Misc {
     allow_root: Option<bool>,
 
+    krita_updates: Option<bool>,
+
     pre_sudo: Option<bool>,
 
     sudo_loop: Option<bool>,
@@ -2102,6 +2104,15 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// Selecting a step (including --only) does not override the application freeze.
+    pub(crate) fn krita_updates(&self) -> bool {
+        self.config_file
+            .misc
+            .as_ref()
+            .and_then(|misc| misc.krita_updates)
+            .unwrap_or(false)
+    }
+
     pub fn allow_root(&self) -> bool {
         self.opt.allow_root
             || self
@@ -2733,6 +2744,31 @@ mod test {
             Config::allowed_steps(&args(&["--only", "windows_python_preview"]), &file),
             [Step::WindowsPythonPreview]
         );
+    }
+
+    #[test]
+    fn krita_requires_an_explicit_opt_in_even_for_existing_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topgrade.toml");
+        for (setting, enabled) in [
+            ("", false),
+            ("krita_updates = false", false),
+            ("krita_updates = true", true),
+        ] {
+            std::fs::write(&path, format!("[misc]\n{setting}\n[windows]\nprofile_steps=['windows_krita_next','windows_krita_resources']\n[commands]\nrenamed='@studio:krita_next'\n")).unwrap();
+            for step in ["windows_krita_next", "windows_krita_resources", "custom_commands"] {
+                let args = CommandLineArgs::parse_from([
+                    "topgrade",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--only",
+                    step,
+                    "--yes",
+                ]);
+                let config = Config::load(args).unwrap();
+                assert_eq!(config.krita_updates(), enabled);
+            }
+        }
     }
 
     #[test]

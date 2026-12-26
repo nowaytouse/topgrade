@@ -37,6 +37,7 @@ mod ctrlc;
 mod error;
 mod execution_context;
 mod executor;
+mod krita_policy;
 mod runner;
 #[cfg(windows)]
 mod self_renamer;
@@ -263,6 +264,11 @@ fn run() -> Result<()> {
     if let Some(commands) = config.pre_commands() {
         for (name, command) in commands {
             report_status(Status::Working, Some(t!("Running step {step_name}", step_name = name)));
+            // Pre-commands bypass Runner. A frozen command must not abort unrelated updates.
+            if !config.krita_updates() && krita_policy::managed_command(command) {
+                println!("{name}: {}", krita_policy::FROZEN);
+                continue;
+            }
             generic::run_custom_command(name, command, &ctx)?;
         }
     }

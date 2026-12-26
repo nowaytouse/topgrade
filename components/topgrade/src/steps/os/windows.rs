@@ -47,10 +47,58 @@ pub fn run_chocolatey(ctx: &ExecutionContext) -> Result<()> {
 
     let sudo = ctx.require_sudo()?;
 
-    sudo.execute(ctx, &choco)?
-        .args(["upgrade", "all"])
-        .arg_if(yes, "--yes")
-        .status_checked()
+    let mut upgrade = sudo.execute(ctx, &choco)?;
+    upgrade.args(["upgrade", "all"]).arg_if(yes, "--yes");
+    if !ctx.config().krita_updates() {
+        // --except replaces upgradeAllExceptions. Never discard existing holds.
+        let mut query = ctx.execute(&choco);
+        query.args(["config", "get", "--name=upgradeAllExceptions", "--limit-output"]);
+        let crate::executor::ExecutorOutput::Wet(output) = query.output()? else {
+            println!("Would add Krita to the existing Chocolatey exclusions");
+            return Ok(());
+        };
+        if !output.status.success() || !output.stderr.is_empty() {
+            bail!("Cannot verify the existing Chocolatey exclusions");
+        }
+        upgrade.arg(choco_exclusions(std::str::from_utf8(&output.stdout)?)?);
+    }
+    upgrade.status_checked()
+}
+
+fn choco_exclusions(configured: &str) -> Result<String> {
+    let mut ids: Vec<_> = configured
+        .trim()
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .collect();
+    if ids
+        .iter()
+        .any(|id| !id.bytes().all(|c| c.is_ascii_alphanumeric() || b"._-".contains(&c)))
+    {
+        bail!("Cannot safely combine the existing Chocolatey exclusions");
+    }
+    for id in [
+        "krita",
+        "krita.install",
+        "krita.portable",
+        "krita-next",
+        "krita-nightly",
+    ] {
+        if !ids.iter().any(|s| s.eq_ignore_ascii_case(id)) {
+            ids.push(id);
+        }
+    }
+    Ok(format!("--except={}", ids.join(",")))
+}
+
+#[cfg(test)]
+#[test]
+fn choco_freeze_preserves_user_exclusions_and_refuses_banners() {
+    let merged = choco_exclusions("other, Krita,held.tool").unwrap();
+    assert!(merged.starts_with("--except=other,Krita,held.tool,krita.install,"));
+    assert!(choco_exclusions("").unwrap().starts_with("--except=krita,"));
+    assert!(choco_exclusions("warning\nother").is_err());
 }
 
 pub fn run_winget(ctx: &ExecutionContext) -> Result<()> {

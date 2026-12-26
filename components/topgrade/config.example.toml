@@ -6,6 +6,10 @@
 
 
 [misc]
+# Krita application and resource updates are frozen, including existing profiles
+# and --only. Set this to true to allow the selected updaters to run.
+# krita_updates = false
+
 # On Unix systems, Topgrade should not be run as root, it
 # will run commands with sudo or equivalent where needed.
 # Set this to true to suppress the warning and confirmation

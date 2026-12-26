@@ -61,6 +61,8 @@ Run one or more steps with `topgrade --only <step> -y`. Add `--windows-profile-c
 
 ## Krita plugins and brushes
 
+Krita Next and resource updates are frozen by default, even for existing profiles or explicit step selection. The read-only check below still works. To allow selected updates, set `krita_updates = true` under `[misc]` in the active configuration. Remove it or set it to false to freeze them again. Topgrade leaves package-manager pins untouched. WinGet defers the entire bulk upgrade if Krita is pending because it cannot exclude a single package.
+
 Use `topgrade --only windows_krita_resources --windows-profile-check-only` to preview a run. Run `topgrade --only windows_krita_resources -y` once to register matching files. Add `"windows_krita_resources"` to the existing `[windows].profile_steps` array for subsequent `topgrade -y` runs. The native Rust step shares its lock with Krita Next. It needs neither a checkout nor a script interpreter. The first verification may download several hundred MB, including Pigment.O. Check-only still writes the normal Topgrade report, but leaves the resource library and registration untouched.
 
 The step manages existing files in the default Windows library at `%APPDATA%\krita`. It verifies the [Krita 6 forks](https://github.com/nowaytouse/krita-plugins/releases/latest) against both GitHub attachment digests and SHA256SUMS. It registers exact matches, preserves unknown or edited copies, and rejects older releases or a changed ZIP at the same version. It never runs plugin code or edits kritarc.

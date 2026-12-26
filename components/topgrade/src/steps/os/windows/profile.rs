@@ -39,6 +39,12 @@ pub(crate) fn name(step: Step) -> &'static str {
 
 pub(crate) fn run(step: Step, ctx: &ExecutionContext) -> Result<()> {
     print_separator(name(step));
+    if !ctx.config().krita_updates()
+        && !ctx.config().windows_profile_check_only()
+        && matches!(step, Step::WindowsKritaNext | Step::WindowsKritaResources)
+    {
+        return Err(crate::error::SkipStep(crate::krita_policy::FROZEN.to_owned()).into());
+    }
     if ctx.run_type().dry() {
         println!("Would inspect the installed {} profile", name(step));
         return Ok(());

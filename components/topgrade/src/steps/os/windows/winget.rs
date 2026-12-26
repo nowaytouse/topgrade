@@ -24,6 +24,24 @@ fn upgrade_scopes(use_sudo: bool) -> &'static [Option<&'static str>] {
 }
 
 pub(super) fn upgrade_packages(ctx: &ExecutionContext, winget: &Path) -> Result<()> {
+    // WinGet has no per-package exclusion flag for upgrade --all. Do not create
+    // persistent pins or parse localized tables. Require a conclusive negative
+    // query before either scope can start.
+    if !ctx.config().krita_updates() {
+        let mut query = ctx.execute(winget);
+        query.args([
+            "list",
+            "--name",
+            "Krita",
+            "--upgrade-available",
+            "--disable-interactivity",
+        ]);
+        let ExecutorOutput::Wet(output) = query.output()? else {
+            println!("Would defer the WinGet batch if Krita has an available upgrade");
+            return Ok(());
+        };
+        require_no_krita_candidate(&output)?;
+    }
     for &scope in upgrade_scopes(ctx.config().winget_use_sudo()) {
         let mut command = if scope == Some("machine") {
             ctx.require_sudo()?.execute(ctx, winget)?
@@ -36,6 +54,35 @@ pub(super) fn upgrade_packages(ctx: &ExecutionContext, winget: &Path) -> Result<
         }
         command.arg_if(ctx.config().winget_silent_install(), "--silent");
         command.status_checked_with_codes(&[UPDATE_NOT_APPLICABLE as i32, NO_APPLICATIONS_FOUND as i32])?;
+    }
+    Ok(())
+}
+
+fn require_no_krita_candidate(output: &Output) -> Result<()> {
+    let no_match = matches!(
+        output.status.code().map(|v| v as u32),
+        Some(NO_APPLICATIONS_FOUND | UPDATE_NOT_APPLICABLE)
+    );
+    if !output.status.success() && !no_match {
+        return Err(query_error(output, "winget list --name Krita --upgrade-available"));
+    }
+    if !output.stderr.is_empty() {
+        bail!("WinGet could not check Krita without source diagnostics; bulk upgrade deferred");
+    }
+    // List may exit zero with a localized no-upgrades message for a current
+    // installation. Never treat a table, a truncated match or silence as that case.
+    let text = super::decode_text(&output.stdout);
+    let plain = console::strip_ansi_codes(&text);
+    if contains_upgrade_table(text.as_bytes())
+        || plain.lines().any(table_separator)
+        || plain.to_ascii_lowercase().contains("krita")
+        || (!no_match && plain.trim().is_empty())
+    {
+        return Err(PartialStep(
+            "Krita updates frozen; WinGet could not exclude a pending upgrade. Batch deferred without changing pins."
+                .into(),
+        )
+        .into());
     }
     Ok(())
 }
@@ -316,6 +363,30 @@ mod tests {
 
     fn verify_query_output(output: &Output) -> color_eyre::eyre::Result<()> {
         super::verify_query_output(output, "test source verification")
+    }
+
+    #[test]
+    fn only_a_conclusive_negative_probe_allows_the_frozen_batch() {
+        use super::require_no_krita_candidate;
+        assert!(require_no_krita_candidate(&output(NO_APPLICATIONS_FOUND, "", "")).is_ok());
+        assert!(require_no_krita_candidate(&output(NO_APPLICATIONS_FOUND, "", "source error")).is_err());
+        assert!(require_no_krita_candidate(&output(1, "", "unavailable")).is_err());
+        assert!(require_no_krita_candidate(&output(0, "没有可用的升级。", "")).is_ok());
+        assert!(require_no_krita_candidate(&output(0, "", "")).is_err());
+        assert!(
+            require_no_krita_candidate(&output(
+                0,
+                "名称 ID 版本 可用\n----------------\nKri… KDE.Kri… 5.1 6.0",
+                ""
+            ))
+            .is_err()
+        );
+        assert!(
+            require_no_krita_candidate(&output(0, "Krita KDE.Krita 5.1 6.0", ""))
+                .unwrap_err()
+                .downcast_ref::<PartialStep>()
+                .is_some()
+        );
     }
 
     #[test]

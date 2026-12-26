@@ -121,6 +121,10 @@ Studio 使用绝对路径启动独立的 Topgrade。审核绑定二进制、受�
 
 NPX 清理已确认退役的 `discovering-gcp-data-assets`。核对旧锁记录、本地内容、官方 `main` 中原目录已移除及后继 `discover-assets` 存在后，删除原技能、受管链接及对应锁条目。清理中断后可重试，其他来源与手动副本保留。macOS 受管配置将全局技能更新注册为常规 `Skills` 步骤，可用 `topgrade -y --only skills` 单独运行。来源更新延期时会列入汇总；安装或完整性核验出错时该步骤报失败，其他独立步骤仍会执行。 [官方添加记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/5422f53e4333fe7f6f382be9689a1369dd8198fe) · [官方退役记录](https://github.com/GoogleCloudPlatform/data-agent-kit-plugin/commit/68924f89e78bc79c04c730eaba1dc8539529865f)
 
+**Krita 自动更新默认冻结。** 现有配置无需迁移。默认跳过 macOS 的原生 Krita Next 绑定和受管旧启动器，以及 Windows 的程序、插件和笔刷更新。重命名命令、自动确认、重试和单独选择步骤均不会解冻。在已有的 `[misc]` 下添加 `krita_updates = true`，即可恢复原先选中的步骤。改回 `false` 或移除该项可重新冻结。Windows 仍支持显式 `--windows-profile-check-only`。单独调用旧版 Python 启动器的 `--topgrade` 模式还需传 `--enable-krita-updates`，手动核验、TourBox 和 BetterDisplay 保持独立。
+
+Homebrew 发现已识别的 Krita Cask 时仅升级其他符合条件的项目，沿用原有 greedy 选择或由 brew cu 处理固定项。Scoop 将待更新的 Krita 从批次中排除，Chocolatey 合并已有排除项。WinGet 缺少单次排除参数，有 Krita 待更新时整个升级批次会报告部分完成。探测失败时不会继续该批次。这些限制只作用于 Topgrade 管理的更新路径，无法约束用户自行编写的任意脚本、外部自动更新、独立安装操作或操作系统依赖求解。
+
 Krita Next 跟随 KDE 官方 `master/macos-universal` 滚动渠道。目录中最新发布的合格构建可以跨版本系列更新，Qt 5、Krita Plus 和稳定版使用独立渠道。同一应用版本的新 Git 提交仍会更新；同 Git SHA 的包若官方发布时间严格晚于收据中的安装时间，也作为重新打包候选核验，缺少或无效时间不推断为更新。候选与复制后的应用必须同时具有一致的 QtCore、QtGui 完整 `CFBundleVersion`，最低为 6.11.3。只有主、次版本号的元数据不能用于准入。没有较新构建证据且已装 Qt 不符合下限时，报告 `BLOCKED_INCOMPATIBLE_QT` 并返回失败；未来的新兼容候选仍可替换旧 Qt 构建。现有发布者、Git 祖先关系、禁止降级、锁、安装收据与交换恢复校验继续生效；成功安装的收据记录 `channel` 和 `qt_version`。原生更新器核对应用和收据后删除本次的旧应用。清理中断后，下次运行会按事务记录继续；遇到被替换的目录或应用则保留现场并报错。兼容 Python 入口使用同一渠道与 Qt 准入规则。
 
 GitHub CLI 对 Gemini 中已核对的旧版 `discovering-gcp-data-assets` 单独迁移。先验证官方 `discover-assets` 候选，再切换并归档旧文件。有待更新的 GitHub 技能时，先用独立临时目录复现已安装版本，再核验并原子替换候选。替换后保留上一份目录。共享 NPX 锁逐字节保留。存在本地修改或无法复现旧版的技能报告延期。
