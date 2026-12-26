@@ -16,8 +16,26 @@ pub(super) struct Remote {
     pub revision: String,
     pub catalog: BTreeMap<String, Value>,
 }
+fn transient_metadata_status(status: reqwest::StatusCode) -> bool {
+    matches!(
+        status,
+        reqwest::StatusCode::BAD_GATEWAY
+            | reqwest::StatusCode::SERVICE_UNAVAILABLE
+            | reqwest::StatusCode::GATEWAY_TIMEOUT
+    )
+}
+
 fn text(client: &Client, url: &str) -> Result<(String, String)> {
-    let response = client.get(url).send()?.error_for_status()?;
+    let mut attempts = 0;
+    let response = loop {
+        let response = client.get(url).send()?;
+        if transient_metadata_status(response.status()) && attempts < 2 {
+            std::thread::sleep(Duration::from_secs(1 << attempts));
+            attempts += 1;
+            continue;
+        }
+        break response.error_for_status()?;
+    };
     let location = response.url().to_string();
     let mut body = String::new();
     response.take(5_000_001).read_to_string(&mut body)?;
