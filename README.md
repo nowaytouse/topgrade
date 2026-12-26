@@ -4,7 +4,7 @@
 
 用 Rust 构建的 macOS 与 Windows 开发环境备份、配置工作台。两端均可采集本机开发工具并选择 mise 核心运行时重部署；macOS 另有 Homebrew Bundle、NPM 全局包与 VS Code 扩展重部署，Windows 提供 WinGet、Cargo、uv、Pip、NPM 和 VS Code 的可信任务。Windows LTSC 系统设置继续作为独立区域，Linux 可载入、预览和导出。
 
-当前开发基线为 **0.10.0**；更名及后续改进记录在 **Unreleased**，不会随每轮对话递增版本。正式版本只在经过审查的发布检查点确定，规则见[版本与发布](docs/RELEASING.md)。
+当前开发基线为 **0.11.0**。后续改进记录在 **Unreleased**。正式版本只在经过审查的发布检查点确定，规则见[版本与发布](docs/RELEASING.md)。
 
 将多个上游的配置和软件选择整合为同一套 Rust 清单、配置档案、计划与执行流程。系统设置提供 58 个选项，覆盖 40 组独立设置；另有 234 个 WinGet 软件包、63 个开发工具/Python包/扩展、7 个 Windows 可选功能、4 个系统维护任务、4 个存储分析/优化任务，以及五组16个插电电源选项。所有选择默认关闭。
 
@@ -39,6 +39,8 @@ Mac 还可按 Rust、Python、Web 用途准备基础依赖，按钮说明列出�
 环境配置页提供 macOS 基础工具一键预选和 Windows 用途方案入口；它们只准备待审选择，不会跳过变更计划的核对与确认。采集后可搜索、保存新 JSON 备份、重新载入，再进入环境配置：Mac 选择基础工具或备份中的 Homebrew 项目，审核生成的 Brewfile，导出或明确在本机配置；mise 可在 macOS/Windows 安装选中的核心运行时。Windows 从备份审核可信任务，也可选择现有混合组合和软件目录；迁移初始不勾选。mise 安装不会修改 Shell 激活或项目/全局配置，完成后导出的固定版 mise.toml 与锁文件需一并审核和放入目标项目。只有完整采集的来源参与映射；包版本保留为观测信息，不被偷换成 Windows 版本锁定。备份只包含工具清单和版本，不复制二进制、项目、密钥、配置文件或虚拟环境，也不是一键精确还原。文件保留在本地，不上传 GitHub。Mac 执行前需保存并审核 Homebrew 清单，使用私有生成的 Brewfile，先 Bundle install --no-upgrade，再独立 check；依赖仍可能改变，没有自动回滚。Cargo 可在 Mac 按审核目录选择滚动版、精确版本或固定上游 Git HEAD 重部署；VS Code 扩展可从完整 Mac 清单逐项选取，精确版本或 Marketplace 当前版本重部署并回读默认稳定版配置文件。扩展具有与 VS Code 相同的权限且无法自动回滚；扩展部署本身不恢复编辑器设置或账号。另有独立的编辑器设置档案：支持 VS Code 稳定版、Insiders 与 Cursor 的默认用户配置，覆盖 macOS/Windows/Linux 的 21 项通用白名单 JSONC 合并，由用户逐项审核；不迁移工作区/命名 Profile、扩展账号、密钥或代理。NPM 可从已保存的 Mac 清单逐项恢复精确版本或自选 dist-tag；安装脚本关闭并回读核验。可单独导出选中 Windows 软件的原生 WinGet JSON，跨工具档案继续保留其他提供程序。完整范围见[环境备份说明](docs/MAC_BACKUP.md)与[成熟项目接入契约](docs/ENVIRONMENT_SOURCES.md)。
 
 ## 更新中心与 Topgrade 环境迁移
+
+Topgrade 默认冻结受管的 Krita 自动更新。要恢复已选的更新步骤，在引擎配置的 `[misc]` 下设置 `krita_updates = true`。移除此项或设为 `false` 可重新冻结。冻结期间，Topgrade 保留已安装的 Krita 和自定义配置。适用范围见[更新中心说明](docs/TOPGRADE_MAINTENANCE.md)。
 
 在 Apple Silicon macOS 上，「更新中心」读取 Topgrade 引擎自己的步骤目录。六项可在 GUI 审核后直接执行，其余步骤和本机托管任务可搜索或复制终端预演命令。Homebrew 本机清单可查看已安装的 Formula、Cask、链接及固定版本。执行记录独立可查。详细运行和回退说明见 [Topgrade 更新中心](docs/TOPGRADE_MAINTENANCE.md)。
 
@@ -166,7 +168,7 @@ macOS与Windows均有本机开发清单采集入口，Mac可明确执行Homebrew
 cargo run -p devenv-studio
 ```
 
-本地打包需要 Python 3.11 或更新版本。需要应用包时，在完成构建后运行 `python3 scripts/package_macos.py --profile debug`。它首先生成 `target/dist/Topgrade 0.10.0.app`；同名产物已存在时，使用 `Topgrade 0.10.0-preview-<UTC>.app` 保存新的预览，保留旧包。这个时间标签用于区分构建，不递增发布版本；源码提交标识用于追溯实际代码，签名和公证另行处理。
+本地打包需要 Python 3.11 或更新版本。需要应用包时，在完成构建后运行 `python3 scripts/package_macos.py --profile debug`。它首先生成 `target/dist/Topgrade 0.11.0.app`。同名产物已存在时，使用 `Topgrade 0.11.0-preview-<UTC>.app` 保存新的预览，保留旧包。这个时间标签用于区分构建，不递增发布版本。源码提交标识用于追溯实际代码，签名和公证另行处理。
 
 开发截图使用 `cargo run -p devenv-studio -- --screenshot preview.png`。此入口用内置清单和默认界面数据渲染，屏蔽交互，只在指定的新路径保存 PNG。用户偏好、网络配置、工具探测和恢复记录都不会进入截图会话。
 

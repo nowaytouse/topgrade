@@ -2,9 +2,11 @@
 
 [简体中文](README.md) · English
 
-Topgrade is a Rust desktop workbench for backing up, reviewing, and redeploying development environments on macOS and Windows. Linux supports loading, previewing, and exporting plans. The current development baseline is **0.10.0**.
+Topgrade is a Rust desktop workbench for backing up, reviewing, and redeploying development environments on macOS and Windows. Linux supports loading, previewing, and exporting plans. The current development baseline is **0.11.0**.
 
 On macOS and Windows the desktop launcher opens the update center. Use `topgrade` for terminal updates and `topgrade-gui` for the desktop.
+
+Topgrade leaves managed Krita updates off by default. To resume the update steps you selected, set `krita_updates = true` under `[misc]` in the engine configuration. Remove this setting or set it to `false` to freeze them again. See the [update guide](docs/TOPGRADE_MAINTENANCE.md) for coverage and package manager behavior.
 
 ## What you can do
 
