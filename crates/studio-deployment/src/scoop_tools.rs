@@ -6,7 +6,7 @@ use std::{
 #[cfg(windows)]
 use std::time::Duration;
 #[cfg(any(windows, test))]
-use std::{collections::BTreeMap, path::Path, sync::atomic::Ordering};
+use std::{collections::BTreeMap, path::Path};
 
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
@@ -18,6 +18,7 @@ use crate::{
     process::{Invocation, Output, Runner},
 };
 
+pub use crate::scoop_bootstrap::prepare_repository;
 const MAX_SELECTED: usize = 128;
 #[cfg(windows)]
 const INVENTORY_TIMEOUT: Duration = Duration::from_secs(60);
@@ -47,19 +48,26 @@ pub struct Report {
     pub detail: String,
 }
 
-#[cfg(any(windows, test))]
-#[derive(Debug)]
-struct Cancelled;
-
-#[cfg(any(windows, test))]
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("Scoop redeployment was cancelled")
+/// Both deployment adapters use the installed script under the selected
+/// Scoop root. Only a missing file is a possible bootstrap case.
+pub fn installed_script(root: &std::path::Path) -> Result<Option<std::path::PathBuf>> {
+    use studio_core::input::{
+        absolute_directory_path, open_program_source, regular_directory_if_present,
+    };
+    absolute_directory_path(root)?;
+    regular_directory_if_present(root)?;
+    let mut dir = root.to_owned();
+    for component in ["apps", "scoop", "current", "bin"] {
+        dir.push(component);
+        regular_directory_if_present(&dir)?;
+    }
+    let script = dir.join("scoop.ps1");
+    match open_program_source(&script) {
+        Ok(_) => Ok(Some(script)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
     }
 }
-
-#[cfg(any(windows, test))]
-impl std::error::Error for Cancelled {}
 
 pub fn validate(request: &Request) -> Result<()> {
     ensure!(
@@ -133,16 +141,7 @@ fn step(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
 ) -> Result<Output> {
-    if cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    let output = runner.run(invocation, cancel)?;
-    if output.cancelled || cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    ensure!(!output.timed_out, "Scoop command timed out");
-    ensure!(output.code == 0, "Scoop command failed");
-    Ok(output)
+    crate::process::checked_step(runner, invocation, cancel, "Scoop")
 }
 
 #[cfg(any(windows, test))]
@@ -176,64 +175,25 @@ fn run_recorded(
         .map(|package| (package.name.to_ascii_lowercase(), package.version.as_str()))
         .collect();
     for package in &request.packages {
-        let (bucket, app) = package
-            .name
-            .split_once('/')
-            .context("Invalid Scoop package identity")?;
-        ensure!(
-            before.official_buckets.contains(bucket),
-            "The official Scoop bucket {bucket} is not registered; it will not be added automatically"
-        );
-        ensure!(
-            !before.packages.iter().any(|installed| {
-                installed
-                    .name
-                    .split_once('/')
-                    .is_some_and(|(installed_bucket, installed_app)| {
-                        installed_bucket != bucket && installed_app.eq_ignore_ascii_case(app)
-                    })
-            }),
-            "Scoop package {} has a same-name installation from another bucket",
-            package.name
-        );
-        ensure!(
-            !before.omitted_apps.contains(&app.to_ascii_lowercase())
-                || existing.get(&package.name.to_ascii_lowercase())
-                    == Some(&package.version.as_str()),
-            "Existing Scoop state prevents reinstalling {}; review its installed source and status",
-            package.name
-        );
+        before.selected(&package.name, Some(&package.version))?;
     }
-    persist(
-        "before.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "provider": "scoop",
+    crate::environment::record_start(
+        persist,
+        "scoop",
+        serde_json::json!({
             "packages": &before.packages,
             "scope": "Installed packages from registered official Scoop buckets only; global and custom-source entries are excluded."
         }),
-    )
-    .context("Persist Scoop package baseline before deployment")?;
-    persist(
-        "request.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "started",
-            "provider": "scoop",
+        serde_json::json!({
             "request": request,
             "automatic_bucket_addition": false,
             "no_update_scoop": true,
-            "automatic_rollback": false,
-            "completion": "Unknown until result.json is present."
         }),
-    )
-    .context("Persist Scoop package request before deployment")?;
+    )?;
 
-    let deployment = (|| {
+    let attempt = (|| {
         for package in &request.packages {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Cancelled.into());
-            }
+            crate::process::check_running(cancel)?;
             if existing
                 .get(&package.name.to_ascii_lowercase())
                 .is_some_and(|version| *version == package.version)
@@ -244,35 +204,26 @@ fn run_recorded(
             step(runner, &invocation, cancel)
                 .with_context(|| format!("Install exact Scoop package {}", package.name))?;
         }
-        let installed = inventory(runner, tool, cancel)?;
-        let observed: BTreeMap<_, _> = installed
-            .packages
-            .iter()
-            .map(|package| (package.name.to_ascii_lowercase(), package.version.as_str()))
-            .collect();
-        for package in &request.packages {
-            ensure!(
-                observed.get(&package.name.to_ascii_lowercase()) == Some(&package.version.as_str()),
-                "Installed Scoop package does not match its saved exact version"
-            );
-        }
-        Ok(installed.packages)
+        Ok(())
     })();
-
-    let cancelled = deployment
-        .as_ref()
-        .is_err_and(|error: &anyhow::Error| error.is::<Cancelled>());
-    let mut after_error = None;
-    let after = match &deployment {
-        Ok(packages) => Some(packages.clone()),
-        Err(_) => match inventory(runner, tool, &Arc::new(AtomicBool::new(false))) {
-            Ok(inventory) => Some(inventory.packages),
-            Err(error) => {
-                after_error = Some(format!("{error:#}"));
-                None
+    let (deployment, after) = crate::environment::post_inventory(
+        attempt,
+        cancel,
+        || inventory(runner, tool, cancel),
+        |installed| {
+            for package in &request.packages {
+                let found = installed.selected(&package.name, Some(&package.version))?;
+                ensure!(
+                    found.is_some_and(|p| p.version == package.version),
+                    "Installed Scoop package does not match its saved exact version"
+                );
             }
+            Ok(())
         },
-    };
+    );
+    let cancelled = crate::environment::cancelled(&deployment);
+    let after = after.map(|state| state.packages);
+    let missing_post_state = after.is_none() && !cancelled;
     if let Some(packages) = &after {
         persist(
             "after.json",
@@ -297,6 +248,7 @@ fn run_recorded(
             let identity = package.name.to_ascii_lowercase();
             let installed = observed.get(&identity).map(|version| (*version).to_owned());
             let action = match &installed {
+                _ if after.is_none() => "not verified",
                 None => "not installed",
                 Some(version) if version == &package.version => {
                     if existing
@@ -324,14 +276,15 @@ fn run_recorded(
         format!(
             "Deployment did not finish with a verified package state. Partial changes may remain. {}{}",
             if cancelled {
-                "The operation was cancelled. "
+                "The operation was cancelled. No post-state was collected. "
             } else {
                 ""
             },
-            after_error
-                .as_deref()
-                .map(|error| format!("Post-state read failed: {error}. "))
-                .unwrap_or_default()
+            if missing_post_state {
+                "Post-deployment inventory is unavailable. "
+            } else {
+                ""
+            }
         )
     };
     detail.push_str("Scoop manifests may run installation scripts and install dependencies. No automatic rollback is available.");
@@ -343,22 +296,7 @@ fn run_recorded(
         packages,
         detail,
     };
-    persist(
-        "result.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "finished",
-            "status": if report.verified { "verified" } else if cancelled { "cancelled" } else { "failed" },
-            "report": report,
-            "failure": deployment.as_ref().err().map(|error| format!("{error:#}")),
-        }),
-    )
-    .context("Terminal Scoop evidence could not be persisted; the started record remains unresolved")?;
-    if cancelled {
-        return Ok(report);
-    }
-    deployment?;
-    Ok(report)
+    crate::environment::record_finish(persist, "scoop", report, deployment)
 }
 
 #[cfg(windows)]
@@ -533,6 +471,114 @@ mod tests {
         assert!(evidence.contains_key("request.json"));
         assert!(evidence.contains_key("after.json"));
         assert!(evidence.contains_key("result.json"));
+    }
+
+    #[test]
+    fn cancellation_never_relaunches_inventory_or_claims_missing_packages() -> Result<()> {
+        let mut interrupted = output("private-token", 0);
+        interrupted.cancelled = true;
+        let mut runner = FakeRunner {
+            outputs: VecDeque::from([output(&export(None), 0), interrupted]),
+            commands: vec![],
+        };
+        let mut records = BTreeMap::new();
+        let report = run_recorded(
+            &mut runner,
+            &tool(),
+            &request(),
+            &Arc::new(AtomicBool::new(false)),
+            Path::new("/evidence"),
+            &mut |name, value| {
+                records.insert(name.to_string(), value.clone());
+                Ok(())
+            },
+        )?;
+        assert_eq!(runner.commands.len(), 2);
+        assert!(report.cancelled && !report.verified);
+        assert_eq!(report.packages[0].action, "not verified");
+        assert_eq!(records["result.json"]["status"], "cancelled");
+        assert!(!records.contains_key("after.json"));
+        assert!(!serde_json::to_string(&records)?.contains("private-token"));
+        Ok(())
+    }
+
+    #[test]
+    fn unsuccessful_command_cannot_be_verified_by_a_later_matching_inventory() -> Result<()> {
+        for timeout in [false, true] {
+            let mut failed = output("private-stdout", if timeout { 0 } else { 7 });
+            failed.stderr = "private-stderr".into();
+            failed.timed_out = timeout;
+            let mut runner = FakeRunner {
+                outputs: VecDeque::from([
+                    output(&export(None), 0),
+                    failed,
+                    output(&export(Some("1.2.3")), 0),
+                ]),
+                commands: vec![],
+            };
+            let mut records = BTreeMap::new();
+            let error = run_recorded(
+                &mut runner,
+                &tool(),
+                &request(),
+                &Arc::new(AtomicBool::new(false)),
+                Path::new("/evidence"),
+                &mut |name, value| {
+                    records.insert(name.to_string(), value.clone());
+                    Ok(())
+                },
+            )
+            .unwrap_err();
+            assert_eq!(runner.commands.len(), 3);
+            assert_eq!(records["result.json"]["status"], "failed");
+            assert_eq!(records["result.json"]["report"]["verified"], false);
+            assert_eq!(records["after.json"]["packages"][0]["version"], "1.2.3");
+            let details = format!("{error:#} {}", serde_json::to_string(&records)?);
+            assert!(!details.contains("private-"));
+            assert!(details.contains(if timeout { "timed out" } else { "exit code 7" }));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn evidence_publication_failure_always_stops_and_keeps_prior_records() {
+        for (fail_at, calls) in [
+            ("before.json", 1),
+            ("request.json", 1),
+            ("after.json", 3),
+            ("result.json", 3),
+        ] {
+            let mut runner = FakeRunner {
+                outputs: VecDeque::from([
+                    output(&export(None), 0),
+                    output("ok", 0),
+                    output(&export(Some("1.2.3")), 0),
+                ]),
+                commands: vec![],
+            };
+            let mut records = BTreeMap::new();
+            let result = run_recorded(
+                &mut runner,
+                &tool(),
+                &request(),
+                &Arc::new(AtomicBool::new(false)),
+                Path::new("/evidence"),
+                &mut |name, value| {
+                    ensure!(name != fail_at, "disk full");
+                    records.insert(name.to_string(), value.clone());
+                    Ok(())
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(runner.commands.len(), calls);
+            assert!(!records.contains_key("result.json"));
+            if calls > 1 {
+                assert_eq!(records["before.json"]["provider"], "scoop");
+                assert_eq!(records["request.json"]["event"], "started");
+                assert_eq!(records["request.json"]["automatic_rollback"], false);
+                assert_eq!(records["request.json"]["no_update_scoop"], true);
+            }
+        }
     }
 
     #[test]

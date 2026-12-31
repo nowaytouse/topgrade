@@ -3,7 +3,7 @@ use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use regex::Regex;
 use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeMap,
     fs,
     io::Read,
     path::{Path, PathBuf},
@@ -76,23 +76,8 @@ pub(in crate::studio) struct Metadata {
     pub reference: Option<String>,
 }
 
-pub(in crate::studio) fn repository(url: &str) -> Result<String> {
-    let path = url
-        .strip_prefix("https://github.com/")
-        .context("Skill source must be a canonical GitHub repository URL")?;
-    let path = path.strip_suffix('/').unwrap_or(path);
-    let (owner, repo) = path.split_once('/').context("Invalid GitHub repository URL")?;
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    ensure!(component(owner) && component(repo), "Invalid GitHub repository URL");
-    Ok(format!("{owner}/{repo}").to_ascii_lowercase())
-}
-
-fn component(value: &str) -> bool {
-    !matches!(value, "" | "." | "..")
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"_.-".contains(&byte))
-}
+use crate::maintenance::skills::component;
+pub(in crate::studio) use crate::maintenance::skills::repository;
 
 pub(in crate::studio) fn directory(value: &str) -> Result<&str> {
     if matches!(value, "" | ".") {
@@ -338,11 +323,8 @@ pub(in crate::studio) fn reviewed_local(home: &Path, path: &Path, scope: &str, n
 }
 
 pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec<Item>, Delegated)> {
-    ensure!(
-        !rows.is_empty() && rows.len() <= 4096,
-        "GH skill discovery did not provide a bounded inventory"
-    );
-    let mut seen = BTreeSet::new();
+    ensure!(!rows.is_empty(), "Empty GitHub CLI skill inventory");
+    crate::maintenance::skills::discovery(rows.iter().map(|row| (row.skill_name.as_str(), row.path.as_path())))?;
     let mut selected = Vec::new();
     let mut delegated = Delegated::default();
     let mut stale_cursor = Vec::new();
@@ -362,7 +344,7 @@ pub(super) fn preflight(rows: Vec<Row>, home: &Path, lock: &Lock) -> Result<(Vec
             "Unsafe skill directory name"
         );
         ensure!(
-            !row.pinned && matches!(row.scope.as_str(), "user" | "project") && seen.insert(row.path.clone()),
+            !row.pinned && matches!(row.scope.as_str(), "user" | "project"),
             "Ambiguous, pinned or unsupported skill entry: {}",
             row.path.display()
         );

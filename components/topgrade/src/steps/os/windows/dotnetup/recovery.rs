@@ -1,8 +1,10 @@
-use std::{fs, path::Path, process::Output};
+#[cfg(test)]
+use std::fs;
+use std::{path::Path, process::Output};
 
-use super::inventory::validate_manifest;
+use super::inventory::{read_manifest, validate_manifest};
+use crate::input::sha256_path;
 use regex::Regex;
-use sha2::{Digest, Sha256};
 
 #[cfg(windows)]
 pub(super) fn update(
@@ -20,9 +22,9 @@ fn update_with_probe(
     mut probe: impl FnMut(&str) -> bool,
 ) -> color_eyre::Result<Output> {
     use color_eyre::eyre::WrapErr;
-    let digest = Sha256::digest(fs::read(manager).wrap_err("Cannot fingerprint dotnetup before update")?);
+    let digest = sha256_path(manager).wrap_err("Cannot fingerprint dotnetup before update")?;
     let manifest = if let Some((install, path)) = daily {
-        let bytes = fs::read(path).wrap_err("Cannot read daily SDK manifest")?;
+        let bytes = read_manifest(path).wrap_err("Cannot read daily SDK manifest")?;
         let retryable = validate_manifest(&bytes, install)?;
         Some((path, bytes, retryable))
     } else {
@@ -50,12 +52,13 @@ fn update_with_probe(
         return Ok(first);
     }
     eprintln!("dotnetup could not resolve its Microsoft channel. Checking connectivity with HEAD.");
-    if !probe(&captures[1]) {
-        return Ok(first);
-    }
-    if fs::read(manager).ok().map(Sha256::digest) != Some(digest)
-        || manifest.is_some_and(|(path, bytes, _)| fs::read(path).ok() != Some(bytes))
-    {
+    if !crate::runner::retry_after(
+        || probe(&captures[1]),
+        || {
+            Ok(sha256_path(manager).ok() == Some(digest)
+                && manifest.is_none_or(|(path, bytes, _)| read_manifest(path).ok() == Some(bytes)))
+        },
+    )? {
         return Ok(first);
     }
     eprintln!("dotnetup channel reachable again; retrying the same update once.");
@@ -77,25 +80,86 @@ fn update_with_probe(
     Ok(retry)
 }
 
+#[cfg(any(windows, test))]
+fn microsoft_redirect(
+    current: &reqwest::Url,
+    status: reqwest::StatusCode,
+    headers: &reqwest::header::HeaderMap,
+) -> Option<reqwest::Url> {
+    use reqwest::header::{CONTENT_RANGE, LOCATION};
+    if headers.contains_key(CONTENT_RANGE) {
+        return None;
+    }
+    let mut locations = headers.get_all(LOCATION).iter();
+    let location = locations.next()?.to_str().ok()?;
+    if locations.next().is_some() || location.contains('\\') {
+        return None;
+    }
+    let next = current.join(location).ok()?;
+    studio_core::network::checked_redirect(
+        status.as_str(),
+        next.as_str(),
+        &[
+            "aka.ms",
+            "ci.dot.net",
+            "builds.dotnet.microsoft.com",
+            "download.visualstudio.microsoft.com",
+            "dotnetcli.blob.core.windows.net",
+            "dotnetcli.azureedge.net",
+        ],
+    )
+    .ok()??;
+    Some(next)
+}
+
+#[test]
+fn dotnet_channel_accepts_only_a_single_microsoft_location() {
+    use reqwest::{
+        StatusCode, Url,
+        header::{CONTENT_RANGE, HeaderMap, LOCATION},
+    };
+    let url = Url::parse("https://aka.ms/dotnet/dotnetup/preview/dotnetup-win-x64.exe").unwrap();
+    let mut headers = HeaderMap::new();
+    let next = |h: &HeaderMap| microsoft_redirect(&url, StatusCode::MOVED_PERMANENTLY, h);
+    for value in ["https://ci.dot.net/sdk/file.zip?token=fixture", "/dotnet/next"] {
+        headers.insert(LOCATION, value.parse().unwrap());
+        assert!(next(&headers).is_some());
+    }
+    headers.append(LOCATION, "https://ci.dot.net/second".parse().unwrap());
+    assert!(next(&headers).is_none());
+    for value in [
+        "https://ci.dot.net.evil.invalid/path",
+        "https://user@ci.dot.net/path",
+        "http://ci.dot.net/path",
+        "//untrusted.invalid/x",
+        r"https:\\ci.dot.net\x",
+    ] {
+        headers.insert(LOCATION, value.parse().unwrap());
+        assert!(next(&headers).is_none());
+    }
+    headers.insert(LOCATION, "https://ci.dot.net/ok".parse().unwrap());
+    headers.insert(CONTENT_RANGE, "bytes 0-2/100".parse().unwrap());
+    assert!(next(&headers).is_none());
+}
+
 #[cfg(windows)]
 fn reachable(url: &str) -> bool {
     use std::time::Duration;
-    let Ok(client) = reqwest::blocking::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .timeout(Duration::from_secs(15))
-        .build()
-    else {
+    let Ok(client) = crate::maintenance::https::client(Duration::from_secs(15), &[]) else {
         return false;
     };
     for attempt in 0..2 {
         if attempt > 0 {
-            std::thread::sleep(Duration::from_secs(2));
+            crate::ctrlc::backoff(Duration::from_secs(2));
         }
         let Ok(mut current) = reqwest::Url::parse(url) else {
             return false;
         };
         let start = std::time::Instant::now();
         for hop in 0..=10 {
+            if crate::ctrlc::check().is_err() {
+                return false;
+            }
             let Some(remaining) = Duration::from_secs(15).checked_sub(start.elapsed()) else {
                 break;
             };
@@ -104,24 +168,33 @@ fn reachable(url: &str) -> bool {
                 Ok(response) => response,
                 Err(error) => {
                     // Redirect URLs can contain signed query parameters.
-                    eprintln!("Channel probe at {host} failed: {}", error.without_url());
+                    let error = error.without_url();
+                    eprintln!("Channel probe at {host} failed: {error}");
+                    if studio_core::https::retry_delay(1, &error).is_none() {
+                        return false;
+                    }
                     break;
                 }
             };
-            if matches!(response.status().as_u16(), 301 | 302 | 303 | 307 | 308) {
-                let Some(location) = response
-                    .headers()
-                    .get(reqwest::header::LOCATION)
-                    .and_then(|v| v.to_str().ok())
-                else {
-                    break;
+            let status = response.status();
+            if status.is_redirection() {
+                let Some(next) = microsoft_redirect(&current, status, response.headers()) else {
+                    return false;
                 };
-                let Ok(next) = current.join(location) else { break };
-                if next.scheme() != "https" || !next.username().is_empty() || next.password().is_some() {
-                    break;
-                }
                 current = next;
                 continue;
+            }
+            if studio_core::https::temporary_status(status.as_u16())
+                && status != reqwest::StatusCode::TOO_MANY_REQUESTS
+                && studio_core::https::check_backoff(status, response.headers(), Duration::from_secs(2)).is_ok()
+            {
+                break;
+            }
+            if status != reqwest::StatusCode::OK
+                || response.headers().contains_key(reqwest::header::CONTENT_RANGE)
+                || response.headers().contains_key(reqwest::header::LOCATION)
+            {
+                return false;
             }
             let html = response
                 .headers()
@@ -134,14 +207,14 @@ fn reachable(url: &str) -> bool {
                         .trim()
                         .eq_ignore_ascii_case("text/html")
                 });
-            if hop > 0 && response.status().is_success() && current.host_str() != Some("aka.ms") && !html {
+            if hop > 0 && current.host_str() != Some("aka.ms") && !html {
                 return true;
             }
             eprintln!(
                 "Channel probe at {host} returned {} without a usable download redirect.",
-                response.status()
+                status
             );
-            break;
+            return false;
         }
     }
     false

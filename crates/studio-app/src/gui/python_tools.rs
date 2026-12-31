@@ -72,7 +72,7 @@ impl Studio {
     }
 
     fn start_python_inventory(&mut self) {
-        if !cfg!(any(target_os = "macos", windows)) || self.worker.is_some() {
+        if !studio_deployment::environment::NATIVE_RUNTIMES || self.worker.is_some() {
             return;
         }
         self.start_worker("正在读取 uv 工具", |cancel| {
@@ -81,7 +81,7 @@ impl Studio {
     }
 
     fn start_python_redeploy(&mut self) {
-        if !cfg!(any(target_os = "macos", windows))
+        if !studio_deployment::environment::NATIVE_RUNTIMES
             || self.worker.is_some()
             || !self.backup.python_tools.confirmed
         {
@@ -110,7 +110,7 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    cfg!(any(target_os = "macos", windows)) && self.worker.is_none(),
+                    studio_deployment::environment::NATIVE_RUNTIMES && self.worker.is_none(),
                     egui::Button::new(tx("读取已安装 uv 工具", "Read installed uv tools")),
                 )
                 .clicked()
@@ -126,7 +126,7 @@ impl Studio {
             {
                 self.open_file(FileOperation::LoadPythonRequest);
             }
-            ui.label(RichText::new("macOS · Windows · uv tool").color(palette().muted));
+            ui.label(RichText::new("macOS · Windows · Linux · uv tool").color(palette().muted));
         });
         if let Some(inventory) = &self.backup.python_tools.inventory {
             ui.label(lf!(
@@ -335,7 +335,7 @@ impl Studio {
         if primary(
             ui,
             tx("重部署所选 Python 工具", "Redeploy selected Python tools"),
-            cfg!(any(target_os = "macos", windows))
+            studio_deployment::environment::NATIVE_RUNTIMES
                 && self.worker.is_none()
                 && self.backup.python_tools.confirmed
                 && validation.is_ok(),

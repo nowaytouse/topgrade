@@ -47,9 +47,20 @@ brew = r'''#!/usr/bin/python3
 import os, pathlib, signal, subprocess, sys
 args=sys.argv[1:]
 root=pathlib.Path(os.environ["TEST_ROOT"])
+def install_image(staged):
+ keg = root/"Cellar/imagemagick"/("HEAD-" + staged[:7])
+ keg.mkdir(exist_ok=True)
+ source = {"tap":os.environ.get("TEST_RESULT_TAP", "homebrew/core"),"spec":"head",
+           "scm_revision":os.environ.get("TEST_RESULT_REVISION",staged)}
+ (keg/"INSTALL_RECEIPT.json").write_text(__import__("json").dumps({"source":source}))
+ for link in (root/"opt/imagemagick", root/"var/homebrew/linked/imagemagick"):
+  link.unlink()
+  link.symlink_to(keg)
 if args[:2] == ["ruby", "-e"] and args[2].endswith(("CachePrune.run(ARGV, apply: true)", "KegPrune.run(ARGV, apply: true)")):
  assert args[3] == "--" and os.environ["HOMEBREW_NO_INSTALL_CLEANUP"] == "1"
  assert not (root/"state/brew-headsync/ggml-llama-upgrade-active.json").exists()
+ if "CachePrune.run" in args[2]:
+  assert args[4:] == [str(root/"home/projects/fixture project")], args[4:]
  with (root/"events").open("a") as f: f.write("verified cleanup\n")
  sys.exit(0)
 with (root/"events").open("a") as f: f.write("brew " + " ".join(args) + "\n")
@@ -167,6 +178,8 @@ elif args[:1] == ["upgrade"]:
   if args[-1] == "libgit2" and os.environ.get("TEST_CARGO_NEEDS_LIBGIT2"):
    assert os.environ.get("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK") == "1"
    assert (root/"var/homebrew/pinned/llvm").is_symlink()
+  if staged := os.environ.get("TEST_STAGED_HEAD"):
+   install_image(staged)
   still_outdated = set(os.environ.get("TEST_BULK_STILL_OUTDATED", "").splitlines())
   upgraded = [arg.rsplit("/", 1)[-1] for arg in args[1:] if not arg.startswith("--")]
   with (root/"bulk-upgraded").open("a") as tracked:
@@ -192,6 +205,11 @@ elif args[:1] == ["outdated"]:
  if mode == "no-json": print("Error: synthetic formula syntax error",file=sys.stderr); sys.exit(1)
  if "--json=v2" in args:
   entries=[{"name":name,"pinned":mode == "newly-pinned"} for name in found]
+  if entries and (staged := os.environ.get("TEST_STAGED_HEAD")):
+   image = next(e for e in entries if e["name"] == "imagemagick")
+   selected = upgraded.exists() or (root/"jpeg-xl-committed").exists()
+   image.update(installed_versions=["HEAD-" + (staged[:7] if selected else "1111111")],
+                current_version="HEAD-3333333" if selected else "HEAD-2222222")
   if mode == "unselected": entries=[{"name":"not-a-candidate","pinned":False}]
   if mode == "duplicate" and entries: entries.append(dict(entries[0]))
   print(__import__("json").dumps({"formulae":entries,"casks":[]}))
@@ -266,6 +284,9 @@ elif len(args) >= 4 and args[0] == "ruby" and args[2] in ("run", "recover", "rep
   (state/"jpeg-xl-active.json").write_text("{}")
   print("synthetic ABI rebuild failure", file=sys.stderr); sys.exit(45)
  else:
+  if staged := os.environ.get("TEST_STAGED_HEAD"):
+   assert "imagemagick" in args[5:], args
+   install_image(staged)
   (root/"jpeg-xl-committed").touch()
 elif args == ["linkage", "--test"]:
  if os.environ.get("TEST_BATCH_BROKEN") == "1":
@@ -360,6 +381,9 @@ class Fixture:
         self.core = root / "core"
         self.state = root / "state/brew-headsync"
         self.home = root / "home"
+        (self.home / "projects/fixture project/.git").mkdir(parents=True)
+        (self.home / ".config").mkdir()
+        (self.home / ".config/project-deps.json").write_text('{"roots":["~/projects"]}')
         self.bin = root / "bin"
         for directory in (self.core / "Formula/g", self.core / "Formula/l", self.state,
                           self.home / ".local/bin", self.bin, root / "opt", root / "rust-prefix/bin",
@@ -1044,6 +1068,39 @@ def zsh_head_build_jobs(f, drift=False):
     f.assert_restored()
 
 
+def moving_head(f, staged, *, pending=True, error=None, via_jxl=False):
+    keg = f.root / "Cellar/imagemagick/HEAD-1111111"
+    keg.mkdir(parents=True)
+    (keg / "INSTALL_RECEIPT.json").write_text(json.dumps({
+        "source": {"tap": "homebrew/core", "spec": "head", "scm_revision": "1" * 40}
+    }))
+    for link in ("opt/imagemagick", "var/homebrew/linked/imagemagick"):
+        (f.root / link).symlink_to(keg)
+    overrides = {"TEST_INSTALLED": "llvm\nimagemagick", "TEST_OUTDATED": "imagemagick",
+                 "TEST_STAGED_HEAD": staged * 40, "TEST_BULK_STILL_OUTDATED": "imagemagick" if pending else ""}
+    if via_jxl:
+        overrides.update(TEST_INSTALLED="llvm\njpeg-xl\nimagemagick", TEST_OUTDATED="jpeg-xl\nimagemagick",
+                         TEST_JXL_USERS="imagemagick")
+    if error == "tap":
+        overrides["TEST_RESULT_TAP"] = "unrelated/tap"
+    if error == "sha":
+        overrides["TEST_RESULT_REVISION"] = "a" * 40
+    if error == "linkage":
+        overrides["TEST_BATCH_BROKEN"] = "1"
+    result = f.run(**overrides)
+    expected = 0 if via_jxl and staged != "1" else 1
+    attempts = f.events().count("brew upgrade --formula --fetch-HEAD imagemagick")
+    assert attempts == expected, f"Expected {expected} ordinary builds, saw {attempts}\n{result.stdout}"
+    assert bool(result.returncode) == bool(error), result.stdout
+    if not error:
+        assert "VERIFIED_HEAD imagemagick " + staged * 40 in result.stdout, result.stdout
+        assert ("DEFERRED_HEAD imagemagick HEAD-3333333" in result.stdout) == pending, result.stdout
+        assert "STILL_OUTDATED imagemagick" not in result.stdout, result.stdout
+    if error == "unchanged":
+        assert "STILL_OUTDATED imagemagick" in result.stdout, result.stdout
+    f.assert_restored()
+
+
 def linked_sample(f):
     keg = f.root / "Cellar/sample/1.0"
     (keg / "bin").mkdir(parents=True)
@@ -1511,6 +1568,15 @@ cases = [
 ]
 if native:
     cases += [
+        ("JPEG XL consumer already rebuilt at a verified HEAD", lambda f: moving_head(f, "2", via_jxl=True)),
+        ("JPEG XL repair cannot hide an unchanged consumer", lambda f: moving_head(f, "1", error="unchanged", via_jxl=True)),
+        ("JPEG XL repair cannot hide a mismatched receipt", lambda f: moving_head(f, "2", error="sha", via_jxl=True)),
+        ("HEAD moves after staging, do not build twice", lambda f: moving_head(f, "2")),
+        ("HEAD moves before staging, report the staged commit", lambda f: moving_head(f, "3", pending=False)),
+        ("old HEAD is not a successful upgrade", lambda f: moving_head(f, "1", error="unchanged")),
+        ("moved HEAD cannot hide foreign ownership", lambda f: moving_head(f, "2", error="tap")),
+        ("moved HEAD cannot hide a mismatched receipt", lambda f: moving_head(f, "2", error="sha")),
+        ("moved HEAD cannot hide broken linkage", lambda f: moving_head(f, "2", error="linkage")),
         ("JPEG XL and installed dependents use one coordinated upgrade", lambda f: jpeg_xl_abi_transaction(f, "vips\nhomebrew-ffmpeg/ffmpeg/ffmpeg")),
         ("JPEG XL with no declared dependents still uses the transaction", lambda f: jpeg_xl_abi_transaction(f, "")),
         ("JPEG XL rollback stops the rest of the batch", lambda f: jpeg_xl_abi_transaction(f, "vips", True)),

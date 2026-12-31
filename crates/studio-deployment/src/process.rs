@@ -1,20 +1,15 @@
 //! Bounded capture of both pipes. No shell, downloaded script or inherited stdin.
 use anyhow::{Context, Result, ensure};
-#[cfg(any(windows, target_os = "macos"))]
 use std::path::Path;
 use std::{
-    io::Read,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
-const OUTPUT_LIMIT: usize = 1024 * 1024;
 #[cfg(windows)]
 pub(crate) const TASK_TIMEOUT: Duration = Duration::from_secs(90 * 60);
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,13 +32,103 @@ impl Output {
     pub fn diagnostic(&self) -> String {
         format!(
             "exit=0x{:08X}; cancelled={}; timed_out={}\nstdout:\n{}\nstderr:\n{}",
-            self.code, self.cancelled, self.timed_out, self.stdout, self.stderr
+            self.code,
+            self.cancelled,
+            self.timed_out,
+            studio_core::diagnostics::text(&self.stdout),
+            studio_core::diagnostics::text(&self.stderr)
         )
     }
 }
 pub(crate) trait Runner {
     fn run(&mut self, invocation: &Invocation, cancel: &Arc<AtomicBool>) -> Result<Output>;
 }
+
+/// Explicit cancellation is a separate result from a failed installation.
+#[derive(Debug)]
+pub(crate) struct Cancelled;
+impl std::fmt::Display for Cancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Deployment was cancelled")
+    }
+}
+impl std::error::Error for Cancelled {}
+
+pub(crate) fn check_running(cancel: &AtomicBool) -> Result<()> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(Cancelled.into());
+    }
+    Ok(())
+}
+
+/// Only for providers whose command contract requires exit zero. OS servicing
+/// and package-specific absence/reboot codes are interpreted by their adapters.
+pub(crate) fn checked_step(
+    runner: &mut impl Runner,
+    invocation: &Invocation,
+    cancel: &Arc<AtomicBool>,
+    label: &'static str,
+) -> Result<Output> {
+    ensure!(
+        invocation.program.is_absolute(),
+        "{label} executable must be absolute"
+    );
+    check_running(cancel)?;
+    let output = runner.run(invocation, cancel);
+    check_running(cancel)?;
+    let output = output?;
+    if output.cancelled {
+        return Err(Cancelled.into());
+    }
+    ensure!(
+        !output.timed_out,
+        "{label} command timed out. Installed state is unverified."
+    );
+    // Never include stderr, stdout or the command line in installer failure records.
+    ensure!(
+        output.code == 0,
+        "{label} command failed (exit code {}). {}",
+        output.code,
+        if output.stderr.is_empty() {
+            "No error output."
+        } else {
+            "Error output was omitted."
+        }
+    );
+    Ok(output)
+}
+
+#[test]
+fn checked_step_respects_cancellation_at_launch_and_on_runner_error() {
+    struct Racing {
+        calls: usize,
+    }
+    impl Runner for Racing {
+        fn run(&mut self, _: &Invocation, cancel: &Arc<AtomicBool>) -> Result<Output> {
+            self.calls += 1;
+            cancel.store(true, Ordering::Release);
+            anyhow::bail!("private process details")
+        }
+    }
+    let mut runner = Racing { calls: 0 };
+    let mut command = Invocation {
+        program: "relative".into(),
+        args: vec![],
+        vscode_node: false,
+        npm_node: false,
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    assert!(checked_step(&mut runner, &command, &cancel, "test").is_err());
+    assert_eq!(runner.calls, 0);
+    command.program = std::env::current_exe().unwrap();
+    for _ in 0..2 {
+        let error = checked_step(&mut runner, &command, &cancel, "test").unwrap_err();
+        assert!(error.is::<Cancelled>());
+        assert!(!format!("{error:#}").contains("private"));
+    }
+    assert_eq!(runner.calls, 1);
+}
+
 fn configure_npm(command: &mut Command) {
     // npm CLI options pin behavior; remove environment overrides, credentials and Node preloads.
     for (name, _) in std::env::vars_os() {
@@ -69,6 +154,16 @@ fn configure_pip(command: &mut Command) -> Result<()> {
     command.env("PIP_CONFIG_FILE", null).env("NETRC", null);
     Ok(())
 }
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+pub(crate) fn brew_read_only(command: &mut Command) {
+    command
+        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
+        .env("HOMEBREW_NO_ANALYTICS", "1")
+        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
+        .env("HOMEBREW_NO_ENV_HINTS", "1")
+        .env("HOMEBREW_NO_INSTALL_FROM_API", "1");
+}
+
 #[cfg(target_os = "macos")]
 fn configure_macos_inventory(command: &mut Command) {
     // Inventory must not inherit auto-update, runtime injection or alternate store overrides.
@@ -92,12 +187,8 @@ fn configure_macos_inventory(command: &mut Command) {
             command.env_remove(name);
         }
     }
+    brew_read_only(command);
     command
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .env("HOMEBREW_NO_ANALYTICS", "1")
-        .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
-        .env("HOMEBREW_NO_ENV_HINTS", "1")
-        .env("HOMEBREW_NO_INSTALL_FROM_API", "1")
         .env("UV_OFFLINE", "1")
         .env("RUSTUP_AUTO_INSTALL", "0")
         .env("LC_ALL", "C")
@@ -128,7 +219,6 @@ fn network_provider(invocation: &Invocation) -> Option<&'static str> {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn sensitive_environment_name(name: &std::ffi::OsStr) -> bool {
     let upper = name.to_string_lossy().to_ascii_uppercase();
     matches!(
@@ -166,7 +256,9 @@ fn network_arguments(
                     *arg = format!("--registry={}", profile.npm_registry);
                 }
             }
-            options.push("--strict-ssl=true".into());
+            if !args.iter().any(|arg| arg == "--strict-ssl=true") {
+                options.push("--strict-ssl=true".into());
+            }
             match profile.mode {
                 ProxyMode::Manual => options.extend([
                     format!("--proxy={}", profile.proxy_url),
@@ -266,42 +358,19 @@ fn configure_network(
     } else {
         ""
     };
-    for name in ["http_proxy", "HTTP_PROXY", "https_proxy", "HTTPS_PROXY"] {
+    for name in studio_core::network::HTTP_KEYS {
         command.env(name, proxy);
     }
-    for name in ["all_proxy", "ALL_PROXY"] {
+    for name in studio_core::network::ALL_KEYS {
         command.env(name, "");
     }
-    for name in ["no_proxy", "NO_PROXY"] {
+    for name in studio_core::network::NO_PROXY_KEYS {
         command.env(name, bypass);
     }
     command.env("CARGO_HTTP_PROXY", proxy);
     Ok(())
 }
 
-fn capture(mut reader: impl Read) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    let mut buffer = [0u8; 8192];
-    let mut exceeded = false;
-    loop {
-        let read = match reader.read(&mut buffer) {
-            Ok(read) => read,
-            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(error) => return Err(error).context("Read command output pipe"),
-        };
-        if read == 0 {
-            break;
-        }
-        let remaining = OUTPUT_LIMIT.saturating_sub(bytes.len());
-        bytes.extend_from_slice(&buffer[..read.min(remaining)]);
-        exceeded |= read > remaining;
-    }
-    ensure!(
-        !exceeded,
-        "Command output exceeded the 1 MiB per-stream limit; output is incomplete"
-    );
-    Ok(bytes)
-}
 fn decode(bytes: Vec<u8>) -> String {
     const UTF16_LE_BOM: &[u8] = &[0xff, 0xfe];
     if bytes.starts_with(UTF16_LE_BOM) || (bytes.len() > 3 && bytes[1] == 0 && bytes[3] == 0) {
@@ -316,77 +385,254 @@ fn decode(bytes: Vec<u8>) -> String {
             .unwrap_or_else(|error| String::from_utf8_lossy(error.as_bytes()).into_owned())
     }
 }
+#[cfg(any(windows, target_os = "macos", test))]
 pub(crate) fn run_bounded(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
     timeout: Duration,
 ) -> Result<Output> {
+    if invocation.npm_node || invocation.vscode_node {
+        return run_javascript(invocation, cancel, timeout, false);
+    }
     run_configured(invocation, cancel, timeout, |_| {})
 }
-#[cfg(target_os = "macos")]
-pub(crate) fn run_brew_inventory(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
-) -> Result<Output> {
-    ensure!(
-        matches!(
-            invocation.program.to_str(),
-            Some("/opt/homebrew/bin/brew" | "/usr/local/bin/brew")
-        ) && invocation.args == ["list", "--versions", "--json"],
-        "Homebrew inventory requires the supported local list command"
-    );
-    let home = crate::maintenance::account_home()?;
-    run_configured(invocation, cancel, Duration::from_secs(15), |command| {
-        command
-            .env_clear()
-            .current_dir("/")
-            .env("HOME", home)
-            .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-            .env("LC_ALL", "C")
-            .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-            .env("HOMEBREW_NO_ANALYTICS", "1")
-            .env("HOMEBREW_NO_INSTALL_CLEANUP", "1")
-            .env("HOMEBREW_NO_ENV_HINTS", "1")
-            .env("HOMEBREW_NO_INSTALL_FROM_API", "1");
-    })
-}
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
 pub(crate) fn run_inventory(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
     timeout: Duration,
 ) -> Result<Output> {
+    if invocation.npm_node || invocation.vscode_node {
+        return run_javascript(invocation, cancel, timeout, true);
+    }
+    if invocation
+        .args
+        .starts_with(&["install".into(), "--list".into()])
+        || invocation.args == crate::python_tools::list_args()
+    {
+        return runtime(&invocation.program, timeout, None, configure_inventory)?
+            .run(invocation, cancel);
+    }
     run_configured(invocation, cancel, timeout, configure_inventory)
 }
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn run_toolchain(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
+/// Never interpret a warning or a partial list as proof of absence.
+/// uv 0.14 writes its successful empty-list message on the error stream.
+pub(crate) fn clean_inventory(kind: &str, args: &[String], output: &Output) -> bool {
+    output.stderr.trim().is_empty()
+        || (kind == "uv"
+            && args == crate::python_tools::list_args()
+            && studio_core::uv::explicit_empty(&output.stdout, &output.stderr))
+}
+
+pub(crate) fn user_home() -> Result<PathBuf> {
+    ensure!(
+        crate::environment::NATIVE_RUNTIMES,
+        "Unsupported native runtime host"
+    );
+    let name = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
+    let home = studio_core::input::env_directory(name)?;
+    ensure!(home.is_dir(), "A standard absolute user home is required");
+    Ok(home)
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn standard_tool(name: &str) -> Result<PathBuf> {
+    let home = user_home()?;
+    ensure!(matches!(name, "uv" | "mise"), "Unsupported tool");
+    for base in [
+        home.join(".local/bin"),
+        PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/bin"),
+    ] {
+        let path = base.join(name);
+        match studio_core::input::open_program(&path) {
+            Ok(_) => return Ok(path),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        }
+    }
+    #[cfg(target_os = "linux")]
+    {
+        Err(
+            anyhow::Error::new(crate::backup::MissingProvider).context(format!(
+                "Install {name} in a supported standard location first"
+            )),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    anyhow::bail!("Unsupported native runtime host")
+}
+
+use studio_core::input::SelectedFile;
+
+/// Pin the interpreter and the selected JS file together, including during
+/// post-install inventory. The tool's transitive dependencies aren't pinned.
+pub(crate) fn javascript_runner<'a>(
+    program: &Path,
+    cli: &Path,
     timeout: Duration,
-) -> Result<Output> {
-    run_configured(invocation, cancel, timeout, |command| {
+    directory: &'a studio_core::output::Workspace,
+    inventory: bool,
+) -> Result<impl Runner + use<'a>> {
+    struct Script<R> {
+        runtime: R,
+        entry: SelectedFile,
+    }
+    impl<R: Runner> Runner for Script<R> {
+        fn run(&mut self, invocation: &Invocation, cancel: &Arc<AtomicBool>) -> Result<Output> {
+            let cli = Path::new(invocation.args.first().context("Missing CLI entry point")?);
+            let name = match (invocation.npm_node, invocation.vscode_node) {
+                (true, false) => "npm-cli.js",
+                (false, true) => "cli.js",
+                _ => anyhow::bail!("Expected one JavaScript provider"),
+            };
+            ensure!(
+                cli.is_absolute() && cli.file_name().is_some_and(|leaf| leaf == name),
+                "Unexpected CLI entry point"
+            );
+            let check = || -> Result<()> {
+                ensure!(
+                    !studio_core::input::is_link(&cli.symlink_metadata()?),
+                    "Linked CLI entry point"
+                );
+                self.entry.check(cli)?;
+                if invocation.npm_node {
+                    let prefix = invocation
+                        .args
+                        .windows(2)
+                        .find(|args| args[0] == "--prefix")
+                        .context("Missing npm prefix")?;
+                    crate::npm_tools::check_prefix(Path::new(&prefix[1]))?;
+                } else {
+                    let profile = user_home()?.join(".vscode");
+                    studio_core::input::regular_directory_if_present(&profile)?;
+                    studio_core::input::regular_directory_if_present(&profile.join("extensions"))?;
+                }
+                Ok(())
+            };
+            check()?;
+            let output = self.runtime.run(invocation, cancel)?;
+            check()?;
+            Ok(output)
+        }
+    }
+    let runtime = runtime(program, timeout, Some(directory), move |command| {
+        command.current_dir(directory.path());
         for (name, _) in std::env::vars_os() {
-            let upper = name.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("RUSTUP_") || upper.starts_with("CARGO_") {
+            let key = name.to_string_lossy().to_ascii_uppercase();
+            if ["VSCODE_", "ELECTRON_", "NODE_", "NPM_"]
+                .iter()
+                .any(|prefix| key.starts_with(prefix))
+                && key != "ELECTRON_RUN_AS_NODE"
+            {
                 command.env_remove(name);
             }
         }
-        command.env("RUSTUP_AUTO_INSTALL", "0");
+        if command.get_args().next().is_some_and(|arg| {
+            Path::new(arg)
+                .file_name()
+                .is_some_and(|leaf| leaf == "npm-cli.js")
+        }) {
+            command.env("NPM_CONFIG_CACHE", directory.path().join("cache"));
+        }
+        if inventory {
+            configure_inventory(command);
+        }
+    })?;
+    Ok(Script {
+        runtime,
+        entry: SelectedFile::source(cli)?,
     })
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn run_mise(
+#[cfg(any(windows, target_os = "linux", target_os = "macos", test))]
+fn run_javascript(
     invocation: &Invocation,
     cancel: &Arc<AtomicBool>,
     timeout: Duration,
-    workspace: &Path,
+    inventory: bool,
 ) -> Result<Output> {
+    let cli = Path::new(invocation.args.first().context("Missing CLI entry point")?);
+    let directory = studio_core::output::Workspace::new("studio-script-")?;
+    javascript_runner(&invocation.program, cli, timeout, &directory, inventory)?
+        .run(invocation, cancel)
+}
+
+/// Retain one selected executable across inventory, installation and readback.
+/// Some package managers expose a symlink. Pin its target and reject a change
+/// to either the selection or the executable before reporting success.
+pub(crate) fn runtime<'a, F: Fn(&mut Command)>(
+    program: &Path,
+    timeout: Duration,
+    directory: Option<&'a studio_core::output::Workspace>,
+    configure: F,
+) -> Result<impl Runner + use<'a, F>> {
+    struct Native<'a, F> {
+        directory: Option<&'a studio_core::output::Workspace>,
+        program: SelectedFile,
+        timeout: Duration,
+        configure: F,
+    }
+    impl<F: Fn(&mut Command)> Runner for Native<'_, F> {
+        fn run(&mut self, invocation: &Invocation, cancel: &Arc<AtomicBool>) -> Result<Output> {
+            let check = || -> Result<()> {
+                if let Some(work) = self.directory {
+                    work.verify()?;
+                }
+                self.program.check(&invocation.program).map_err(Into::into)
+            };
+            check()?;
+            let mut selected = invocation.clone();
+            selected.program = self.program.path().to_owned();
+            let output = run_configured(&selected, cancel, self.timeout, |command| {
+                for (name, _) in std::env::vars_os() {
+                    let key = name.to_string_lossy().to_ascii_uppercase();
+                    if key.starts_with("DYLD_")
+                        || key.starts_with("LD_")
+                        || matches!(
+                            key.as_str(),
+                            "BASH_ENV" | "ENV" | "NODE_OPTIONS" | "NODE_PATH"
+                        )
+                        || sensitive_environment_name(&name)
+                    {
+                        command.env_remove(name);
+                    }
+                }
+                (self.configure)(command);
+            })?;
+            check()?;
+            Ok(output)
+        }
+    }
+    Ok(Native {
+        program: SelectedFile::program(program)?,
+        timeout,
+        directory,
+        configure,
+    })
+}
+
+pub(crate) fn configure_toolchain(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        let upper = name.to_string_lossy().to_ascii_uppercase();
+        if upper.starts_with("RUSTUP_") || upper.starts_with("CARGO_") {
+            command.env_remove(name);
+        }
+    }
+    command.env("RUSTUP_AUTO_INSTALL", "0");
+}
+
+pub(crate) fn mise_runner(
+    program: &Path,
+    timeout: Duration,
+    directory: &studio_core::output::Workspace,
+) -> Result<impl Runner> {
+    let workspace = directory.path();
     ensure!(
         workspace.is_absolute() && workspace.is_dir(),
         "Mise requires an absolute isolated workspace"
     );
-    run_configured(invocation, cancel, timeout, |command| {
+    runtime(program, timeout, Some(directory), move |command| {
         for (name, _) in std::env::vars_os() {
             let upper = name.to_string_lossy().to_ascii_uppercase();
             if upper.starts_with("MISE_")
@@ -412,109 +658,181 @@ pub(crate) fn run_mise(
             .env("NO_COLOR", "1");
     })
 }
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn run_python_tools(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
+/// Pin both executables before starting a deployment. Only these adapters
+/// may query the reviewed upstream or install to a selected Cargo root.
+pub(crate) fn cargo_runner(
+    program: &Path,
     timeout: Duration,
-) -> Result<Output> {
-    run_configured(invocation, cancel, timeout, configure_python_tools)
-}
-
-#[cfg(target_os = "macos")]
-pub(crate) fn run_cargo_tools(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
-    timeout: Duration,
-    cargo_home: &Path,
-) -> Result<Output> {
+    workspace: &Path,
+) -> Result<impl Runner + use<>> {
     ensure!(
-        invocation
-            .program
+        program
             .file_name()
-            .is_some_and(|name| name == "cargo"),
-        "Cargo tool environment is restricted to the supported Cargo executable"
+            .is_some_and(|name| name == if cfg!(windows) { "cargo.exe" } else { "cargo" }),
+        "Expected the supported Cargo executable"
     );
-    run_configured(invocation, cancel, timeout, |command| {
-        for (name, _) in std::env::vars_os() {
-            let upper = name.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("CARGO_")
-                || upper.starts_with("GIT_")
-                || sensitive_environment_name(&name)
-            {
-                command.env_remove(name);
-            }
-        }
+    let workspace = workspace.to_owned();
+    runtime(program, timeout, None, move |command| {
+        studio_core::git::public_source(command, &workspace);
+        isolate_build_tools(command);
         command
-            .current_dir(cargo_home)
-            .env("CARGO_HOME", cargo_home)
+            .env("CARGO_HOME", &workspace)
             .env("CARGO_TERM_COLOR", "never")
-            .env("RUSTUP_AUTO_INSTALL", "0")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "/usr/bin/false")
-            .env("SSH_ASKPASS", "/usr/bin/false")
-            .env("GIT_ALLOW_PROTOCOL", "https");
+            .env("RUSTUP_AUTO_INSTALL", "0");
+        if command.get_args().any(|arg| arg == "--list") {
+            command.env("CARGO_NET_OFFLINE", "true");
+        }
     })
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn run_git_tools(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
+pub(crate) fn git_source_runner(
+    program: &Path,
     timeout: Duration,
-    isolated_home: &Path,
-) -> Result<Output> {
+    workspace: &Path,
+) -> Result<impl Runner + use<>> {
     ensure!(
-        invocation
-            .program
+        program
             .file_name()
-            .is_some_and(|name| name == "git"),
-        "Git environment is restricted to the supported Git executable"
+            .is_some_and(|name| name == if cfg!(windows) { "git.exe" } else { "git" }),
+        "Expected the supported Git executable"
     );
-    run_configured(invocation, cancel, timeout, |command| {
-        for (name, _) in std::env::vars_os() {
-            let upper = name.to_string_lossy().to_ascii_uppercase();
-            if upper.starts_with("GIT_")
-                || matches!(upper.as_str(), "SSH_ASKPASS")
-                || sensitive_environment_name(&name)
+    let workspace = workspace.to_owned();
+    runtime(program, timeout, None, move |command| {
+        studio_core::git::anonymous(command, &workspace);
+        isolate_build_tools(command);
+    })
+}
+
+fn isolate_build_tools(command: &mut Command) {
+    for (name, _) in std::env::vars_os() {
+        let key = name.to_string_lossy().to_ascii_uppercase();
+        if ["CARGO_", "RUSTUP_", "RUSTC_"]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+            || matches!(
+                key.as_str(),
+                "RUSTFLAGS" | "RUSTC" | "RUSTDOC" | "RUSTDOCFLAGS" | "RUSTC_BOOTSTRAP"
+            )
+        {
+            command.env_remove(name);
+        }
+    }
+}
+
+/// Source resolution is limited to the supported installation paths.
+/// User-reviewed Git settings retain their existing PATH lookup.
+pub(crate) fn git_program(allow_path: bool) -> Result<PathBuf> {
+    #[cfg(windows)]
+    let mut candidates = crate::windows::git_candidates();
+    #[cfg(not(windows))]
+    let mut candidates = if cfg!(target_os = "macos") {
+        vec![
+            PathBuf::from("/opt/homebrew/bin/git"),
+            PathBuf::from("/usr/local/bin/git"),
+            PathBuf::from("/Library/Developer/CommandLineTools/usr/bin/git"),
+            PathBuf::from("/Applications/Xcode.app/Contents/Developer/usr/bin/git"),
+        ]
+    } else {
+        vec![
+            PathBuf::from("/usr/local/bin/git"),
+            PathBuf::from("/usr/bin/git"),
+        ]
+    };
+    #[cfg(target_os = "linux")]
+    candidates.insert(0, user_home()?.join(".local/bin/git"));
+    if allow_path && let Some(path) = std::env::var_os("PATH") {
+        let executable = if cfg!(windows) { "git.exe" } else { "git" };
+        candidates.extend(
+            std::env::split_paths(&path)
+                .filter(|path| path.is_absolute())
+                .map(|path| path.join(executable)),
+        );
+    }
+    for candidate in candidates {
+        match candidate.symlink_metadata() {
+            Ok(metadata) => {
+                #[cfg(windows)]
+                ensure!(
+                    !studio_core::input::is_link(&metadata) && metadata.is_file(),
+                    "Expected a regular Git executable"
+                );
+                #[cfg(not(windows))]
+                ensure!(
+                    metadata.is_file() || metadata.is_symlink(),
+                    "Expected a Git executable"
+                );
+                return Ok(candidate);
+            }
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+                ) =>
             {
-                command.env_remove(name);
+                continue;
+            }
+            Err(error) => return Err(error.into()),
+        }
+    }
+    anyhow::bail!("Install Git in a supported standard location first")
+}
+
+fn validate_git_location(path: &Path) -> Result<()> {
+    ensure!(
+        path.is_absolute(),
+        "Git configuration paths must be absolute"
+    );
+    // Git for Windows returns "key missing" for some verbatim paths,
+    // even if the file exists. Don't translate a device path to a possibly
+    // different destination or treat the profile as empty.
+    #[cfg(windows)]
+    {
+        use std::path::{Component, Prefix};
+        ensure!(
+            matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::UNC(..))),
+            "Git requires a standard drive or UNC path for global settings"
+        );
+    }
+    Ok(())
+}
+
+pub(crate) fn git_config_runner<'a>(
+    git: &Path,
+    timeout: Duration,
+    directory: &'a studio_core::output::Workspace,
+) -> Result<impl Runner + use<'a>> {
+    ensure!(
+        git.file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(if cfg!(windows) {
+                "git.exe"
+            } else {
+                "git"
+            })),
+        "Expected a Git executable"
+    );
+    // Relative overrides resolve against the subprocess directory. Refuse to
+    // redirect an existing profile to the isolated working directory.
+    if let Some(value) = std::env::var_os("GIT_CONFIG_GLOBAL") {
+        validate_git_location(Path::new(&value))?;
+    } else {
+        for name in ["HOME", "XDG_CONFIG_HOME"] {
+            if let Some(value) = std::env::var_os(name).filter(|v| !v.is_empty()) {
+                validate_git_location(Path::new(&value))?;
             }
         }
-        command
-            .current_dir(isolated_home)
-            .env("HOME", isolated_home)
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_ASKPASS", "/usr/bin/false")
-            .env("SSH_ASKPASS", "/usr/bin/false")
-            .env("GIT_ALLOW_PROTOCOL", "https");
-    })
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn run_git_config(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
-    timeout: Duration,
-) -> Result<Output> {
-    ensure!(
-        invocation.program.file_name().is_some_and(|name| {
-            name.to_string_lossy().eq_ignore_ascii_case("git")
-                || name.to_string_lossy().eq_ignore_ascii_case("git.exe")
-        }),
-        "Git configuration is restricted to the supported Git executable"
-    );
-    run_configured(invocation, cancel, timeout, |command| {
+    }
+    runtime(git, timeout, Some(directory), move |command| {
         for (name, _) in std::env::vars_os() {
             if should_remove_git_environment(&name) {
                 command.env_remove(name);
             }
         }
         command
+            .current_dir(directory.path())
+            .env(
+                "GIT_CEILING_DIRECTORIES",
+                directory.path().parent().unwrap_or(directory.path()),
+            )
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_TERMINAL_PROMPT", "0");
     })
@@ -524,8 +842,7 @@ fn should_remove_git_environment(name: &std::ffi::OsStr) -> bool {
     let upper = name.to_string_lossy().to_ascii_uppercase();
     upper.starts_with("GIT_") && upper != "GIT_CONFIG_GLOBAL"
 }
-#[cfg(any(windows, target_os = "macos", test))]
-fn configure_python_tools(command: &mut Command) {
+pub(crate) fn configure_python_tools(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
         if upper.starts_with("UV_")
@@ -542,21 +859,10 @@ fn configure_python_tools(command: &mut Command) {
         .env_remove("UV_OFFLINE")
         .env("UV_NO_CONFIG", "1")
         .env("UV_PYTHON_DOWNLOADS", "never");
+    if command.get_args().take(2).eq(["tool", "list"]) {
+        command.env("UV_OFFLINE", "1");
+    }
 }
-#[cfg(any(windows, target_os = "macos", test))]
-fn configure_python_inventory(command: &mut Command) {
-    configure_python_tools(command);
-    command.env("UV_OFFLINE", "1");
-}
-#[cfg(any(windows, target_os = "macos"))]
-pub(crate) fn run_python_inventory(
-    invocation: &Invocation,
-    cancel: &Arc<AtomicBool>,
-    timeout: Duration,
-) -> Result<Output> {
-    run_configured(invocation, cancel, timeout, configure_python_inventory)
-}
-#[cfg(any(windows, test))]
 fn configure_inventory(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let upper = name.to_string_lossy().to_ascii_uppercase();
@@ -567,6 +873,12 @@ fn configure_inventory(command: &mut Command) {
         {
             command.env_remove(name);
         }
+    }
+    if command.get_args().take(2).eq(["tool", "list"]) {
+        configure_python_tools(command);
+    }
+    if command.get_args().take(2).eq(["install", "--list"]) {
+        command.env("CARGO_NET_OFFLINE", "true");
     }
     command
         .env("RUSTUP_AUTO_INSTALL", "0")
@@ -599,16 +911,13 @@ pub(crate) fn run_configured(
         invocation.args.clone()
     };
     let mut command = Command::new(&invocation.program);
-    command
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+    command.args(&args);
     if invocation.vscode_node {
         ensure!(
             invocation.program.file_name().is_some_and(|name| {
-                name.to_string_lossy().eq_ignore_ascii_case("Code.exe")
+                (cfg!(windows) && name.eq_ignore_ascii_case("Code.exe"))
                     || (cfg!(target_os = "macos") && name == "Electron")
+                    || (cfg!(target_os = "linux") && name == "code")
             }),
             "VS Code node environment is restricted to the supported Code executable"
         );
@@ -621,11 +930,12 @@ pub(crate) fn run_configured(
         ensure!(
             !invocation.vscode_node
                 && invocation.program.file_name().is_some_and(|name| {
-                    name.to_string_lossy().eq_ignore_ascii_case("node.exe")
-                        || (cfg!(target_os = "macos") && name == "node")
+                    (cfg!(windows) && name.eq_ignore_ascii_case("node.exe"))
+                        || (cfg!(any(target_os = "macos", target_os = "linux")) && name == "node")
                 }),
             "npm environment is restricted to the supported Node executable"
         );
+        command.env_remove("ELECTRON_RUN_AS_NODE");
         configure_npm(&mut command);
     }
     #[cfg(any(windows, test))]
@@ -646,105 +956,37 @@ pub(crate) fn run_configured(
     if let Some(profile) = &network {
         configure_network(&mut command, invocation, profile)?;
     }
-    let mut child = command
-        .spawn()
-        .with_context(|| format!("Spawn {}", invocation.program.display()))?;
-    let stdout = child.stdout.take().context("Missing command stdout pipe")?;
-    let stderr = child.stderr.take().context("Missing command stderr pipe")?;
-    let (out_tx, out_rx) = mpsc::channel();
-    let (err_tx, err_rx) = mpsc::channel();
-    let out_thread = thread::spawn(move || {
-        let _ = out_tx.send(capture(stdout));
-    });
-    let err_thread = thread::spawn(move || {
-        let _ = err_tx.send(capture(stderr));
-    });
-    let started = Instant::now();
-    let mut cancelled = false;
-    let mut timed_out = false;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break Ok(status),
-            Ok(None) => {}
-            Err(error) => {
-                let killed = child.kill();
-                let waited = child.wait();
-                break Err(anyhow::anyhow!(
-                    "Wait for command failed: {error}; kill={killed:?}; reap={waited:?}"
-                ));
-            }
-        }
-        cancelled = cancel.load(Ordering::Acquire);
-        timed_out = started.elapsed() >= timeout;
-        if cancelled || timed_out {
-            let killed = child.kill();
-            let waited = child.wait();
-            match waited {
-                Ok(status) => {
-                    if let Err(error) = killed
-                        && status.success()
-                    {
-                        break Err(anyhow::anyhow!(
-                            "Command completed while termination failed: {error}; completion is uncertain"
-                        ));
-                    }
-                    break Ok(status);
-                }
-                Err(error) => {
-                    break Err(anyhow::anyhow!(
-                        "Unable to reap cancelled/timed out command: {error}; kill={killed:?}"
-                    ));
-                }
-            }
-        }
-        thread::sleep(Duration::from_millis(50));
-    }?;
-    // A descendant can retain an inherited pipe after the direct child exits.
-    // Bound that wait and report incomplete capture rather than blocking shutdown.
-    let capture_deadline = Instant::now() + Duration::from_secs(2);
-    let primary = format!(
-        "Command exit={:?}; cancelled={cancelled}; timed_out={timed_out}. Output capture incomplete",
-        status.code()
-    );
-    let stdout = out_rx
-        .recv_timeout(capture_deadline.saturating_duration_since(Instant::now()))
-        .with_context(|| {
-            format!("{primary}: stdout did not close; a descendant may still be running")
-        })?
-        .with_context(|| primary.clone())?;
-    let stderr = err_rx
-        .recv_timeout(capture_deadline.saturating_duration_since(Instant::now()))
-        .with_context(|| {
-            format!("{primary}: stderr did not close; a descendant may still be running")
-        })?
-        .with_context(|| primary.clone())?;
-    out_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("stdout reader panicked"))?;
-    err_thread
-        .join()
-        .map_err(|_| anyhow::anyhow!("stderr reader panicked"))?;
+    #[cfg(windows)]
+    let guard = studio_platform::WinGetAlias::for_program(&invocation.program)?;
+    #[cfg(not(windows))]
+    let guard = None::<std::fs::File>;
+    let result = studio_core::process::run_guarded(
+        &mut command,
+        timeout,
+        || cancel.load(Ordering::Acquire),
+        guard,
+    )?;
     Ok(Output {
-        code: status.code().map(|c| c as u32).unwrap_or(u32::MAX),
-        stdout: decode(stdout),
-        stderr: decode(stderr),
-        cancelled,
-        timed_out,
+        code: result
+            .status
+            .and_then(|s| s.code())
+            .map(|c| c as u32)
+            .unwrap_or(u32::MAX),
+        stdout: decode(result.stdout),
+        stderr: decode(result.stderr),
+        cancelled: result.cancelled,
+        timed_out: result.timed_out,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::{self, Write};
-    struct Broken;
-    impl Read for Broken {
-        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
-            Err(io::Error::other("injected pipe error"))
-        }
-    }
-
-    #[cfg(target_os = "macos")]
+    use std::{
+        io::{self, Write},
+        thread,
+    };
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     #[test]
     fn cargo_and_git_tools_use_isolated_working_directories() {
         use std::{fs, os::unix::fs::PermissionsExt, sync::atomic::AtomicU64};
@@ -779,19 +1021,18 @@ mod tests {
             vscode_node: false,
             npm_node: false,
         };
-        let cargo_output = run_cargo_tools(
-            &invocation(cargo),
-            &cancel,
-            Duration::from_secs(5),
-            &cargo_home,
-        )
-        .unwrap();
+        let cargo_output = cargo_runner(&cargo, Duration::from_secs(5), &cargo_home)
+            .unwrap()
+            .run(&invocation(cargo), &cancel)
+            .unwrap();
         assert_eq!(
             cargo_output.stdout.trim(),
             fs::canonicalize(&cargo_home).unwrap().to_string_lossy()
         );
-        let git_output =
-            run_git_tools(&invocation(git), &cancel, Duration::from_secs(5), &git_home).unwrap();
+        let git_output = git_source_runner(&git, Duration::from_secs(5), &git_home)
+            .unwrap()
+            .run(&invocation(git), &cancel)
+            .unwrap();
         assert_eq!(
             git_output.stdout.trim(),
             fs::canonicalize(&git_home).unwrap().to_string_lossy()
@@ -991,11 +1232,6 @@ mod tests {
         assert_eq!(unsupported.get_envs().count(), 0);
     }
 
-    #[test]
-    fn capture_failures_and_limits_are_errors() {
-        assert!(capture(Broken).is_err());
-        assert!(capture(io::Cursor::new(vec![b'x'; OUTPUT_LIMIT + 1])).is_err());
-    }
     #[test]
     fn child_fixture() {
         if let Ok(mode) = std::env::var("LTSC_DEPLOYMENT_CHILD") {
@@ -1208,7 +1444,8 @@ mod tests {
     #[test]
     fn uv_inventory_is_offline_and_uses_the_same_sanitized_store_paths_as_deployment() {
         let mut command = Command::new("unused");
-        configure_python_inventory(&mut command);
+        command.args(["tool", "list"]);
+        configure_python_tools(&mut command);
         let env: std::collections::BTreeMap<_, _> = command.get_envs().collect();
         assert_eq!(
             env.get(std::ffi::OsStr::new("UV_OFFLINE")),
@@ -1295,6 +1532,26 @@ mod tests {
     fn utf8_decode_handles_valid_text_and_malformed_bytes() {
         assert_eq!(decode("部署完成".as_bytes().to_vec()), "部署完成");
         assert_eq!(decode(b"status: \xff".to_vec()), "status: \u{fffd}");
+    }
+
+    #[test]
+    fn git_profile_locations_must_resolve_outside_the_working_directory() {
+        assert!(validate_git_location(Path::new("relative/profile")).is_err());
+        #[cfg(windows)]
+        {
+            assert!(validate_git_location(Path::new(r"D:\测试 用户\.gitconfig")).is_ok());
+            assert!(validate_git_location(Path::new(r"\\server\files\profile")).is_ok());
+            for path in [
+                r"\\?\D:\测试\.gitconfig",
+                r"\\.\pipe\config",
+                r"\\?\UNC\server\files\profile",
+                r"D:relative",
+            ] {
+                assert!(validate_git_location(Path::new(path)).is_err());
+            }
+        }
+        #[cfg(unix)]
+        assert!(validate_git_location(Path::new("/tmp/测试 用户/.gitconfig")).is_ok());
     }
 
     #[test]

@@ -1,27 +1,31 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-#[cfg(any(windows, target_os = "macos"))]
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, OpenOptions},
-    io::Read,
+    fs,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
-#[cfg(any(windows, target_os = "macos", test))]
+#[cfg(test)]
 use std::{
-    io::Write,
     process,
     sync::atomic::{AtomicU64, Ordering},
 };
 
 const MAX_TOOLS: usize = 512;
 const MAX_REQUEST_BYTES: u64 = 1024 * 1024;
-#[cfg(any(windows, target_os = "macos", test))]
 const MAX_LOCK_BYTES: u64 = 4 * 1024 * 1024;
-#[cfg(any(windows, target_os = "macos", test))]
-const LOCK_PLATFORMS: &str = "macos-arm64,macos-x64,windows-x64";
+// Preserve existing Mac/Windows lock targets. Include the local Linux host
+// when consuming the generated lock there.
+fn lock_platforms() -> Result<&'static str> {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("linux", "x86_64") => Ok("macos-arm64,macos-x64,windows-x64,linux-x64"),
+        ("linux", "aarch64") => Ok("macos-arm64,macos-x64,windows-x64,linux-arm64"),
+        ("linux", _) => anyhow::bail!("Unsupported Linux mise lock target"),
+        _ => Ok("macos-arm64,macos-x64,windows-x64"),
+    }
+}
 
 pub const CORE_RUNTIMES: &[&str] = &[
     "bun", "deno", "dotnet", "go", "java", "node", "python", "ruby", "zig",
@@ -120,7 +124,6 @@ fn validate_version_request(version: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn version_is_concrete(version: &str) -> bool {
     version.matches('.').count() >= 2
 }
@@ -161,28 +164,8 @@ pub fn save(request: &Request, path: &Path) -> Result<()> {
 }
 
 pub fn load(path: &Path) -> Result<Request> {
-    let metadata = fs::symlink_metadata(path).context("Inspect mise request")?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "Mise request must be a regular file"
-    );
-    ensure!(
-        metadata.len() <= MAX_REQUEST_BYTES,
-        "Mise request exceeds the 1 MiB limit"
-    );
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .context("Open mise request")?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_REQUEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Read mise request")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_REQUEST_BYTES,
-        "Mise request exceeds the 1 MiB limit"
-    );
-    let request: Request = serde_json::from_slice(&bytes).context("Parse mise request")?;
+    let request = studio_core::json::read(path, MAX_REQUEST_BYTES)
+        .context("Read mise request as JSON within the 1 MiB limit")?;
     validate(&request)?;
     Ok(request)
 }
@@ -197,7 +180,7 @@ struct ListEntry {
 
 pub fn parse_inventory(output: &str) -> Result<Vec<InstalledRuntime>> {
     let listing: BTreeMap<String, Vec<ListEntry>> =
-        serde_json::from_str(output).context("Parse mise core inventory JSON")?;
+        studio_core::json::decode(output.as_bytes()).context("Parse mise core inventory JSON")?;
     let mut found = BTreeMap::new();
     for (raw_name, entries) in listing {
         let name = match raw_name.as_str() {
@@ -226,28 +209,32 @@ pub fn parse_inventory(output: &str) -> Result<Vec<InstalledRuntime>> {
             }
             validate_version_request(&entry.version)
                 .context("Mise returned an invalid installed version")?;
-            found.insert(
-                (name.clone(), entry.version.clone()),
-                InstalledRuntime {
-                    name: name.clone(),
-                    version: entry.version,
-                    scheduled_for_pruning: entry.scheduled_for_pruning,
-                },
+            ensure!(
+                found
+                    .insert(
+                        (name.clone(), entry.version.clone()),
+                        InstalledRuntime {
+                            name: name.clone(),
+                            version: entry.version,
+                            scheduled_for_pruning: entry.scheduled_for_pruning,
+                        },
+                    )
+                    .is_none(),
+                "Ambiguous duplicate mise runtime"
             );
         }
     }
     Ok(found.into_values().collect())
 }
 
+#[cfg(not(any(windows, target_os = "macos")))]
 pub fn mise_program() -> Result<PathBuf> {
-    let home_variable = if cfg!(windows) { "USERPROFILE" } else { "HOME" };
-    let home = PathBuf::from(
-        std::env::var_os(home_variable).context("User home directory is unavailable")?,
-    );
-    ensure!(
-        home.is_absolute() && home.is_dir(),
-        "A standard absolute user home is required to locate mise"
-    );
+    crate::process::standard_tool("mise")
+}
+
+#[cfg(any(windows, target_os = "macos"))]
+pub fn mise_program() -> Result<PathBuf> {
+    let home = crate::process::user_home()?;
     let executable = if cfg!(windows) { "mise.exe" } else { "mise" };
     let mut candidates = vec![home.join(".local/bin").join(executable)];
     #[cfg(target_os = "macos")]
@@ -258,9 +245,18 @@ pub fn mise_program() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(local_app_data).join("Microsoft/WinGet/Links/mise.exe"));
+            candidates.push(
+                studio_core::input::configured_directory("LOCALAPPDATA", Some(local_app_data))?
+                    .join("Microsoft/WinGet/Links/mise.exe"),
+            );
         }
-        candidates.push(home.join("scoop/shims/mise.exe"));
+        // Retain the executable behind a standard Scoop installation, not
+        // just its launcher whose .shim could change between invocations.
+        // Do not add arbitrary SCOOP roots to this search list.
+        let scoop = home.join("scoop");
+        candidates.push(scoop.join("apps/mise/current/bin/mise.exe"));
+        candidates.push(scoop.join("apps/mise/current/mise.exe"));
+        candidates.push(scoop.join("shims/mise.exe"));
     }
     if let Some(path) = std::env::var_os("PATH") {
         candidates.extend(std::env::split_paths(&path).map(|directory| directory.join(executable)));
@@ -277,40 +273,28 @@ pub fn mise_program() -> Result<PathBuf> {
 }
 
 pub fn capture(cancel: Arc<AtomicBool>) -> Result<Vec<InstalledRuntime>> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let program = mise_program()?;
-        let workspace = Workspace::create()?;
-        let result = step(
-            &mut InventoryRunner {
-                timeout: Duration::from_secs(60),
-                workspace: workspace.0.clone(),
-            },
-            &program,
-            &list_args(),
-            &cancel,
-        );
-        let cleanup = workspace.cleanup();
-        let text = match (result, cleanup) {
-            (Ok(text), Ok(())) => text,
-            (Err(error), Ok(())) => return Err(error),
-            (Ok(_), Err(error)) => return Err(error.context("Clean up mise inventory workspace")),
-            (Err(error), Err(cleanup)) => {
-                return Err(error.context(format!(
-                    "Mise inventory workspace cleanup also failed: {cleanup}"
-                )));
-            }
-        };
-        parse_inventory(&text)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = cancel;
-        anyhow::bail!("Native mise runtime inventory requires macOS or Windows")
-    }
+    let program = mise_program()?;
+    let mut workspace = workspace()?;
+    let result = step(
+        &mut crate::process::mise_runner(&program, Duration::from_secs(60), &workspace)?,
+        &program,
+        &list_args(),
+        &cancel,
+    );
+    let cleanup = workspace.cleanup();
+    let text = match (result, cleanup) {
+        (Ok(text), Ok(())) => text,
+        (Err(error), Ok(())) => return Err(error),
+        (Ok(_), Err(error)) => return Err(error).context("Clean up mise inventory workspace"),
+        (Err(error), Err(cleanup)) => {
+            return Err(error.context(format!(
+                "Mise inventory workspace cleanup also failed: {cleanup}"
+            )));
+        }
+    };
+    parse_inventory(&text)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn list_args() -> Vec<String> {
     [
         "--no-config",
@@ -325,161 +309,38 @@ fn list_args() -> Vec<String> {
     .collect()
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-struct Native {
-    timeout: Duration,
-    workspace: PathBuf,
+fn workspace() -> Result<studio_core::output::Workspace> {
+    let workspace = studio_core::output::Workspace::new("devenv-studio-mise-")
+        .context("Create isolated mise workspace")?;
+    fs::create_dir(workspace.path().join("global-config"))
+        .context("Create isolated mise global config directory")?;
+    write_new(&workspace.path().join("system-config.toml"), b"")
+        .context("Create isolated mise system config")?;
+    Ok(workspace)
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-impl crate::process::Runner for Native {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<crate::process::Output> {
-        crate::process::run_mise(invocation, cancel, self.timeout, &self.workspace)
-    }
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-struct InventoryRunner {
-    timeout: Duration,
-    workspace: PathBuf,
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-impl crate::process::Runner for InventoryRunner {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<crate::process::Output> {
-        crate::process::run_mise(invocation, cancel, self.timeout, &self.workspace)
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-struct Cancelled;
-#[cfg(any(windows, target_os = "macos", test))]
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("mise runtime deployment was cancelled")
-    }
-}
-#[cfg(any(windows, target_os = "macos", test))]
-impl std::fmt::Debug for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Cancelled")
-    }
-}
-#[cfg(any(windows, target_os = "macos", test))]
-impl std::error::Error for Cancelled {}
-
-#[cfg(any(windows, target_os = "macos"))]
-struct Workspace(PathBuf);
-
-#[cfg(any(windows, target_os = "macos"))]
-impl Workspace {
-    fn create() -> Result<Self> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
-        let parent = fs::canonicalize(std::env::temp_dir())
-            .context("Resolve temporary directory for isolated mise configuration")?;
-        ensure!(
-            parent.is_absolute() && parent.is_dir(),
-            "An absolute temporary directory is required for mise"
-        );
-        for _ in 0..64 {
-            let stamp = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .context("System clock is before the Unix epoch")?
-                .as_nanos();
-            let path = parent.join(format!(
-                "devenv-studio-mise-{}-{stamp}-{}",
-                process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            match fs::create_dir(&path) {
-                Ok(()) => {
-                    let workspace = Self(path);
-                    fs::create_dir(workspace.0.join("global-config"))
-                        .context("Create isolated mise global config directory")?;
-                    write_new(&workspace.0.join("system-config.toml"), b"")
-                        .context("Create isolated mise system config")?;
-                    return Ok(workspace);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(error).context("Create isolated mise workspace"),
-            }
-        }
-        anyhow::bail!("Could not allocate a unique mise workspace")
-    }
-
-    fn cleanup(&self) -> Result<()> {
-        fs::remove_dir_all(&self.0).context("Remove temporary mise workspace")
-    }
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-impl Drop for Workspace {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
-    }
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
 fn write_new(path: &Path, contents: &[u8]) -> Result<()> {
-    let mut file = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(path)
-        .with_context(|| format!("Create {}", path.display()))?;
-    file.write_all(contents)
-        .with_context(|| format!("Write {}", path.display()))?;
-    file.sync_all()
-        .with_context(|| format!("Sync {}", path.display()))
+    studio_core::output::publish(path, contents, studio_core::output::Policy::Create, |_| {
+        Ok(())
+    })
+    .with_context(|| format!("Create and verify {}", path.display()))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
-fn copy_generated(source: &Path, destination: &Path, max_bytes: u64) -> Result<()> {
-    let metadata = fs::symlink_metadata(source)
-        .with_context(|| format!("Inspect generated mise file {}", source.display()))?;
-    ensure!(
-        metadata.file_type().is_file() && metadata.len() <= max_bytes,
-        "Generated mise file is not a bounded regular file"
-    );
-    let mut input = OpenOptions::new()
-        .read(true)
-        .open(source)
-        .with_context(|| format!("Open generated mise file {}", source.display()))?;
-    let mut output = OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(destination)
-        .with_context(|| format!("Create evidence file {}", destination.display()))?;
-    let copied = std::io::copy(&mut input, &mut output)
-        .with_context(|| format!("Copy generated mise file {}", source.display()))?;
-    ensure!(
-        copied <= max_bytes,
-        "Generated mise file exceeds its size limit"
-    );
-    output
-        .sync_all()
-        .with_context(|| format!("Sync evidence file {}", destination.display()))
+fn copy_generated(source: &Path, destination: &Path, max_bytes: u64) -> Result<Vec<u8>> {
+    let bytes = studio_core::input::read_regular(source, max_bytes)
+        .with_context(|| format!("Read bounded generated mise file {}", source.display()))?;
+    write_new(destination, &bytes).context("Save generated mise evidence")?;
+    Ok(bytes)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn step(
     runner: &mut impl crate::process::Runner,
     program: &Path,
     args: &[String],
     cancel: &Arc<AtomicBool>,
 ) -> Result<String> {
-    ensure!(program.is_absolute(), "mise location must be absolute");
-    if cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    let output = runner.run(
+    Ok(crate::process::checked_step(
+        runner,
         &crate::process::Invocation {
             program: program.to_path_buf(),
             args: args.to_vec(),
@@ -487,22 +348,11 @@ fn step(
             npm_node: false,
         },
         cancel,
-    )?;
-    if output.cancelled || cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    ensure!(
-        !output.timed_out,
-        "mise command timed out; installed state is unverified"
-    );
-    ensure!(
-        output.code == 0,
-        "mise command failed; installed state is unverified"
-    );
-    Ok(output.stdout)
+        "mise",
+    )?
+    .stdout)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn latest_args(runtime: &RuntimeRequest) -> Vec<String> {
     [
         "--no-config".to_owned(),
@@ -513,7 +363,6 @@ fn latest_args(runtime: &RuntimeRequest) -> Vec<String> {
     .collect()
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn workspace_args(workspace: &Path, command: &str, tail: &[&str]) -> Vec<String> {
     let mut args = vec![
         "--cd".to_owned(),
@@ -528,7 +377,6 @@ fn workspace_args(workspace: &Path, command: &str, tail: &[&str]) -> Vec<String>
     args
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn resolved_toml(runtimes: &[RuntimeResult]) -> Result<String> {
     let resolved = runtimes
         .iter()
@@ -542,52 +390,39 @@ fn resolved_toml(runtimes: &[RuntimeResult]) -> Result<String> {
 
 pub fn configure(request: Request, cancel: Arc<AtomicBool>) -> Result<Report> {
     validate(&request)?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let program = mise_program()?;
-        let history = crate::environment::create_history(&studio_platform::data_directory()?)?;
-        crate::network::record_current(&history.join("network.json"))?;
-        let workspace = Workspace::create()?;
-        let mut result = run_recorded(
-            &mut Native {
-                timeout: Duration::from_secs(90 * 60),
-                workspace: workspace.0.clone(),
-            },
-            &program,
-            &request,
-            &cancel,
-            &mut |name, value| studio_core::export_document(value, &history.join(name)),
-            &history,
-            &workspace.0,
-        )
-        .with_context(|| format!(
-            "mise runtime evidence: {}. Selected runtimes may be partly installed; inspect before retrying.",
-            history.display()
-        ));
-        if let Err(error) = workspace.cleanup() {
-            match &mut result {
-                Ok(report) => report.detail.push_str(&format!(
-                    " Temporary mise workspace cleanup failed: {} ({error})",
-                    workspace.0.display()
-                )),
-                Err(primary) => {
-                    *primary = anyhow::anyhow!(
-                        "{primary:#}; temporary mise workspace cleanup failed: {} ({error})",
-                        workspace.0.display()
-                    );
-                }
+    let program = mise_program()?;
+    let history = crate::environment::deployment_history(&cancel)?;
+    let mut workspace = workspace()?;
+    let mut result = run_recorded(
+        &mut crate::process::mise_runner(&program, Duration::from_secs(90 * 60), &workspace)?,
+        &program,
+        &request,
+        &cancel,
+        &mut |name, value| studio_core::export_document(value, &history.join(name)),
+        &history,
+        workspace.path(),
+    )
+    .with_context(|| format!(
+        "mise runtime evidence: {}. Selected runtimes may be partly installed; inspect before retrying.",
+        history.display()
+    ));
+    if let Err(error) = workspace.cleanup() {
+        match &mut result {
+            Ok(report) => report.detail.push_str(&format!(
+                " Temporary mise workspace cleanup failed: {} ({error})",
+                workspace.path().display()
+            )),
+            Err(primary) => {
+                *primary = anyhow::anyhow!(
+                    "{primary:#}; temporary mise workspace cleanup failed: {} ({error})",
+                    workspace.path().display()
+                );
             }
         }
-        result
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = cancel;
-        anyhow::bail!("Native mise runtime deployment requires macOS or Windows")
-    }
+    result
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn run_recorded(
     runner: &mut impl crate::process::Runner,
     program: &Path,
@@ -599,38 +434,25 @@ fn run_recorded(
 ) -> Result<Report> {
     validate(request)?;
     let before = parse_inventory(&step(runner, program, &list_args(), cancel)?)?;
-    persist(
-        "before.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "provider": "mise-core",
+    crate::environment::record_start(
+        persist,
+        "mise-core",
+        serde_json::json!({
             "runtimes": before,
             "custom_mise_and_xdg_paths": "Ignored; the standard per-user mise data directory is used."
         }),
-    )
-    .context("Persist mise runtime baseline before deployment")?;
-    persist(
-        "request.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "started",
-            "provider": "mise-core",
+        serde_json::json!({
             "request": request,
             "configuration": "Temporary generated mise.toml only; user/system configs, tasks, plugins and hooks are isolated.",
-            "automatic_rollback": false,
-            "completion": "Unknown until result.json is present."
         }),
-    )
-    .context("Persist mise runtime request before deployment")?;
+    )?;
 
     let mut lock_path = None;
     let mut manifest_path = None;
     let mut resolved = Vec::<RuntimeResult>::with_capacity(request.runtimes.len());
     let deployment: Result<(Vec<RuntimeResult>, Vec<InstalledRuntime>)> = (|| {
         for runtime in &request.runtimes {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Cancelled.into());
-            }
+            crate::process::check_running(cancel)?;
             let version = if version_is_concrete(&runtime.version) {
                 runtime.version.clone()
             } else {
@@ -673,15 +495,41 @@ fn run_recorded(
             .context("Persist generated mise manifest")?;
         manifest_path = Some(evidence_manifest);
 
-        let lock_args = workspace_args(workspace, "lock", &["--platform", LOCK_PLATFORMS]);
+        let lock_args = workspace_args(workspace, "lock", &["--platform", lock_platforms()?]);
         step(runner, program, &lock_args, cancel)
             .context("Generate cross-platform mise.lock before installation")?;
         let workspace_lock = workspace.join("mise.lock");
         let evidence_lock = evidence_dir.join("mise.lock");
-        copy_generated(&workspace_lock, &evidence_lock, MAX_LOCK_BYTES)
+        let expected_lock = copy_generated(&workspace_lock, &evidence_lock, MAX_LOCK_BYTES)
             .context("Persist generated mise.lock before installation")?;
         lock_path = Some(evidence_lock);
 
+        let verify_files = || -> Result<()> {
+            ensure!(
+                studio_core::input::read_regular(&workspace_manifest, MAX_REQUEST_BYTES)?
+                    == manifest.as_bytes()
+                    && studio_core::input::read_regular(
+                        manifest_path
+                            .as_deref()
+                            .context("Missing manifest evidence")?,
+                        MAX_REQUEST_BYTES
+                    )? == manifest.as_bytes(),
+                "The reviewed mise manifest changed"
+            );
+            let lock = studio_core::input::read_regular(&workspace_lock, MAX_LOCK_BYTES)?;
+            ensure!(
+                !lock.trim_ascii().is_empty()
+                    && lock == expected_lock
+                    && lock
+                        == studio_core::input::read_regular(
+                            lock_path.as_deref().context("Missing lock evidence")?,
+                            MAX_LOCK_BYTES
+                        )?,
+                "The reviewed mise lock is empty or changed"
+            );
+            Ok(())
+        };
+        verify_files()?;
         let install_args = workspace_args(workspace, "install", &["--yes", "--locked"]);
         step(runner, program, &install_args, cancel)
             .context("Install selected core runtimes from the generated lockfile")?;
@@ -695,8 +543,10 @@ fn run_recorded(
             }),
         )
         .context("Persist mise runtime state after deployment")?;
+        verify_files()?;
         let observed: BTreeSet<_> = installed
             .iter()
+            .filter(|runtime| !runtime.scheduled_for_pruning)
             .map(|runtime| (runtime.name.as_str(), runtime.version.as_str()))
             .collect();
         let previous: BTreeSet<_> = before
@@ -718,9 +568,7 @@ fn run_recorded(
         Ok((resolved.clone(), installed))
     })();
 
-    let cancelled = deployment
-        .as_ref()
-        .is_err_and(|error| error.is::<Cancelled>());
+    let cancelled = crate::environment::cancelled(&deployment);
     let report = match &deployment {
         Ok((runtimes, _)) => Report {
             requested: request.runtimes.len(),
@@ -755,30 +603,7 @@ fn run_recorded(
             lockfile: lock_path.clone(),
         },
     };
-    persist(
-        "result.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "finished",
-            "status": if report.verified {
-                "verified"
-            } else if cancelled {
-                "cancelled"
-            } else {
-                "failed"
-            },
-            "report": report,
-            "failure": deployment.as_ref().err().map(|error| format!("{error:#}"))
-        }),
-    )
-    .context(
-        "Terminal mise evidence could not be persisted; the started record remains unresolved",
-    )?;
-    if cancelled {
-        return Ok(report);
-    }
-    deployment?;
-    Ok(report)
+    crate::environment::record_finish(persist, "mise-core", report, deployment)
 }
 
 #[cfg(test)]
@@ -922,6 +747,8 @@ mod tests {
         let json = serde_json::to_string(&runtimes).unwrap();
         assert!(!json.contains("secret"));
         assert!(parse_inventory(r#"{"ruby":[{"version":"4.0.8"}]}"#).is_err());
+        assert!(parse_inventory(r#"{"node":[],"n\u006fde":[]}"#).is_err());
+        assert!(parse_inventory(r#"{"node":[{"version":"24.11.0","installed":true}],"nodejs":[{"version":"24.11.0","installed":true,"scheduled_for_pruning":true}]}"#).is_err());
     }
 
     #[test]

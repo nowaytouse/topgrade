@@ -12,31 +12,7 @@ fn ends_alphanumeric(value: &str) -> bool {
             .last()
             .is_some_and(u8::is_ascii_alphanumeric)
 }
-/// A bare distribution identity, never a requirement, URL, path or option.
-pub fn normalize_pip_id(value: &str) -> Option<String> {
-    if !bounded(value)
-        || !ends_alphanumeric(value)
-        || !value
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.".contains(&byte))
-    {
-        return None;
-    }
-    let mut result = String::with_capacity(value.len());
-    let mut separator = false;
-    for byte in value.bytes() {
-        if b"-_.".contains(&byte) {
-            if !separator {
-                result.push('-');
-            }
-            separator = true;
-        } else {
-            result.push(char::from(byte.to_ascii_lowercase()));
-            separator = false;
-        }
-    }
-    Some(result)
-}
+pub use studio_core::uv::normalize_pip_id;
 pub(crate) fn valid(kind: &str, value: &str) -> bool {
     if !bounded(value) {
         return false;
@@ -49,12 +25,7 @@ pub(crate) fn valid(kind: &str, value: &str) -> bool {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-_".contains(&b))
         }
         "pip" => normalize_pip_id(value).as_deref() == Some(value),
-        "uv" => {
-            ends_alphanumeric(value)
-                && value
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
-        }
+        "uv" => normalize_pip_id(value).is_some(),
         "npm" => {
             let component = |part: &str| {
                 ends_alphanumeric(part)

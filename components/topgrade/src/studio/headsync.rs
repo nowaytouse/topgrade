@@ -1,6 +1,6 @@
 //! Managed Homebrew HEAD updates and recoverable repairs of stale consumer linkage.
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     env,
     ffi::OsStr,
     fs,
@@ -22,6 +22,7 @@ use crate::{
     command::CommandExt as _,
     ctrlc,
     error::{PartialStep, TopgradeError},
+    maintenance::tool_updates::ToolUpdate,
 };
 
 mod activation;
@@ -61,7 +62,7 @@ pub(super) enum Mode {
     Cleanup,
 }
 
-pub(super) fn run(mode: Mode) -> Result<()> {
+pub(super) fn run(mode: Mode, skipped: &[ToolUpdate]) -> Result<()> {
     super::user_only()?;
     let state = match env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
         Some(value) => PathBuf::from(value),
@@ -76,7 +77,7 @@ pub(super) fn run(mode: Mode) -> Result<()> {
         git_config_index: None,
         rolling_z3_for_llvm: false,
     }
-    .run(mode)
+    .run(mode, skipped)
 }
 
 struct Headsync {
@@ -131,9 +132,9 @@ impl Headsync {
         command
     }
 
-    fn run(mut self, mode: Mode) -> Result<()> {
+    fn run(mut self, mode: Mode, skipped: &[ToolUpdate]) -> Result<()> {
         let mut signals = DeferredSignals::install()?;
-        let result = self.run_locked(mode);
+        let result = self.run_locked(mode, skipped);
         signals.restore()?;
         let signal = DEFERRED_SIGNAL.swap(0, Ordering::Relaxed);
         if signal != 0 {
@@ -145,7 +146,7 @@ impl Headsync {
         result
     }
 
-    fn run_locked(&mut self, mode: Mode) -> Result<()> {
+    fn run_locked(&mut self, mode: Mode, skipped: &[ToolUpdate]) -> Result<()> {
         let _lock = journal::lock(&self.state)?;
         // Restore pre-existing formula overlays and ordinary ABI journals
         // before touching LLVM. In particular, a pending JPEG XL or consumer
@@ -205,7 +206,7 @@ impl Headsync {
                 .wrap_err(crate::error::NoAutomaticRetry("Verified cleanup interrupted".into()));
         }
 
-        let result = self.upgrade(&txn);
+        let result = self.upgrade(&txn, skipped);
         if result.is_ok() {
             println!("\n== Restore official Homebrew formulae ==");
         }
@@ -336,7 +337,7 @@ impl Headsync {
         Ok(())
     }
 
-    fn upgrade(&mut self, txn: &journal::Journal) -> Result<(Vec<String>, Vec<String>)> {
+    fn upgrade(&mut self, txn: &journal::Journal, skipped: &[ToolUpdate]) -> Result<(Vec<String>, Vec<String>)> {
         let inherited = env::var_os("GIT_CONFIG_COUNT").unwrap_or_default();
         let inherited = inherited.to_str().context("malformed inherited GIT_CONFIG_COUNT")?;
         ensure!(
@@ -382,7 +383,7 @@ impl Headsync {
         }
         let catalogs = self.refresh_catalogs(txn.core())?;
         let pins = self.pins()?;
-        self.upgrade_formulae(txn, &installed, &pins, has_compatibility_llvm, catalogs)
+        self.upgrade_formulae(txn, &installed, &pins, has_compatibility_llvm, catalogs, skipped)
             .map(|incomplete| (incomplete, installed))
             .wrap_err(crate::error::NoAutomaticRetry(
                 "Homebrew formula maintenance may have changed installed kegs; inspect the failure before retrying"
@@ -397,6 +398,7 @@ impl Headsync {
         pins: &[String],
         has_compatibility_llvm: bool,
         catalogs: CatalogRefresh,
+        skipped: &[ToolUpdate],
     ) -> Result<Vec<String>> {
         // HEAD revision equality does not establish that its linked provider
         // still exports the dylib names the binary was built against.
@@ -519,7 +521,7 @@ impl Headsync {
             ));
         }
         if installed.iter().any(|formula| formula == "nyamiiko/tools/llvm-head")
-            && let Err(error) = self.update_llvm(super::Step::LlvmHead)
+            && let Err(error) = ToolUpdate::LlvmHead.run_if_enabled(skipped, || self.update_llvm(super::Step::LlvmHead))
         {
             if let Some(partial) = error.downcast_ref::<PartialStep>() {
                 incomplete.push(partial.0.clone());
@@ -656,18 +658,21 @@ impl Headsync {
     fn refresh_checkout(&self, tap: &str, path: &Path, allow_local_changes: bool) -> Result<bool> {
         let refresh = || -> Result<bool> {
             let branch = command_text(self.git(path, &["branch", "--show-current"]))?;
-            let upstream = if branch.is_empty() {
-                String::new()
-            } else {
-                command_text(self.git(
-                    path,
-                    &[
-                        "for-each-ref",
-                        "--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)",
-                        &format!("refs/heads/{branch}"),
-                    ],
-                ))?
+            let tracked_upstream = || -> Result<String> {
+                if branch.is_empty() {
+                    Ok(String::new())
+                } else {
+                    command_text(self.git(
+                        path,
+                        &[
+                            "for-each-ref",
+                            "--format=%(upstream)%09%(upstream:remotename)%09%(upstream:remoteref)",
+                            &format!("refs/heads/{branch}"),
+                        ],
+                    ))
+                }
             };
+            let upstream = tracked_upstream()?;
             if upstream.is_empty() || upstream == "\t\t" {
                 ensure!(tap != "homebrew/core", "homebrew/core has no tracked upstream branch");
                 // A self-remote is an explicitly local catalog, not a pending upstream refresh.
@@ -695,24 +700,61 @@ impl Headsync {
                 "{tap} changed during catalog refresh"
             );
             println!("Refreshing {tap}");
-            status(&mut self.git(
-                path,
-                &[
-                    "fetch",
-                    "--no-tags",
-                    "--no-recurse-submodules",
-                    "--no-write-fetch-head",
-                    "--",
-                    remote,
-                    &format!("{source}:{tracking}"),
-                ],
-            ))?;
-            ensure!(
-                command_text(self.git(path, &["branch", "--show-current"]))? == branch
+            let remote_url = command_text(self.git(path, &["remote", "get-url", remote]))?;
+            // A missing local tracking ref is not an obstacle to the first fetch,
+            // but we will not retry without a concrete unchanged reference.
+            let prior_tracking = command_text(self.git(path, &["rev-parse", "--verify", tracking])).ok();
+            let unchanged = || -> Result<bool> {
+                Ok(command_text(self.git(path, &["branch", "--show-current"]))? == branch
                     && command_text(self.git(path, &["rev-parse", "--verify", "HEAD"]))? == head
-                    && self.catalog_changes(path)? == changes,
-                "{tap} changed during catalog refresh"
-            );
+                    && self.catalog_changes(path)? == changes
+                    && tracked_upstream()? == upstream
+                    && command_text(self.git(path, &["remote", "get-url", remote]))? == remote_url)
+            };
+            let fetch = || -> Result<()> {
+                interrupted()?;
+                let output = self
+                    .git(
+                        path,
+                        &[
+                            "fetch",
+                            "--no-tags",
+                            "--no-recurse-submodules",
+                            "--no-write-fetch-head",
+                            "--",
+                            remote,
+                            &format!("{source}:{tracking}"),
+                        ],
+                    )
+                    .output_checked()?;
+                io::stdout().write_all(&output.stdout)?;
+                io::stderr().write_all(&output.stderr)?;
+                interrupted()
+            };
+            if let Err(first) = fetch() {
+                interrupted()?;
+                let transient = matches!(
+                    first.downcast_ref::<TopgradeError>(),
+                    Some(TopgradeError::ProcessFailedWithOutput(_, _, stderr))
+                        if studio_core::network::git_fetch_retryable(stderr)
+                            && studio_core::network::git_fetch_retryable(&format!("{first:#}"))
+                );
+                let mut available = true;
+                if !crate::runner::retry_unchanged(&mut available, transient, || {
+                    Ok(unchanged()?
+                        && prior_tracking.as_ref().is_some_and(|prior| {
+                            command_text(self.git(path, &["rev-parse", "--verify", tracking]))
+                                .ok()
+                                .as_ref()
+                                == Some(prior)
+                        }))
+                })? {
+                    return Err(first);
+                }
+                println!("Retrying {tap} catalog fetch once after transient transport failure");
+                fetch().wrap_err_with(|| format!("First fetch failed: {first:#}"))?;
+            }
+            ensure!(unchanged()?, "{tap} changed during catalog refresh");
             let target = command_text(self.git(path, &["rev-parse", "--verify", tracking]))?;
             if self.is_ancestor(path, &target, &head)? {
                 println!("Current {tap}: contains tracked upstream {target}");
@@ -884,11 +926,9 @@ impl Headsync {
             "LLVM must be pinned to a stable keg, not HEAD"
         );
         let receipt_path = active.join("INSTALL_RECEIPT.json");
-        let mut file =
-            super::open_file(&receipt_path, false, super::MAX_JSON).wrap_err("cannot read pinned LLVM receipt")?;
-        let receipt_bytes = super::read_json_bytes(&mut file).wrap_err("cannot read pinned LLVM receipt")?;
+        let receipt_bytes = super::read_json_bytes(&receipt_path, false).wrap_err("cannot read pinned LLVM receipt")?;
         let receipt: serde_json::Value =
-            serde_json::from_slice(&receipt_bytes).wrap_err("invalid pinned LLVM receipt")?;
+            crate::strict_json::decode(&receipt_bytes).wrap_err("invalid pinned LLVM receipt")?;
         ensure!(
             receipt.pointer("/source/spec").and_then(serde_json::Value::as_str) == Some("stable"),
             "LLVM must be pinned to a stable keg, not HEAD"
@@ -924,6 +964,7 @@ impl Headsync {
                 if (managed_formula(basename(formula)) && basename(formula) != "jpeg-xl")
                     || pinned.iter().any(|pin| basename(pin) == basename(formula))
                 {
+                    crate::summary::protected();
                     println!("Skipping protected formula: {formula}");
                     None
                 } else {
@@ -966,6 +1007,7 @@ impl Headsync {
             };
             println!("{status} {formula}");
         }
+        let mut rebuilt = BTreeMap::new();
         if let Some(index) = outdated.iter().position(|formula| basename(formula) == "jpeg-xl") {
             let jxl = outdated.remove(index);
             let group = self.jpeg_group(&jxl)?;
@@ -974,10 +1016,24 @@ impl Headsync {
                 .wrap_err("JPEG XL linkage repair before coordinated upgrade failed")?;
             self.abi_transaction("run", JPEG_JOURNAL, &group)
                 .wrap_err("Coordinated JPEG XL upgrade failed")?;
-            // Rebuilds may already have upgraded an outdated consumer.
+            // An ABI rebuild can already have installed the requested HEAD. Check the
+            // activation before queuing an ordinary upgrade against a newer target.
             if !outdated.is_empty() {
                 let pending: Vec<&str> = outdated.iter().map(String::as_str).collect();
-                outdated = self.outdated(&pending)?;
+                let refreshed = self.scan_outdated(&pending)?;
+                let prefix = command_path(self.brew(&["--prefix"]))?;
+                outdated.clear();
+                for row in refreshed {
+                    if group[1..].contains(&row.name)
+                        && let Some(prior) = initial.iter().find(|p| p.name == row.name && p.git_head())
+                        && let Some((version, revision)) = activation::active_git_head(&prefix, &row.name)?
+                        && row.moved_after_install(prior, &version, &revision)
+                    {
+                        rebuilt.insert(row.name, (version, revision));
+                    } else {
+                        outdated.push(row.name);
+                    }
+                }
             }
         }
         let repair_consumers = || {
@@ -1003,31 +1059,56 @@ impl Headsync {
             return Ok(Vec::new());
         }
         println!("\n== Verify requested formula upgrades ==");
-        let verify = || {
-            self.scan_outdated(&requested)
-                .wrap_err("Homebrew --fetch-HEAD verification failed")
-        };
-        let mut remaining = verify()?;
-        // A long build can finish at the requested HEAD after upstream has already moved.
-        let advanced: Vec<_> = remaining
+        let remaining = self
+            .scan_outdated(&requested)
+            .wrap_err("Homebrew --fetch-HEAD verification failed")?;
+        // --fetch-HEAD checks freshness. It does not pin the revision Brew will
+        // stage, and a second upgrade can race the same moving branch again.
+        let prefix = command_path(self.brew(&["--prefix"]))?;
+        let mut deferred = BTreeSet::new();
+        for prior in initial
             .iter()
-            .filter(|row| outdated.contains(&row.name) && row.advanced_since(&initial))
-            .map(|row| row.name.clone())
-            .collect();
-        if !advanced.is_empty() {
-            interrupted()?;
-            println!(
-                "HEAD advanced during upgrade, catching up once: {}",
-                advanced.join(", ")
-            );
-            self.upgrade_remaining(&advanced, has_compatibility_llvm, repair_consumers)?;
-            remaining = verify()?;
+            .filter(|row| (outdated.contains(&row.name) || rebuilt.contains_key(&row.name)) && row.git_head())
+        {
+            let active = activation::active_git_head(&prefix, &prior.name)?;
+            if let Some(expected) = rebuilt.get(&prior.name) {
+                ensure!(
+                    active.as_ref() == Some(expected),
+                    "Rebuilt {} changed before verification",
+                    prior.name
+                );
+            }
+            let Some((version, revision)) = active else {
+                continue;
+            };
+            println!("VERIFIED_HEAD {} {revision}", prior.name);
+            let pending = remaining.iter().find(|row| row.name == prior.name);
+            if let Some(row) = pending
+                && row.moved_after_install(prior, &version, &revision)
+            {
+                println!("DEFERRED_HEAD {} {} (next run)", row.name, row.current_version);
+                crate::summary::deferred(format!(
+                    "{} installed {revision}, next run {}",
+                    prior.name, row.current_version
+                ));
+                deferred.insert(prior.name.as_str());
+            }
+            if pending.is_none() || deferred.contains(prior.name.as_str()) {
+                prior.report_installed_change(&version, &revision);
+            }
         }
-        let residual: Vec<_> = remaining.into_iter().map(|row| row.name).collect();
+        let residual: Vec<_> = remaining
+            .into_iter()
+            .map(|row| row.name)
+            .filter(|name| !deferred.contains(name.as_str()))
+            .collect();
         for formula in requested
             .iter()
             .filter(|formula| MEDIA_FORMULAE.contains(&basename(formula)))
         {
+            if deferred.contains(formula) {
+                continue;
+            }
             let status = if residual.iter().any(|pending| pending == formula) {
                 "STILL_OUTDATED"
             } else {
@@ -1183,7 +1264,7 @@ impl Headsync {
             "Homebrew HEAD check failed ({})",
             output.status
         );
-        let proof: Option<HeadMetadata> = serde_json::from_slice(&output.out)?;
+        let proof: Option<HeadMetadata> = crate::strict_json::decode(&output.out)?;
         Ok(proof.filter(|proof| proof.matches(row)))
     }
 
@@ -1467,8 +1548,7 @@ impl Headsync {
                 check_name(revision)?;
             }
             let receipt_path = keg.join("INSTALL_RECEIPT.json");
-            let mut file = super::open_file(&receipt_path, false, super::MAX_JSON)?;
-            let receipt: Receipt = serde_json::from_slice(&super::read_json_bytes(&mut file)?)
+            let receipt: Receipt = crate::strict_json::decode(&super::read_json_bytes(&receipt_path, false)?)
                 .wrap_err_with(|| format!("cannot read {formula} full revision from its receipt"))?;
             if target.is_none() {
                 check_name(&receipt.source.scm_revision)?;
@@ -1879,7 +1959,7 @@ impl HeadMetadata {
 fn head_revision(version: &str) -> Option<&str> {
     let head = version.strip_prefix("HEAD-")?;
     let sha = match head.split_once('_') {
-        Some((sha, suffix)) if suffix.parse::<u32>().is_ok() => sha,
+        Some((sha, suffix)) if suffix.bytes().all(|b| b.is_ascii_digit()) && suffix.parse::<u32>().is_ok() => sha,
         _ => head,
     };
     ((7..=40).contains(&sha.len()) && super::is_hex(sha, sha.len())).then_some(sha)
@@ -1893,20 +1973,62 @@ impl OutdatedFormula {
             && self.installed_versions.iter().any(|v| head_revision(v).is_some())
     }
 
-    fn advanced_since(&self, initial: &[Self]) -> bool {
-        let Some(previous) = initial.iter().find(|row| row.name == self.name) else {
+    fn git_head(&self) -> bool {
+        !managed_formula(basename(&self.name))
+            && (self.current_version == "HEAD" || head_revision(&self.current_version).is_some())
+            && self.installed_versions.iter().any(|v| head_revision(v).is_some())
+    }
+
+    // A selected target isn't proof of an install. Compare a unique old keg
+    // with the linked keg and its receipt, never with the next upstream tip.
+    fn report_installed_change(&self, active: &str, revision: &str) {
+        if let [before] = self.installed_versions.as_slice()
+            && let Some(old) = head_revision(before)
+            && let Some(after) = head_revision(active)
+            && super::is_hex(revision, 40)
+            && revision.starts_with(after)
+            && !revision.starts_with(old)
+        {
+            crate::summary::verified(&self.name, before, active);
+        }
+    }
+
+    fn moved_after_install(&self, prior: &Self, active: &str, revision: &str) -> bool {
+        let (Some(before), Some(next), Some(staged)) = (
+            head_revision(&prior.current_version),
+            head_revision(&self.current_version),
+            head_revision(active),
+        ) else {
             return false;
         };
-        matches!((head_revision(&previous.current_version), head_revision(&self.current_version)),
-            (Some(old), Some(new)) if old != new)
-            && !previous.installed_versions.contains(&previous.current_version)
-            && self.installed_versions.contains(&previous.current_version)
-            && !self.installed_versions.contains(&self.current_version)
+        // Only defer a new Git target. A changed formula revision, an
+        // unmodified keg, a historical selection or a bare HEAD stays pending.
+        let recipe = |s: &str| s.split_once('_').and_then(|(_, r)| r.parse::<u32>().ok());
+        let same = |a: &str, b: &str| {
+            use crate::revision::Revision;
+            match (Revision::advertised(a), Revision::advertised(b)) {
+                (Ok(left), Ok(right)) => left.matches(right) || right.matches(left),
+                _ => false,
+            }
+        };
+        self.name == prior.name
+            && !same(before, next)
+            && !same(next, revision)
+            && recipe(active) == recipe(&self.current_version)
+            && recipe(active) == recipe(&prior.current_version)
+            && revision.starts_with(staged)
+            && super::is_hex(revision, 40)
+            && self.installed_versions.iter().any(|v| v == active)
+            && !prior
+                .installed_versions
+                .iter()
+                .filter_map(|v| head_revision(v))
+                .any(|old| same(old, revision) || same(old, next))
     }
 }
 
 fn outdated_formulae(bytes: &[u8], reports_outdated: bool, candidates: &[&str]) -> Result<Vec<OutdatedFormula>> {
-    let output: Outdated = serde_json::from_slice(bytes)?;
+    let output: Outdated = crate::strict_json::decode(bytes)?;
     ensure!(output.casks.is_empty(), "Unexpected casks in formula-only scan");
     ensure!(
         reports_outdated != output.formulae.is_empty(),

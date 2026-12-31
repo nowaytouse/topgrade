@@ -19,7 +19,7 @@ List reviewed settings and presets: devenv-studio catalog
 List software/features/maintenance: devenv-studio tasks
 List reviewed AC power choices: devenv-studio power
 Inspect developer provider candidates: devenv-studio providers
-Back up native macOS or Windows developer inventory: devenv-studio backup --output /absolute/path/environment-backup.json
+Back up developer inventory (macOS, Windows or Linux): devenv-studio backup --output /absolute/path/environment-backup.json
 Back up Topgrade configs and explicit scripts: devenv-studio topgrade-backup --output /absolute/path/topgrade.json [--include /absolute/path/script]\nExtract reviewed files to a new directory: devenv-studio topgrade-extract --input /absolute/path/topgrade.json --output /absolute/new-directory --all\nRead delete-notification policy only: devenv-studio storage-status
 Add opt-in AC choices to a plan: devenv-studio plan --target win11-ltsc-2024 --power <choice-id>
 Build mixed plan: devenv-studio plan --target win11-ltsc-2024 --select explorer-extensions --tasks software-git-git
@@ -31,7 +31,7 @@ Preview JSON plan: devenv-studio plan --target win11-ltsc-2024 --select explorer
 Write new plan file: devenv-studio plan --target win10-ltsc-2021 --select explorer-extensions --output plan.json
 Preview saved profile: devenv-studio plan --profile profile.json
 Capture synthetic native preview: devenv-studio --screenshot preview.png
-Apple Silicon Topgrade engine: devenv-studio topgrade-engine <plan|update|verify-current> <absolute checkout>
+Apple Silicon Topgrade engine: devenv-studio topgrade-engine <plan|update|verify-current|update-cli|verify-cli> <absolute checkout>
 Topgrade upstream tracking: devenv-studio topgrade-engine <check-upstream|record-upstream|export-upstream-agent> <absolute checkout>
 
 Compatibility command: ltsc-studio (same implementation as devenv-studio).
@@ -376,7 +376,10 @@ pub fn run() -> ExitCode {
     match execute(&args) {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
-            eprintln!("Topgrade: {error:#}");
+            eprintln!(
+                "Topgrade: {}",
+                studio_core::diagnostics::error_chain(&error)
+            );
             ExitCode::FAILURE
         }
     }

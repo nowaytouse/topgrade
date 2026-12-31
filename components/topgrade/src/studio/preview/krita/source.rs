@@ -1,75 +1,24 @@
-use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
-use regex::Regex;
-use serde::Deserialize;
-use std::{collections::BTreeMap, fs, path::Path, process::Command, sync::LazyLock, time::Duration};
-
 use super::super::{bounded_output, download_to, tool_command, trusted_https};
+#[cfg(test)]
+use crate::maintenance::krita::relation_from_base;
+use crate::maintenance::krita::{self, CDN_HOSTS, MAX_LISTING};
+pub(super) use crate::maintenance::krita::{MAC as CDN, Relation, Release, valid_next_version, valid_sha};
+use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
+use std::{collections::BTreeMap, fs, path::Path, process::Command, time::Duration};
 
-pub(super) const CDN: &str = "https://cdn.kde.org/ci-builds/graphics/krita/master/macos-universal/";
 pub(super) const CHANNEL: &str = "master/macos-universal";
 const GIT: &str = "https://invent.kde.org/graphics/krita.git";
 const INVENT: &[&str] = &["invent.kde.org"];
-const CDN_HOSTS: &[&str] = &["cdn.kde.org", "origin.cdn.kde.org"];
-const MAX_LISTING: u64 = 8 * 1024 * 1024;
 pub(super) const MAX_IMAGE: u64 = 1_500_000_000;
 
-#[derive(Debug)]
-pub(super) struct Release {
-    pub(super) name: String,
-    pub(super) version: String,
-    pub(super) sha: String,
-    pub(super) url: String,
-    pub(super) modified_utc: Option<String>,
-}
-
-pub(super) fn valid_next_version(version: &str) -> bool {
-    static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"\A(?:[6-9]|[1-9][0-9]+)\.[0-9]+\.[0-9]+(?:[-+][a-zA-Z0-9][a-zA-Z0-9.+_-]*)?\z")
-            .expect("valid Krita Next version pattern")
-    });
-    VERSION.is_match(version)
-}
-
 fn releases(html: &str) -> Result<Vec<Release>> {
-    static LINK: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r#"(?i)<a\b[^>]*?\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')[^>]*>[^<]*</a>"#)
-            .expect("valid KDE artifact link pattern")
-    });
-    static NAME: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\Akrita-([a-z0-9][a-z0-9.+_-]{0,96})-([a-f0-9]{7,40})\.dmg\z")
-            .expect("valid Krita artifact name pattern")
-    });
-    let mut releases = BTreeMap::new();
-    for entry in LINK.captures_iter(html) {
-        let href = entry.get(1).or_else(|| entry.get(2)).expect("href capture").as_str();
-        let name = href.strip_prefix(CDN).unwrap_or(href);
-        let Some(parts) = NAME.captures(name) else { continue };
-        if !valid_next_version(&parts[1]) {
-            continue;
-        }
-        releases.entry(name).or_insert_with(|| Release {
-            name: name.into(),
-            version: parts[1].into(),
-            sha: parts[2].to_ascii_lowercase(),
-            url: format!("{CDN}{name}"),
-            modified_utc: None,
-        });
-    }
-    ensure!(
-        !releases.is_empty(),
-        "Official Krita Next {CHANNEL} has no matching macOS build"
-    );
-    ensure!(
-        releases.len() <= 20,
-        "Official Krita Next {CHANNEL} DMG listing is ambiguous"
-    );
-    Ok(releases.into_values().collect())
+    krita::listing(html, CDN)
 }
 
 pub(super) fn release(workspace: &Path) -> Result<Release> {
     let html = workspace.join("krita-index.html");
     download_to(CDN, CDN_HOSTS, &html, MAX_LISTING, 30, false, true)?;
-    let candidates = releases(&fs::read_to_string(html)?)?;
+    let candidates = releases(std::str::from_utf8(&crate::input::read_regular(&html, MAX_LISTING)?)?)?;
     let mut by_date = BTreeMap::new();
     let headers = workspace.join("krita-headers");
     for mut release in candidates {
@@ -98,53 +47,17 @@ pub(super) fn image(release: &Release, target: &Path) -> Result<()> {
     Ok(())
 }
 
-#[derive(PartialEq, Eq)]
-pub(super) enum Relation {
-    Same,
-    Newer,
-    Older,
-    Diverged,
-}
-
-pub(super) fn valid_sha(sha: &str) -> bool {
-    (7..=40).contains(&sha.len()) && sha.bytes().all(|byte| byte.is_ascii_hexdigit())
-}
-
-fn relation_from_base(local: &str, remote: &str, base: &str) -> Result<Relation> {
-    ensure!(
-        base.len() == 40 && valid_sha(base),
-        "KDE returned an invalid merge-base SHA"
-    );
-    let base = base.to_ascii_lowercase();
-    Ok(match (base.starts_with(local), base.starts_with(remote)) {
-        (true, true) => Relation::Same,
-        (true, false) => Relation::Newer,
-        (false, true) => Relation::Older,
-        (false, false) => Relation::Diverged,
-    })
-}
-
 fn official_relation(local: &str, remote: &str, workspace: &Path) -> Result<Relation> {
-    #[derive(Deserialize)]
-    struct Base {
-        id: String,
-    }
-    let url = format!(
-        "https://invent.kde.org/api/v4/projects/graphics%2Fkrita/repository/merge_base?refs%5B%5D={local}&refs%5B%5D={remote}"
-    );
+    let url = krita::merge_url(local, remote)?;
     let response = workspace.join("krita-merge-base.json");
     download_to(&url, INVENT, &response, 32 * 1024, 25, false, true)?;
-    let base: Base = serde_json::from_slice(&fs::read(response)?)?;
-    relation_from_base(local, remote, &base.id)
+    krita::merge_relation(local, remote, &crate::input::read_regular(&response, 32 * 1024)?)
 }
 
-fn git() -> Result<Command> {
+fn git(workspace: &Path) -> Result<Command> {
     let mut command = tool_command(&super::super::super::resolve_tool("git")?)?;
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .args(["-c", "http.sslVerify=true", "-c", "http.followRedirects=false"]);
+    studio_core::git::anonymous(&mut command, workspace);
+    command.args(["-c", "http.sslVerify=true", "-c", "http.followRedirects=false"]);
     Ok(command)
 }
 
@@ -158,7 +71,7 @@ fn git_relation(local: &str, remote: &str, workspace: &Path) -> Result<Relation>
     let repo = workspace.join("krita-history");
     ensure!(
         git_status(
-            git()?
+            git(workspace)?
                 .args([
                     "clone",
                     "--quiet",
@@ -175,7 +88,7 @@ fn git_relation(local: &str, remote: &str, workspace: &Path) -> Result<Relation>
         "Official KDE Git history could not be cloned"
     );
     for depth in [0, 384, 1536] {
-        let mut command = git()?;
+        let mut command = git(workspace)?;
         command.arg("-C").arg(&repo);
         if depth != 0 {
             ensure!(
@@ -192,7 +105,7 @@ fn git_relation(local: &str, remote: &str, workspace: &Path) -> Result<Relation>
         }
         let has_commit = |sha: &str| -> Result<bool> {
             Ok(git_status(
-                git()?
+                git(workspace)?
                     .arg("-C")
                     .arg(&repo)
                     .args(["cat-file", "-e", &format!("{sha}^{{commit}}")]),
@@ -203,7 +116,7 @@ fn git_relation(local: &str, remote: &str, workspace: &Path) -> Result<Relation>
         }
         let ancestor = |first: &str, second: &str| -> Result<bool> {
             match git_status(
-                git()?
+                git(workspace)?
                     .arg("-C")
                     .arg(&repo)
                     .args(["merge-base", "--is-ancestor", first, second]),

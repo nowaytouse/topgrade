@@ -62,7 +62,7 @@ def discover():
         candidates.append((key, version, beta, url))
 
     if not candidates:
-        raise RuntimeError("官网未找到 ARM64 Beta 安装包")
+        raise RuntimeError("No ARM64 Beta installer was found on the official site")
 
     _, version, beta, url = max(candidates)
 
@@ -113,7 +113,7 @@ def app_team(app):
     )
 
     if not match:
-        raise RuntimeError("无法确认现有 TourBox 的签名团队")
+        raise RuntimeError("Cannot identify the signing team of the installed TourBox app")
 
     return match.group(1)
 
@@ -138,14 +138,14 @@ def package_team(pkg):
     }
 
     if not status or status.group(1).strip().lower() not in accepted:
-        raise RuntimeError("PKG 签名状态不符合预期")
+        raise RuntimeError("Unexpected PKG signing status")
 
     if not re.search(
         r"(?m)^\s*Notarization:\s*trusted by the Apple notary service\s*$",
         result,
         re.I,
     ):
-        raise RuntimeError("PKG 未通过 Apple 公证验证")
+        raise RuntimeError("The PKG failed Apple notarization verification")
 
     match = re.search(
         r"(?m)^\s*1\.\s*Developer ID Installer:"
@@ -154,7 +154,7 @@ def package_team(pkg):
     )
 
     if not match:
-        raise RuntimeError("PKG 缺少有效的 Developer ID Installer 身份")
+        raise RuntimeError("The PKG has no valid Developer ID Installer identity")
 
     return match.group(1)
 
@@ -189,7 +189,7 @@ def backup_presets():
     )
 
     if not source.is_dir():
-        print("未找到默认预设目录，跳过预设备份")
+        print("Default presets directory not found. Skipping the presets backup.")
         return
 
     directory = (
@@ -204,7 +204,7 @@ def backup_presets():
         + ".tar.gz"
     )
 
-    print("备份预设：", target, flush=True)
+    print("Presets backup:", target, flush=True)
 
     with tarfile.open(target, "w:gz") as archive:
         archive.add(source, arcname="TourBox Console")
@@ -214,8 +214,8 @@ def backup_presets():
 def apply(version, beta, url, before):
     if before is None:
         raise RuntimeError(
-            "找不到现有 TourBox Console，"
-            "无法校验安装包与现有应用的开发者身份"
+            "TourBox Console was not found. "
+            "Cannot compare the installer publisher with the installed app."
         )
 
     expected_team = app_team(before["path"])
@@ -229,7 +229,7 @@ def apply(version, beta, url, before):
         extracted = root / "extracted"
         extracted.mkdir()
 
-        print("=== 下载官方 ARM64 Beta ===", flush=True)
+        print("=== Downloading the official ARM64 Beta ===", flush=True)
 
         execute([
             "/usr/bin/curl",
@@ -243,9 +243,9 @@ def apply(version, beta, url, before):
         ])
 
         if downloaded.stat().st_size < 100000:
-            raise RuntimeError("下载文件大小异常")
+            raise RuntimeError("Unexpected download size")
 
-        print("=== 验证 ZIP 结构 ===", flush=True)
+        print("=== Verifying the ZIP structure ===", flush=True)
 
         with zipfile.ZipFile(downloaded) as archive:
             for entry in archive.infolist():
@@ -253,7 +253,7 @@ def apply(version, beta, url, before):
                 segments = path.split("/")
 
                 if path.startswith("/") or ".." in segments:
-                    raise RuntimeError("ZIP 包含不安全路径")
+                    raise RuntimeError("Unsafe path in ZIP archive")
 
         execute([
             "/usr/bin/ditto",
@@ -270,22 +270,22 @@ def apply(version, beta, url, before):
 
         if len(packages) != 1:
             raise RuntimeError(
-                f"预期找到一个 PKG，实际找到 {len(packages)} 个"
+                f"Expected one PKG, found {len(packages)}"
             )
 
         package = packages[0]
 
-        print("=== 验证安装包签名 ===", flush=True)
+        print("=== Verifying the installer signature ===", flush=True)
 
         signed_team = package_team(package)
 
         if signed_team != expected_team:
             raise RuntimeError(
-                "安装包签名团队与现有 TourBox 不一致："
+                "Installer signing team differs from installed TourBox: "
                 f"{signed_team} != {expected_team}"
             )
 
-        print("签名团队验证通过：", signed_team)
+        print("Verified signing team:", signed_team)
 
         checksum = hashlib.file_digest(
             downloaded.open("rb"), "sha256"
@@ -293,10 +293,10 @@ def apply(version, beta, url, before):
 
         print("SHA256:", checksum)
 
-        print("=== 备份预设 ===", flush=True)
+        print("=== Backing up presets ===", flush=True)
         backup_presets()
 
-        print("=== 安装 TourBox Console Beta ===", flush=True)
+        print("=== Installing TourBox Console Beta ===", flush=True)
 
         execute([
             "sudo",
@@ -305,20 +305,20 @@ def apply(version, beta, url, before):
             "-target", "/",
         ])
 
-    print("=== 安装后验证 ===", flush=True)
+    print("=== Verifying the installation ===", flush=True)
 
     after = app_details()
 
     if after is None:
-        raise RuntimeError("安装后找不到 TourBox Console")
+        raise RuntimeError("Cannot find TourBox Console after installation")
 
     if not re.match(
         r"^" + re.escape(version) + r"(?:$|[^0-9.])",
         after["version"],
     ):
         raise RuntimeError(
-            f"版本不匹配：目标 {version}，"
-            f"实际 {after['version']}"
+            f"Version mismatch: expected {version}, "
+            f"found {after['version']}"
         )
 
     execute([
@@ -330,7 +330,7 @@ def apply(version, beta, url, before):
     ])
 
     if app_team(after["path"]) != expected_team:
-        raise RuntimeError("安装后应用签名团队发生变化")
+        raise RuntimeError("The application signing team changed after installation")
 
     save_state({
         "version": version,
@@ -347,7 +347,7 @@ def apply(version, beta, url, before):
         f"TourBox: INSTALLED — {version} Beta {beta}",
         flush=True,
     )
-    print("应用路径：", after["path"])
+    print("Application path:", after["path"])
     return 0
 
 def main():
@@ -367,18 +367,18 @@ def main():
                 fcntl.LOCK_EX | fcntl.LOCK_NB,
             )
         except BlockingIOError:
-            raise RuntimeError("已有 TourBox 更新任务正在运行")
+            raise RuntimeError("Another TourBox update is already running")
 
         version, beta, url = discover()
         current = app_details()
         state = load_state()
 
-        print(f"官方目标：{version} Beta {beta}")
-        print(f"下载地址：{url}")
+        print(f"Official target: {version} Beta {beta}")
+        print(f"Download URL: {url}")
 
         if current:
             print(
-                f"本机版本：{current['version']} "
+                f"Installed version: {current['version']} "
                 f"(build {current['build']})"
             )
 
@@ -409,12 +409,12 @@ def main():
                 )
 
                 if local_version > target_version:
-                    print("TourBox: SKIPPED — 本机版本更新")
+                    print("TourBox: SKIPPED — installed version is newer")
                     return 0
 
         if args.check:
             print("TourBox: UPDATE_AVAILABLE / UNVERIFIED")
-            print("只读检查完成；未下载安装")
+            print("Read-only check complete. No installer was downloaded or installed.")
             return 0
 
         return apply(version, beta, url, current)

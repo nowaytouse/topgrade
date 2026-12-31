@@ -33,13 +33,10 @@ pub fn official_tag_refs() -> Result<String> {
         |command| {
             command
                 .env_clear()
-                .current_dir("/")
-                .env("HOME", "/var/empty")
                 .env("PATH", "/usr/bin:/bin")
-                .env("LC_ALL", "C")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_TERMINAL_PROMPT", "0");
+                .env("LC_ALL", "C");
+            studio_core::git::public_source(command, std::path::Path::new("/"));
+            command.env("HOME", "/var/empty");
         },
     )
     .context("Read official Topgrade tags over HTTPS")?;

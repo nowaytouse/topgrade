@@ -1,4 +1,4 @@
-minimum_smart_build = "0.6.0"
+minimum_smart_build = "0.12.1"
 # The CI archive contains all three desktop entry points on macOS and Windows.
 packages = ["devenv-studio"]
 target_dir = "target"

@@ -4,7 +4,6 @@ use std::process::Output;
 
 use color_eyre::eyre::Result;
 
-use crate::error::TopgradeError;
 use crate::execution_context::ExecutionContext;
 use crate::executor::ExecutorOutput;
 use crate::step::Step;
@@ -112,12 +111,7 @@ fn replay(output: &Output) -> Result<()> {
 }
 
 fn process_error(output: &Output, command: &str) -> color_eyre::eyre::Report {
-    TopgradeError::ProcessFailedWithOutput(
-        command.into(),
-        output.status,
-        format!("{}{}", decode_text(&output.stdout), decode_text(&output.stderr)),
-    )
-    .into()
+    crate::command::output_error_with(output, command, decode_text)
 }
 
 fn verify_fallback(output: &Output) -> Result<()> {
@@ -183,6 +177,16 @@ mod tests {
         let text = "更新失败: Wsl/UpdatePackage/HTTP_E_STATUS_FORBIDDEN\r\n";
         let bytes: Vec<u8> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
         assert_eq!(decode_text(&bytes), text);
+        let mut failed = output(u32::MAX, bytes.clone());
+        failed.stderr = "路径: 工具".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let error = process_error(&failed, "wsl --update");
+        let Some(crate::error::TopgradeError::ProcessFailedWithOutput(_, status, details)) =
+            error.downcast_ref::<crate::error::TopgradeError>()
+        else {
+            panic!("missing WSL failure");
+        };
+        assert_eq!(*status, failed.status);
+        assert_eq!(details, &format!("{text}路径: 工具"));
         assert_eq!(stable_fallback_status(false, &output(u32::MAX, bytes)), Some(403));
     }
 

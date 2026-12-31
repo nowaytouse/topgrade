@@ -6,8 +6,7 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     env, fs,
-    io::{self, Read, Seek},
-    os::windows::fs::OpenOptionsExt,
+    io::Seek,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -21,10 +20,7 @@ fn version_key(app: &str, label: &str) -> Result<(Vec<u32>, u32)> {
     let caps = Regex::new(pattern)?
         .captures(label)
         .ok_or_else(|| eyre!("Unknown {app} version: {label}"))?;
-    Ok((
-        caps[1].split('.').map(str::parse).collect::<Result<_, _>>()?,
-        caps[2].parse()?,
-    ))
+    Ok((crate::revision::version_numbers(&caps[1])?, caps[2].parse()?))
 }
 fn advance(app: &str, old: &str, new: &str, hash_changed: bool) -> Result<bool> {
     let a = version_key(app, old)?;
@@ -85,12 +81,12 @@ fn hashes(manifest: &Value, app: &str) -> Result<Vec<String>> {
 }
 fn scoop_cache(root: &Path) -> Result<PathBuf> {
     if let Some(path) = env::var_os("SCOOP_CACHE").filter(|s| !s.is_empty()) {
-        return Ok(path.into());
+        return Ok(studio_core::input::configured_directory("SCOOP_CACHE", Some(path))?);
     }
     let mut config = root.join("config.json");
     if !config.try_exists()? {
         let home = match env::var_os("XDG_CONFIG_HOME").filter(|s| !s.is_empty()) {
-            Some(path) => PathBuf::from(path),
+            Some(path) => studio_core::input::configured_directory("XDG_CONFIG_HOME", Some(path))?,
             None => super::env_path("USERPROFILE")?.join(".config"),
         };
         config = home.join("scoop/config.json");
@@ -106,7 +102,10 @@ fn scoop_cache(root: &Path) -> Result<PathBuf> {
             })
             .filter(|path| !path.is_empty())
         {
-            return Ok(path.into());
+            return Ok(studio_core::input::configured_directory(
+                "Scoop cache_path",
+                Some(path),
+            )?);
         }
     }
     Ok(root.join("cache"))
@@ -119,18 +118,12 @@ fn bun_cache_path(cache: &Path, version: &str, url: &str) -> PathBuf {
 
 // The moving release may veto a download. It must never supply a replacement pin.
 fn bun_sums() -> Result<String> {
-    let response = reqwest::blocking::Client::builder()
-        .user_agent("Topgrade Windows preview updater")
-        .https_only(true)
-        .timeout(Duration::from_secs(15))
-        .build()?
+    use crate::maintenance::https;
+    let web = https::client(Duration::from_secs(15), https::GITHUB_ASSETS)?;
+    let response = web
         .get("https://github.com/oven-sh/bun/releases/download/canary/SHASUMS256.txt")
-        .send()?
-        .error_for_status()?;
-    let mut body = String::new();
-    response.take(65537).read_to_string(&mut body)?;
-    ensure!(body.len() <= 65536, "Oversized Bun checksum list");
-    Ok(body)
+        .send();
+    Ok(String::from_utf8(https::bytes(response, 65536)?)?)
 }
 
 fn release_hash<'a>(sums: &'a str, name: &str) -> Result<&'a str> {
@@ -174,11 +167,14 @@ fn bun_drift(cache: &Path, catalog: &Value, fetch: impl FnOnce() -> Result<Strin
 // Versions history. Never accept an old manifest solely on the app's authority.
 fn historical_pin(mode: RunType, root: &Path, before: &Value) -> Result<bool> {
     let bucket = root.join("buckets/versions");
+    let program = crate::maintenance::dependencies::find_tool("git")?
+        .ok_or_else(|| color_eyre::eyre::eyre!("Missing Git for bucket history verification"))?;
     let git = || {
-        let mut cmd = mode.execute("git");
+        let mut cmd = crate::steps::git::scoped_executor(mode.execute(&program));
         cmd.arg("-C")
             .arg(&bucket)
-            .args(["--no-lazy-fetch", "--no-replace-objects"]);
+            .args(crate::maintenance::dependencies::GIT_INSPECT)
+            .arg("--no-lazy-fetch");
         cmd
     };
     let revisions = output(git().args(["log", "-16", "--format=%H", "HEAD", "--", "bucket/bun-canary.json"]))?;
@@ -188,7 +184,7 @@ fn historical_pin(mode: RunType, root: &Path, before: &Value) -> Result<bool> {
             "Invalid bucket revision"
         );
         let text = output(git().args(["show", &format!("{rev}:bucket/bun-canary.json")]))?;
-        let past: Value = serde_json::from_str(&text)?;
+        let past = crate::strict_json::parse(text.as_bytes())?;
         if past["version"] == before["version"] && past["architecture"]["64bit"] == before["architecture"]["64bit"] {
             return Ok(true);
         }
@@ -217,24 +213,26 @@ fn bun_archive_matches(cache: &Path, manifest: &Value, exe: &Path) -> Result<boo
             if !path.try_exists()? {
                 continue;
             }
-            let mut file = fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
-            ensure!(file.metadata()?.len() <= LIMIT, "Unexpected Bun cache archive size");
-            let mut digest = Sha256::new();
-            io::copy(&mut file, &mut digest)?;
-            if format!("{:x}", digest.finalize()) != checksum {
+            let mut file = crate::input::open_regular(&path)?;
+            let compressed = file.metadata()?.len();
+            ensure!(compressed <= LIMIT, "Unexpected Bun cache archive size");
+            if studio_core::input::hash_snapshot(&path, &file)? != checksum {
                 continue;
             }
             file.rewind()?;
-            let mut archive = zip::ZipArchive::new(file)?;
+            use crate::maintenance::archive;
+            let mut zip = archive::open(file, 8192)?;
             let name = url.rsplit('/').next().unwrap_or_default().trim_end_matches(".zip");
-            let member = archive.by_name(&format!("{name}/bun.exe"))?;
+            let key = format!("{name}/bun.exe");
+            let mut member = zip.by_name(&key)?;
+            ensure!(
+                archive::inspect(&mut member)? == key && !member.is_dir(),
+                "Unexpected Bun executable member"
+            );
             if member.size() != size {
                 continue;
             }
-            let mut digest = Sha256::new();
-            if io::copy(&mut member.take(size + 1), &mut digest)? == size
-                && format!("{:x}", digest.finalize()) == installed
-            {
+            if studio_core::input::sha256(member, size)? == installed {
                 return Ok(true);
             }
         }
@@ -242,11 +240,35 @@ fn bun_archive_matches(cache: &Path, manifest: &Value, exe: &Path) -> Result<boo
     Ok(false)
 }
 
+fn within_app(exe: &Path, app: &Path) -> bool {
+    let mut components = exe.components();
+    app.components().all(|part| {
+        components
+            .next()
+            .is_some_and(|candidate| candidate.as_os_str().eq_ignore_ascii_case(part.as_os_str()))
+    }) && components.next().is_some()
+}
+
+fn running_app(app: &Path) -> Result<bool> {
+    let mut system = sysinfo::System::new()?;
+    system.refresh_processes_specifics(
+        sysinfo::ProcessesToUpdate::All,
+        true,
+        sysinfo::ProcessRefreshKind::nothing().with_exe(sysinfo::UpdateKind::Always),
+    );
+    Ok(system
+        .processes()
+        .values()
+        .any(|process| process.exe().is_some_and(|exe| within_app(exe, app))))
+}
+
 pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
     let mode = ctx.run_type();
     let root = scoop_root()?;
     let mut items = Vec::new();
-    let mut deferred = None;
+    let mut deferred = Vec::new();
+    let mut busy_count = 0;
+    let mut changed_any = false;
     for app in ["nodejs-nightly", "bun-canary"] {
         let current = root.join("apps").join(app).join("current");
         if !current.try_exists()? {
@@ -256,6 +278,7 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
         let before = read_json(&manifest)?;
         let owner = read_json(&current.join("scoop-install.json"))?;
         if owner["bucket"] != "versions" || !matches!(owner["hold"], Value::Null | Value::Bool(false)) {
+            crate::summary::protected();
             items.push(json!({"app":app,"status":"Held or owned by another bucket"}));
             continue;
         }
@@ -264,7 +287,14 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
         let new = field(&catalog, "version")?;
         let wanted = hashes(&catalog, app)?;
         let pending = advance(app, old, new, hashes(&before, app)? != wanted)?;
-        let drift = if app == "bun-canary" && pending && !check {
+        let busy = pending && !check && running_app(&root.join("apps").join(app))?;
+        if busy {
+            busy_count += 1;
+            deferred.push(format!(
+                "{app} {new} deferred: a process from this Scoop installation is running. Kept {old}; close it before retrying."
+            ));
+        }
+        let drift = if app == "bun-canary" && pending && !check && !busy {
             bun_drift(&scoop_cache(&root)?, &catalog, bun_sums).unwrap_or_else(|err| {
                 eprintln!("Bun checksum preflight unavailable ({err:#}); retaining Scoop's hash checks.");
                 Vec::new()
@@ -272,8 +302,9 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
         } else {
             Vec::new()
         };
-        let changed = pending && !check && drift.is_empty();
+        let changed = pending && !check && !busy && drift.is_empty();
         if changed {
+            changed_any = true;
             super::super::scoop::dispatch(ctx, &root.join("shims/scoop.ps1"), &["update", "--force", app])?;
             let actual = read_json(&manifest)?;
             ensure!(
@@ -316,19 +347,35 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
         }
         println!("{app}: {runtime} (catalog {new})");
         if !drift.is_empty() {
-            deferred = Some(format!(
+            deferred.push(format!(
                 "Bun Canary {new} deferred: upstream SHA-256 differs from Scoop for {}. Kept {runtime}. Retry after the versions bucket refreshes.",
                 drift.join(", ")
             ));
         }
+        let installed = if changed { new } else { old };
+        if app == "nodejs-nightly" && runtime.trim().strip_prefix('v').unwrap_or(runtime.trim()) != installed {
+            crate::summary::unknown(format!(
+                "{app} could not verify the installed manifest against the runtime"
+            ));
+            deferred.push(format!(
+                "{app} runtime does not match the installed manifest. Check the active Scoop installation."
+            ));
+        } else if busy || !drift.is_empty() {
+            crate::summary::deferred(format!("{app} kept {old}, pending {new}"));
+        } else if (changed && old != installed) || (!pending && old == new) {
+            crate::summary::verified(app, old, installed);
+        }
         items.push(json!({
             "app": app, "before": old, "catalog": new, "update_available": pending,
             "changed": changed, "runtime": runtime, "verified_via_archive": verified_archive,
-            "checksum_drift": drift
+            "checksum_drift": drift, "deferred_running_process": busy
         }));
     }
-    if let Some(reason) = deferred {
-        return Ok(json!({"status":"Partial","reason":reason,"items":items}));
+    if !deferred.is_empty() {
+        if !changed_any && busy_count == deferred.len() {
+            crate::summary::held_before_changes();
+        }
+        return Ok(json!({"status":"Partial","reason":deferred.join("; "),"items":items}));
     }
     let status = if check && items.iter().any(|v| v["update_available"] == true) {
         "UpdateAvailable"
@@ -337,134 +384,18 @@ pub(super) fn rolling(ctx: &ExecutionContext, check: bool) -> Result<Value> {
     };
     Ok(json!({"status": status, "items": items}))
 }
-const PLUGINS: [&str; 5] = ["polars", "formats", "gstat", "query", "inc"];
-fn bundled_plugins_current(rows: &[Value], current: &Path, version: &str) -> Result<bool> {
-    for name in PLUGINS {
-        let mut entries = rows.iter().filter(|row| row["name"] == name);
-        let Some(entry) = entries.next() else { return Ok(false) };
-        ensure!(entries.next().is_none(), "Ambiguous Nushell plugin {name}");
-        let registered = Path::new(field(entry, "filename")?);
-        let expected = current.join(format!("nu_plugin_{name}.exe"));
-        if entry["version"] != version
-            || !registered.is_absolute()
-            || registered.canonicalize().ok().as_ref() != Some(&expected.canonicalize()?)
-        {
-            return Ok(false);
-        }
-    }
-    Ok(true)
-}
-
-pub(super) fn plugins(mode: RunType, check: bool) -> Result<Value> {
-    // Scoop shims and standalone Nightly builds can coexist. Ask the selected shell.
-    let launcher = match crate::utils::which("nu.exe")? {
-        Some(path) => path,
-        None => scoop_root()?.join("apps/nu/current/nu.exe"),
-    };
-    let info = output(mode.execute(&launcher).args([
-        "--no-config-file",
-        "--commands",
-        "[$nu.default-config-dir $nu.current-exe (version | get version)] | to json --raw",
-    ]))?;
-    let (dir, nu, version): (PathBuf, PathBuf, String) = serde_json::from_str(&info)?;
-    ensure!(
-        dir.is_absolute() && nu.is_absolute() && nu.is_file() && !version.is_empty(),
-        "Invalid Nushell runtime metadata"
-    );
-    let current = nu.parent().ok_or_else(|| eyre!("Missing Nushell binary directory"))?;
-    let registry = dir.join("plugin.msgpackz");
-    for name in PLUGINS {
-        ensure!(
-            current.join(format!("nu_plugin_{name}.exe")).is_file(),
-            "Missing bundled Nushell plugin {name}"
-        );
-    }
-    let matches_registry = |path: &Path| -> Result<bool> {
-        let result = output(mode.execute(&nu).env("TOPGRADE_NU_REGISTRY", path).args([
-            "--no-config-file", "--commands",
-            "plugin list --plugin-config $env.TOPGRADE_NU_REGISTRY --registry | select name filename version | to json --raw",
-        ]))?;
-        let rows: Vec<Value> = serde_json::from_str(&result)?;
-        bundled_plugins_current(&rows, current, &version)
-    };
-    let prior = match fs::read(&registry) {
-        Ok(bytes) => Some(bytes),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => None,
-        Err(err) => return Err(err.into()),
-    };
-    if prior.is_none() || !matches_registry(&registry)? {
-        ensure!(
-            !check,
-            "Bundled plugin registrations are missing or stale for Nushell {version}"
-        );
-        fs::create_dir_all(&dir)?;
-        let staging = tempfile::tempdir_in(&dir)?;
-        let staged = staging.path().join("plugin.msgpackz");
-        if let Some(bytes) = &prior {
-            fs::write(&staged, bytes)?;
-        }
-        for name in PLUGINS {
-            output(
-                mode.execute(&nu)
-                    .env("TOPGRADE_NU_REGISTRY", &staged)
-                    .env("TOPGRADE_NU_PLUGIN", current.join(format!("nu_plugin_{name}.exe")))
-                    .args([
-                        "--no-config-file",
-                        "--commands",
-                        "plugin add --plugin-config $env.TOPGRADE_NU_REGISTRY $env.TOPGRADE_NU_PLUGIN",
-                    ]),
-            )?;
-        }
-        ensure!(
-            matches_registry(&staged)?,
-            "Staged plugins do not match Nushell {version}"
-        );
-        let unchanged = match prior {
-            Some(bytes) => fs::read(&registry)? == bytes,
-            None => !registry.try_exists()?,
-        };
-        ensure!(unchanged, "Nushell plugin registry changed during refresh");
-        fs::rename(&staged, &registry)?;
-        ensure!(matches_registry(&registry)?, "Nushell registry readback failed");
-    }
-    Ok(json!({"status":"Verified","plugins":PLUGINS,"version":version}))
-}
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn bundled_plugins_require_matching_binaries_and_channel() -> Result<()> {
-        let root = tempfile::tempdir()?;
-        let dir = root.path().join("Nightly bin");
-        fs::create_dir(&dir)?;
-        let version = "0.118.0-nightly.1";
-        let mut rows = Vec::new();
-        for name in PLUGINS {
-            let path = dir.join(format!("nu_plugin_{name}.exe"));
-            fs::write(&path, [])?;
-            rows.push(json!({"name":name,"filename":path,"version":version}));
-        }
-        rows.push(json!({"name":"unrelated"}));
-        assert!(bundled_plugins_current(&rows, &dir, version)?);
-        assert!(!bundled_plugins_current(&rows, &dir, "0.118.0")?);
-        assert!(!bundled_plugins_current(&rows[1..], &dir, version)?);
-        let other = root.path().join("nu_plugin_polars.exe");
-        fs::write(&other, [])?;
-        rows[0]["filename"] = json!(other);
-        assert!(!bundled_plugins_current(&rows, &dir, version)?);
-        rows.push(rows[0].clone());
-        assert!(bundled_plugins_current(&rows, &dir, version).is_err());
-        Ok(())
-    }
     #[test]
     fn historical_bun_proof_requires_the_same_version_urls_and_pins() -> Result<()> {
         let root = tempfile::tempdir()?;
         let bucket = root.path().join("buckets/versions");
         fs::create_dir_all(bucket.join("bucket"))?;
+        let program = crate::utils::require("git")?;
         let git = |args: &[&str]| -> Result<()> {
             output(
-                RunType::Wet
-                    .execute("git")
+                crate::steps::git::scoped_executor(RunType::Wet.execute(&program))
                     .arg("-C")
                     .arg(&bucket)
                     .args([
@@ -556,6 +487,25 @@ mod tests {
         manifest["architecture"]["64bit"]["hash"] = json!("0".repeat(64));
         assert!(!bun_archive_matches(root.path(), &manifest, &exe)?);
         Ok(())
+    }
+
+    #[test]
+    fn busy_process_scope_matches_windows_installation_not_other_node_processes() {
+        let app = Path::new(r"C:\Scoop\apps\nodejs-nightly");
+        assert!(within_app(
+            Path::new(r"c:\scoop\apps\NODEJS-NIGHTLY\current\node.exe"),
+            app
+        ));
+        assert!(within_app(
+            Path::new(r"C:\Scoop\apps\nodejs-nightly\28.0.0\node.exe"),
+            app
+        ));
+        assert!(!within_app(
+            Path::new(r"C:\Scoop\apps\nodejs-nightly-other\node.exe"),
+            app
+        ));
+        assert!(!within_app(Path::new(r"C:\Codex\node.exe"), app));
+        assert!(!within_app(app, app));
     }
 
     #[test]

@@ -1,14 +1,11 @@
 use super::*;
+use crate::maintenance::skills::{accepted, verify_lock};
 use crate::studio::{check_file, github_skills::ownership, is_hex};
 use chrono::{DateTime, Utc};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
-use regex::Regex;
 use serde_json::json;
 use std::{
-    fs::OpenOptions,
     io::{BufRead, BufReader, Seek, SeekFrom},
-    os::unix::fs::{MetadataExt, OpenOptionsExt},
-    sync::LazyLock,
+    os::unix::fs::MetadataExt,
 };
 
 const SOURCE: &str = "mattpocock/skills";
@@ -22,16 +19,6 @@ const DISCOVERY_URL: &str = "https://github.com/GoogleCloudPlatform/data-agent-k
 const DISCOVERY_TREE: &str = "db4886d8941a99c86ac44b2fe1ad427763c6c7f5";
 const DISCOVERY_SHA256: &str = "558a0e0738a9d9448463193371400a3a82c6e17d24b6915cd35477f5329d3bd4";
 const DISCOVERY_MARKER: &str = "Verified upstream retirement of discovering-gcp-data-assets";
-
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI pattern"));
-static FAILURE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)✗|✘|^\s*Error:|Failed to (?:check|update)\b|appear to have been deleted upstream")
-        .expect("static failure pattern")
-});
-static SUCCESS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)All global skills are up to date|Updated [0-9]+ skill\(s\)|No global skills (?:to check|tracked in lock file)")
-        .expect("static success pattern")
-});
 
 fn exact_segment(value: &str) -> bool {
     !value.is_empty()
@@ -107,7 +94,7 @@ fn remove_discovery(lock_path: &Path, snapshot: &[u8], lock: &mut Value, paths: 
     ensure!(
         current.is_file()
             && (current.dev(), current.ino()) == (identity.dev(), identity.ino())
-            && bounded(file, DATA_LIMIT)? == snapshot,
+            && studio_core::input::read_named(lock_path, file, DATA_LIMIT)? == snapshot,
         "Shared skill lock changed before retiring {RETIRED_DISCOVERY}"
     );
     for (path, is_directory) in paths {
@@ -238,16 +225,13 @@ fn replace_open(file: &mut File, data: &[u8]) -> Result<()> {
 fn normalize(home: &Path, route: &Route) -> Result<()> {
     let path = lock_path(home)?;
     directory(home, Path::new(".agents"), false)?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)?;
+    let file = studio_core::input::open_for_update(&path, DATA_LIMIT)?;
+    ensure!(path.canonicalize()? == path, "Non-canonical shared skill lock");
     check_file(&file, &path, false, DATA_LIMIT)?;
     let mut guard = SkillLock::acquire(file).wrap_err("Another process is normalizing the shared skill lock")?;
     let file = &mut guard.0;
     let identity = file.metadata()?;
-    let original = bounded(&mut *file, DATA_LIMIT)?;
+    let original = studio_core::input::read_named(&path, file, DATA_LIMIT)?;
     let lock = super::json(&original)?;
     if !lock_entries(&lock)?
         .iter()
@@ -286,7 +270,7 @@ fn normalize(home: &Path, route: &Route) -> Result<()> {
     ensure!(
         current.is_file()
             && (current.dev(), current.ino()) == (identity.dev(), identity.ino())
-            && bounded(&mut *file, DATA_LIMIT)? == original,
+            && studio_core::input::read_named(&path, file, DATA_LIMIT)? == original,
         "Shared skill lock changed before normalization"
     );
     let mut output = serde_json::to_vec_pretty(&candidate)?;
@@ -340,13 +324,6 @@ struct DeferredSkill {
     name: String,
 }
 
-fn accepted(output: &str, has_deferred: bool) -> bool {
-    let plain = ANSI.replace_all(output, "").replace('\r', "\n");
-    !FAILURE.is_match(&plain)
-        && (has_deferred
-            || (SUCCESS.is_match(&plain) && !plain.contains("Skill source checks finished with warnings:")))
-}
-
 fn tee(reader: &mut dyn Read, mut sink: impl Write, secrets: &[String], mut remaining: u64) -> Result<Vec<u8>> {
     let mut reader = BufReader::new(reader);
     let mut record = Vec::new();
@@ -383,49 +360,12 @@ fn tee(reader: &mut dyn Read, mut sink: impl Write, secrets: &[String], mut rema
     }
 }
 
-fn verify_lock(before: &Value, after: &Value) -> Result<()> {
-    let new = lock_entries(after)?;
-    let old = lock_entries(before)?;
-    ensure!(
-        before
-            .as_object()
-            .context("Invalid NPX lock root")?
-            .iter()
-            .filter(|(key, _)| key.as_str() != "skills")
-            .all(|(key, value)| after.get(key) == Some(value)),
-        "NPX changed existing global skill lock metadata"
-    );
-    for (name, previous) in old {
-        let entry = new.get(name).context("NPX removed an installed skill lock entry")?;
-        ensure!(
-            previous
-                .as_object()
-                .context("Invalid NPX lock entry")?
-                .iter()
-                .filter(|(key, _)| !matches!(key.as_str(), "skillFolderHash" | "updatedAt"))
-                .all(|(key, value)| entry.get(key) == Some(value)),
-            "NPX changed an installed skill identity or auxiliary metadata: {name}"
-        );
-    }
-    Ok(())
-}
-
 // A byte-identical preimage is sufficient for every run that starts from the same lock.
 fn archive_lock(root: &Path, original: &[u8]) -> Result<PathBuf> {
     let path = root.join(format!("npx-{}.json", digest(original)));
-    if !exists(&path)? {
-        let mut temp = tempfile::NamedTempFile::new_in(root)?;
-        temp.write_all(original)?;
-        temp.as_file().sync_all()?;
-        if let Err(error) = temp.persist_noclobber(&path)
-            && error.error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error.into());
-        }
-        sync_directory(root)?;
-    }
+    crate::maintenance::state::preserve(&path, original)?;
     ensure!(
-        bounded(open_file(&path, true, DATA_LIMIT)?, DATA_LIMIT)? == original,
+        crate::studio::read_owned(&path, true, DATA_LIMIT)? == original,
         "NPX lock backup differs from its content address: {}",
         path.display()
     );

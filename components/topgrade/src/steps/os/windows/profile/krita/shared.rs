@@ -13,7 +13,7 @@ pub(super) fn restore(files: &Files, pool: Option<&Files>) -> Result<Files> {
     if let Some(data) = original.remove(LINKS) {
         let pool = pool.context("Missing Krita_Shared.bundle")?;
         let assets = index(pool)?;
-        let links: Map = serde_json::from_slice(&data)?;
+        let links: Map = crate::strict_json::decode(&data)?;
         let manifest = original.remove(ORIGINAL).context("Missing original manifest")?;
         original.insert(MANIFEST.into(), manifest);
         for (name, hash) in links {
@@ -34,7 +34,7 @@ pub(super) fn restore(files: &Files, pool: Option<&Files>) -> Result<Files> {
 }
 
 pub(super) fn rebuild(prior: &Files, new: &Files, pool: &mut Files) -> Result<Files> {
-    let mut links: Map = serde_json::from_slice(&prior[LINKS])?;
+    let mut links: Map = crate::strict_json::decode(&prior[LINKS])?;
     let mut result = new.clone();
     let mut xml = std::str::from_utf8(&new[MANIFEST])?.to_owned();
     let mut pool_xml = std::str::from_utf8(&pool[MANIFEST])?.to_owned();
@@ -102,7 +102,7 @@ pub(super) fn verify(root: &Path) -> Result<()> {
         if path.ends_with(POOL) {
             continue;
         }
-        let zip = zip::ZipArchive::new(fs::File::open(&path)?)?;
+        let zip = crate::maintenance::archive::open(crate::input::open_regular(&path)?, 50_000)?;
         if zip
             .file_names_raw()
             .any(|n| n == LINKS.as_bytes() || n == ORIGINAL.as_bytes())

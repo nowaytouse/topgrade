@@ -4,6 +4,7 @@ import hashlib
 import importlib.util
 import json
 from pathlib import Path
+import runpy
 import tempfile
 import unittest
 from unittest import mock
@@ -169,16 +170,7 @@ class NpmReferenceTests(unittest.TestCase):
                 verify(root,reference)
 
     def test_vendor_data_is_pruned_by_real_dependency_discovery(self):
-        import os
-        path=PROFILE/"bin/update-project-deps"
-        module=ast.parse(path.read_text())
-        definitions=[node for node in module.body if (
-            isinstance(node,ast.FunctionDef) and node.name in ("walk_files","topmost_dirs","dirs_with")
-        ) or (
-            isinstance(node,ast.Assign) and any(isinstance(t,ast.Name) and t.id=="SKIP_DIRS" for t in node.targets)
-        )]
-        namespace={"os":os,"Path":Path}
-        exec(compile(ast.Module(body=definitions,type_ignores=[]),str(path),"exec"),namespace)
+        namespace = runpy.run_path(str(PROFILE / "bin/update-project-deps"))
         vendor=PROFILE/"share/npm-security/node_modules"
         expected={vendor/name/"package.json" for name in ("undici","ip-address")}
         self.assertTrue(all(p.is_file() for p in expected))

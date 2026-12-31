@@ -21,26 +21,53 @@ fn formula_names_are_exact_and_cannot_be_options() {
 }
 
 #[test]
-fn catch_up_requires_a_new_head_after_installing_the_original_target() {
+fn only_a_new_target_after_a_verified_git_install_can_be_deferred() {
     let row = |installed: &str, target: &str| super::OutdatedFormula {
         name: "tap/media/ffmpeg".into(),
         pinned: false,
         current_version: target.into(),
         installed_versions: vec![installed.into()],
     };
-    let initial = [row("HEAD-1111111", "HEAD-2222222")];
-    assert!(row("HEAD-2222222", "HEAD-3333333").advanced_since(&initial));
-    for (installed, target) in [
-        ("HEAD-1111111", "HEAD-3333333"),
-        ("HEAD-2222222", "HEAD-2222222"),
-        ("HEAD-2222222", "HEAD"),
-        ("HEAD-2222222", "9.0"),
-        ("HEAD-2222222", "HEAD-unknown"),
-        ("HEAD-2222222", "HEAD-2222222_1"),
-        ("HEAD-2222222", "HEAD-3333333_bad"),
+    let mut initial = row("HEAD-1111111", "HEAD-2222222");
+    let sha = "2".repeat(40);
+    let active = "HEAD-2222222";
+    let latest = row(active, "HEAD-3333333");
+    assert!(initial.git_head() && latest.moved_after_install(&initial, active, &sha));
+    let (_, changes) = crate::summary::capture(|| {
+        initial.report_installed_change(active, &sha);
+        initial.report_installed_change("HEAD-3333333", &sha);
+        initial.report_installed_change(active, &sha[..7]);
+        initial.report_installed_change("HEAD-11111111111", &"1".repeat(40));
+        latest.report_installed_change(active, &sha);
+    });
+    assert_eq!(
+        changes.lines().collect::<Vec<_>>(),
+        ["Updated  tap/media/ffmpeg HEAD-1111111 → HEAD-2222222"]
+    );
+    for target in [
+        "HEAD-1111111",
+        "HEAD-2222222",
+        "HEAD",
+        "9.0",
+        "HEAD-unknown",
+        "HEAD-2222222_1",
+        "HEAD-3333333_1",
+        "HEAD-3333333_bad",
+        "HEAD-3333333_+1",
+        "HEAD-22222222222",
     ] {
-        assert!(!row(installed, target).advanced_since(&initial));
+        assert!(
+            !row(active, target).moved_after_install(&initial, active, &sha),
+            "{target}"
+        );
     }
+    assert!(!latest.moved_after_install(&initial, active, &sha[..7]));
+    assert!(!latest.moved_after_install(&initial, active, &"a".repeat(40)));
+    assert!(!latest.moved_after_install(&initial, "HEAD-1111111", &"1".repeat(40)));
+    initial.installed_versions.push("HEAD-2222222222".to_owned());
+    let (_, ambiguous) = crate::summary::capture(|| initial.report_installed_change("HEAD-3333333", &"3".repeat(40)));
+    assert_eq!(ambiguous.lines().count(), 0);
+    assert!(!latest.moved_after_install(&initial, active, &sha));
 }
 
 #[test]
@@ -127,7 +154,7 @@ fn fixture_child() {
         git_config_index: None,
         rolling_z3_for_llvm: false,
     }
-    .run(super::Mode::Upgrade)
+    .run(super::Mode::Upgrade, &[])
     .unwrap_or_else(|error| {
         if env::var_os("TEST_REQUIRE_NO_REPLAY").is_some() {
             assert!(error.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
@@ -193,5 +220,93 @@ fi
     let args: Vec<_> = args.lines().collect();
     assert_eq!(args[2], "protobuf-repair");
     assert_eq!(&args[4..], ["protobuf", "owner/tap/opencv", "onnx"]);
+    Ok(())
+}
+
+#[test]
+fn catalog_fetch_child() -> color_eyre::Result<()> {
+    let Some(root) = env::var_os("TEST_CATALOG_FETCH_ROOT") else {
+        return Ok(());
+    };
+    let root = std::path::PathBuf::from(root);
+    let mode = env::var("TEST_CATALOG_FETCH_MODE")?;
+    let sync = Headsync {
+        brew: root.join("brew"),
+        state: root.clone(),
+        git_config_index: None,
+        rolling_z3_for_llvm: false,
+    };
+    let result = sync.refresh_checkout("fixture/tap", &root, true);
+    assert_eq!(result.is_ok(), mode == "recover", "{result:?}");
+    if mode != "recover" {
+        assert!(format!("{:#}", result.unwrap_err()).contains("Cannot refresh Homebrew tap fixture/tap"));
+    }
+    let calls = std::fs::read_to_string(root.join("calls"))?;
+    assert_eq!(
+        calls.lines().count(),
+        if matches!(mode.as_str(), "recover" | "repeat") {
+            2
+        } else {
+            1
+        }
+    );
+    Ok(())
+}
+
+#[test]
+#[expect(
+    clippy::disallowed_methods,
+    reason = "Launch a synthetic Git adapter in a child test process"
+)]
+fn catalog_fetch_retries_only_transient_errors_with_unchanged_ref() -> color_eyre::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+    let root = tempfile::tempdir()?;
+    let git = root.path().join("git");
+    fs::write(
+        &git,
+        r#"#!/bin/sh
+shift 2
+case "$1" in
+    branch) echo master;;
+    for-each-ref) printf 'refs/remotes/origin/master\torigin\trefs/heads/master\n';;
+    remote) echo https://example.invalid/fixture;;
+    status) :;;
+    rev-parse)
+        if [ "$3" = refs/remotes/origin/master ] && [ "$TEST_CATALOG_FETCH_MODE" = changed ] && [ -f "$TEST_CATALOG_FETCH_ROOT/calls" ]; then
+            echo changed
+        else
+            echo unchanged
+        fi;;
+    fetch)
+        if [ "$TEST_CATALOG_FETCH_MODE" = recover ] && [ -f "$TEST_CATALOG_FETCH_ROOT/calls" ]; then
+            echo fetch >> "$TEST_CATALOG_FETCH_ROOT/calls"
+            exit 0
+        fi
+        echo fetch >> "$TEST_CATALOG_FETCH_ROOT/calls"
+        if [ "$TEST_CATALOG_FETCH_MODE" = missing ]; then
+            echo "fatal: couldn't find remote ref master" >&2
+        elif [ "$TEST_CATALOG_FETCH_MODE" = certificate ]; then
+            echo 'fatal: TLS connect error: certificate expired' >&2
+        else
+            echo 'fatal: TLS connect error' >&2
+        fi
+        exit 128;;
+    merge-base) exit 0;;
+    *) exit 99;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&git, fs::Permissions::from_mode(0o755))?;
+    for mode in ["recover", "repeat", "changed", "missing", "certificate"] {
+        let case = tempfile::tempdir()?;
+        let output = Command::new(env::current_exe()?)
+            .args(["--exact", "studio::headsync::tests::catalog_fetch_child", "--nocapture"])
+            .env("PATH", root.path())
+            .env("TEST_CATALOG_FETCH_ROOT", case.path())
+            .env("TEST_CATALOG_FETCH_MODE", mode)
+            .output()?;
+        assert!(output.status.success(), "{mode}: {output:?}");
+        assert!(case.path().join("calls").is_file(), "{mode}: child did not run");
+    }
     Ok(())
 }

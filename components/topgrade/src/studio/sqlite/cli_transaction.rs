@@ -55,7 +55,7 @@ pub(super) fn recover(state: &Path, binary: &Path) -> Result<()> {
         return Ok(());
     }
     check_dir(&active, true)?;
-    let journal: Journal = serde_json::from_slice(&read_small(&active.join(JOURNAL), 2048)?)?;
+    let journal: Journal = crate::strict_json::decode(&read_small(&active.join(JOURNAL), 2048)?)?;
     ensure!(
         journal
             .original

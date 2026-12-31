@@ -17,29 +17,34 @@ jobs:
         os:
           - ${{ vars.TOPGRADE_MACOS_CHECK_RUNNER || 'macos-latest' }}
           - windows-latest
+        include:
+          - os: ubuntu-latest
+            scope: --package=topgrade
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Linux native GUI dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev
       - name: Project Rust toolchain
         run: rustup toolchain install --no-self-update && rustc --version --verbose
       - name: Format
         run: cargo fmt --all -- --check
       - name: Test
-        run: cargo test --workspace --locked --no-fail-fast
+        run: cargo test ${{ matrix.scope || '--workspace' }} --locked --no-fail-fast
+      - name: Test WinGet self-update detection
+        if: runner.os == 'Windows'
+        run: "cargo test --locked --package=topgrade --features self-update --bin topgrade -- self_update::tests::"
       - name: Clippy
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+        run: cargo clippy ${{ matrix.scope || '--workspace' }} --all-targets --locked -- -D warnings
+      - name: Smoke test the Linux CLI
+        if: runner.os == 'Linux'
+        run: cargo run --locked --package=topgrade --bin topgrade -- --version
       - name: Install Python for the macOS profile
         if: runner.os == 'macOS'
         id: profile-python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.15'
-          allow-prereleases: true
       - name: Topgrade profile
         if: runner.os == 'macOS'
         working-directory: components/topgrade

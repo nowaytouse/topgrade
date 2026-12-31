@@ -2,9 +2,7 @@ use super::{RunStatus, StepReport, StepStatus};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 
-pub(super) use studio_maintenance_protocol::Request;
-
-pub(super) const EVENT_LIMIT: u64 = 16 * 1024;
+pub(super) use studio_maintenance_protocol::{EVENT_LIMIT, Request};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -35,10 +33,7 @@ pub(super) fn parse_events(bytes: &[u8], request: &Request, complete: bool) -> R
         bytes.len() as u64 <= EVENT_LIMIT,
         "Maintenance events exceed their limit"
     );
-    let (complete_lines, trailing) = match bytes.iter().rposition(|byte| *byte == b'\n') {
-        Some(index) => bytes.split_at(index + 1),
-        None => (&[][..], bytes),
-    };
+    let (complete_lines, trailing) = studio_core::json::complete_lines(bytes);
     ensure!(
         !complete || trailing.is_empty(),
         "Maintenance events end with an incomplete line"
@@ -48,7 +43,8 @@ pub(super) fn parse_events(bytes: &[u8], request: &Request, complete: bool) -> R
         .split_inclusive(|byte| *byte == b'\n')
         .enumerate()
     {
-        let event: Event = serde_json::from_slice(line).context("Malformed maintenance event")?;
+        let event: Event =
+            studio_core::json::decode(line).context("Malformed maintenance event")?;
         ensure!(
             event.schema_version == 1
                 && event.run_id == request.run_id

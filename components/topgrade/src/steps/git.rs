@@ -6,18 +6,22 @@ use std::process::{Output, Stdio};
 use color_eyre::eyre::Context;
 use color_eyre::eyre::{Result, eyre};
 use console::style;
-use futures::stream::{FuturesUnordered, StreamExt, iter};
-use glob::{MatchOptions, glob_with};
+use futures_util::stream::{StreamExt, iter};
+use glob::{MatchOptions, Pattern};
 use tokio::process::Command as AsyncCommand;
 use tokio::runtime;
 use tracing::{debug, error};
 
 use crate::command::CommandExt;
+use crate::error::NoAutomaticRetry;
 use crate::execution_context::ExecutionContext;
+use crate::executor::Executor;
+use crate::project_cache::{CacheBoundary, redirected, skip_directory};
+use crate::revision::Revision;
 use crate::step::Step;
 use crate::steps::emacs::Emacs;
 use crate::terminal::print_separator;
-use crate::utils::{PathExt, require};
+use crate::utils::require;
 use crate::{HOME_DIR, error::SkipStep, terminal::print_warning};
 use etcetera::base_strategy::BaseStrategy;
 use rust_i18n::t;
@@ -28,7 +32,29 @@ use crate::XDG_DIRS;
 #[cfg(windows)]
 use crate::WINDOWS_DIRS;
 
+pub(crate) fn scope_command(command: &mut std::process::Command) {
+    for key in studio_core::git::repository_keys() {
+        command.env_remove(key);
+    }
+}
+
+/// Apply removals before .always(), which can promote a dry probe to a real one.
+pub(crate) fn project_command(ctx: &ExecutionContext, program: &Path) -> Executor {
+    scoped_executor(ctx.execute(program))
+}
+
+pub(crate) fn scoped_executor(mut child: Executor) -> Executor {
+    for key in studio_core::git::repository_keys() {
+        child.env_remove(key);
+    }
+    child
+}
+
 pub fn run_git_pull_or_fetch(ctx: &ExecutionContext) -> Result<()> {
+    color_eyre::eyre::ensure!(
+        ctx.config().git_concurrency_limit() != Some(0),
+        "git.max_concurrency must be greater than zero"
+    );
     let mut repos = RepoStep::try_new()?;
     let config = ctx.config();
 
@@ -94,6 +120,7 @@ pub fn run_git_pull_or_fetch(ctx: &ExecutionContext) -> Result<()> {
     // Handle user-defined repos
     if let Some(custom_git_repos) = config.git_repos() {
         for git_repo in custom_git_repos {
+            crate::ctrlc::check()?;
             repos.glob_insert(ctx, &shellexpand::full(git_repo)?);
         }
     }
@@ -116,6 +143,7 @@ pub fn run_git_pull_or_fetch(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator(t!("Git repositories"));
 
+    crate::ctrlc::check()?;
     repos.pull_or_fetch_repos(ctx)
 }
 
@@ -133,7 +161,7 @@ pub struct RepoStep {
 fn output_checked_utf8(output: Output) -> Result<()> {
     if !(output.status.success()) {
         let stderr = String::from_utf8_lossy(&output.stderr);
-        let stderr = stderr.trim();
+        let stderr = studio_core::diagnostics::text(stderr.trim());
         Err(eyre!("{stderr}"))
     } else {
         Ok(())
@@ -141,13 +169,22 @@ fn output_checked_utf8(output: Output) -> Result<()> {
 }
 
 fn get_revision<P: AsRef<Path>>(ctx: &ExecutionContext, git: &Path, repo: P, revision: &str) -> Option<String> {
-    ctx.execute(git)
+    project_command(ctx, git)
         .always()
         .stdin(Stdio::null())
         .current_dir(repo.as_ref())
-        .args(["rev-parse", revision])
+        .args([
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{revision}^{{commit}}"),
+        ])
         .output_checked_utf8()
         .map(|output| output.stdout.trim().to_string())
+        .and_then(|id| {
+            Revision::full(&id)?;
+            Ok(id)
+        })
         .map_err(|e| {
             error!("Error getting revision for {}: {e}", repo.as_ref().display(),);
 
@@ -156,9 +193,16 @@ fn get_revision<P: AsRef<Path>>(ctx: &ExecutionContext, git: &Path, repo: P, rev
         .ok()
 }
 
+fn verify_fetched_branch(fetched: Option<&str>, active: Option<&str>) -> Result<()> {
+    let target = Revision::full(fetched.unwrap_or_default())?;
+    let observed = Revision::full(active.unwrap_or_default())?;
+    color_eyre::eyre::ensure!(target.matches(observed), "Local branch does not match FETCH_HEAD");
+    Ok(())
+}
+
 /// Get the current branch of `repo`, or `None` when it is in a detached HEAD state.
 fn get_current_branch<P: AsRef<Path>>(ctx: &ExecutionContext, git: &Path, repo: P) -> Option<String> {
-    ctx.execute(git)
+    project_command(ctx, git)
         .always()
         .stdin(Stdio::null())
         .current_dir(repo.as_ref())
@@ -175,6 +219,162 @@ fn get_current_branch<P: AsRef<Path>>(ctx: &ExecutionContext, git: &Path, repo: 
 /// (a different branch, or a detached HEAD where `current_branch` is `None`).
 fn should_fetch_default(current_branch: Option<&str>, default_branch: &str) -> bool {
     current_branch != Some(default_branch)
+}
+
+/// A generated directory must be named at the correct position in the
+/// pattern. For example **/tests/target may not enter target/tests/target.
+/// Track reachable pattern positions only when considering such a directory.
+fn explicitly_selected(parts: &[Pattern], relative: &Path, options: MatchOptions) -> bool {
+    let mut active = vec![0];
+    for name in relative.iter() {
+        let literal_only = skip_directory(name, false);
+        if literal_only && skip_directory(name, true) {
+            return false;
+        }
+        let mut next = Vec::new();
+        for mut pos in active {
+            while let Some(part) = parts.get(pos) {
+                if part.as_str() == "**" {
+                    if !literal_only {
+                        next.push(pos);
+                    }
+                    pos += 1;
+                    continue;
+                }
+                if (!literal_only || !part.as_str().contains(['*', '?', '[']))
+                    && part.matches_path_with(Path::new(name), options)
+                {
+                    next.push(pos + 1);
+                }
+                break;
+            }
+        }
+        if next.is_empty() {
+            return false;
+        }
+        next.sort_unstable();
+        next.dedup();
+        active = next;
+    }
+    true
+}
+
+#[test]
+fn generated_directory_opt_ins_respect_the_entire_glob_prefix() {
+    let selected = |pattern: &str, path: &str| {
+        let parts = pattern
+            .split('/')
+            .map(|part| Pattern::new(part).unwrap())
+            .collect::<Vec<_>>();
+        explicitly_selected(&parts, Path::new(path), MatchOptions::new())
+    };
+    for path in ["tests/target", "src/tests/target", "a/b/tests/target"] {
+        assert!(selected("**/tests/target/*", path), "{path}");
+    }
+    for path in [
+        "target",
+        "src/target",
+        "target/tests/target",
+        "tests/target/target",
+        "a/node_modules/tests/target",
+    ] {
+        assert!(!selected("**/tests/target/*", path), "{path}");
+    }
+    assert!(selected("**/target/**/tests/target", "target/a/b/tests/target"));
+    assert!(!selected("**/target/**/tests/target", "target/target/a/tests/target"));
+    assert!(!selected("*/.git/*", "src/.git"));
+    assert!(!selected("**/targe?/*", "src/target"));
+}
+
+/// Expand wildcard paths one directory at a time. Filtering glob results
+/// afterwards would still descend into every cache and temporary checkout.
+/// Literal paths stay explicit opt-ins, including linked worktrees.
+fn visit_repositories(pattern: &str, mut options: MatchOptions, mut insert: impl FnMut(&Path) -> bool) -> Result<bool> {
+    use std::{fs, path::Component};
+
+    let path = Path::new(pattern);
+    let root = path
+        .components()
+        .take_while(|part| !matches!(part, Component::Normal(name) if name.to_string_lossy().contains(['*', '?', '['])))
+        .collect::<PathBuf>();
+    let tail = path.strip_prefix(&root)?;
+    if tail.as_os_str().is_empty() {
+        return Ok(insert(path));
+    }
+    let root = if root.as_os_str().is_empty() {
+        Path::new(".")
+    } else {
+        &root
+    }
+    .canonicalize()?;
+    let cache = CacheBoundary::configured(&root)?;
+    if cache.excludes(&root)? {
+        return Ok(false);
+    }
+    let matcher = Pattern::new(&tail.to_string_lossy())?;
+    options.require_literal_separator = true;
+    let parts = tail
+        .iter()
+        .map(|s| Pattern::new(&s.to_string_lossy()))
+        .collect::<Result<Vec<_>, _>>()?;
+    let recursive = parts.iter().position(|part| part.as_str() == "**");
+    let dirs_only = pattern.ends_with(std::path::is_separator) || parts.last().is_some_and(|p| p.as_str() == "**");
+    let mut pending = vec![(root.clone(), 0)];
+    let mut found = false;
+    while let Some((dir, depth)) = pending.pop() {
+        crate::ctrlc::check()?;
+        let children = match fs::read_dir(&dir) {
+            Ok(entries) => entries,
+            Err(e) => {
+                error!("Cannot read {}: {e}", dir.display());
+                continue;
+            }
+        };
+        for entry in children {
+            crate::ctrlc::check()?;
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(e) => {
+                    error!("Cannot inspect an entry in {}: {e}", dir.display());
+                    continue;
+                }
+            };
+            let path = entry.path();
+            if depth < recursive.unwrap_or(parts.len())
+                && !parts[depth].matches_path_with(Path::new(&entry.file_name()), options)
+            {
+                continue;
+            }
+            let meta = match fs::symlink_metadata(&path) {
+                Ok(meta) => meta,
+                Err(e) => {
+                    error!("Cannot inspect {}: {e}", path.display());
+                    continue;
+                }
+            };
+            if redirected(&meta) || (dirs_only && !meta.is_dir()) {
+                continue;
+            }
+            if meta.is_dir()
+                && ((skip_directory(&entry.file_name(), false)
+                    && !explicitly_selected(&parts, path.strip_prefix(&root)?, options))
+                    || cache.excludes(&path).unwrap_or_else(|e| {
+                        error!("Cannot check cache boundary {}: {e}", path.display());
+                        true
+                    }))
+            {
+                continue;
+            }
+            if matcher.matches_path_with(path.strip_prefix(&root)?, options) && insert(&path) {
+                found = true;
+                continue;
+            }
+            if meta.is_dir() && (recursive.is_some() || depth + 1 < parts.len()) {
+                pending.push((path, depth + 1));
+            }
+        }
+    }
+    Ok(found)
 }
 
 impl RepoStep {
@@ -220,8 +420,7 @@ impl RepoStep {
                     path_string
                 };
 
-                let output = ctx
-                    .execute(&self.git)
+                let output = project_command(ctx, &self.git)
                     .always()
                     .stdin(Stdio::null())
                     .current_dir(path)
@@ -258,9 +457,8 @@ impl RepoStep {
     }
 
     /// Check if `repo` has a remote.
-    fn has_remotes<P: AsRef<Path>>(&self, ctx: &ExecutionContext, repo: P) -> Option<bool> {
-        let res = ctx
-            .execute(&self.git)
+    fn has_remotes<P: AsRef<Path>>(&self, ctx: &ExecutionContext, repo: P) -> Result<bool> {
+        let res = project_command(ctx, &self.git)
             .always()
             .stdin(Stdio::null())
             .current_dir(repo.as_ref())
@@ -282,11 +480,7 @@ impl RepoStep {
                     name.is_some() && url.is_some()
                 })
         })
-        .map_err(|e| {
-            error!("Error getting remotes for {}: {e}", repo.as_ref().display());
-            e
-        })
-        .ok()
+        .wrap_err_with(|| format!("Error getting remotes for {}", repo.as_ref().display()))
     }
 
     /// Resolve the remote to track and its default branch for `repo`.
@@ -296,8 +490,7 @@ impl RepoStep {
     /// when known locally, otherwise queried from the remote with `ls-remote`.
     /// Returns `None` when neither can be determined.
     fn resolve_default_branch<P: AsRef<Path>>(&self, ctx: &ExecutionContext, repo: P) -> Option<(String, String)> {
-        let remotes = ctx
-            .execute(&self.git)
+        let remotes = project_command(ctx, &self.git)
             .always()
             .stdin(Stdio::null())
             .current_dir(repo.as_ref())
@@ -317,8 +510,7 @@ impl RepoStep {
             .to_string();
 
         // Prefer the locally-known default branch (no network access).
-        let local_head = ctx
-            .execute(&self.git)
+        let local_head = project_command(ctx, &self.git)
             .always()
             .stdin(Stdio::null())
             .current_dir(repo.as_ref())
@@ -337,8 +529,7 @@ impl RepoStep {
         }
 
         // Fall back to asking the remote when its HEAD is not set locally.
-        let symref = ctx
-            .execute(&self.git)
+        let symref = project_command(ctx, &self.git)
             .always()
             .stdin(Stdio::null())
             .current_dir(repo.as_ref())
@@ -359,36 +550,10 @@ impl RepoStep {
 
     /// Similar to `insert_if_repo`, with glob support.
     pub fn glob_insert(&mut self, ctx: &ExecutionContext, pattern: &str) {
-        if let Ok(glob) = glob_with(pattern, self.glob_match_options) {
-            let mut last_git_repo: Option<PathBuf> = None;
-            for entry in glob {
-                match entry {
-                    Ok(path) => {
-                        if let Some(last_git_repo) = &last_git_repo
-                            && path.is_descendant_of(last_git_repo)
-                        {
-                            debug!(
-                                "Skipping {} because it's a descendant of last known repo {}",
-                                path.display(),
-                                last_git_repo.display()
-                            );
-                            continue;
-                        }
-                        if self.insert_if_repo(ctx, &path) {
-                            last_git_repo = Some(path);
-                        }
-                    }
-                    Err(e) => {
-                        error!("Error in path {e}");
-                    }
-                }
-            }
-
-            if last_git_repo.is_none() {
-                self.bad_patterns.push(String::from(pattern));
-            }
-        } else {
-            error!("Bad glob pattern: {pattern}");
+        match visit_repositories(pattern, self.glob_match_options, |path| self.insert_if_repo(ctx, path)) {
+            Ok(true) => (),
+            Ok(false) => self.bad_patterns.push(pattern.to_owned()),
+            Err(e) => error!("Could not scan Git pattern {pattern}: {e}"),
         }
     }
 
@@ -438,6 +603,7 @@ impl RepoStep {
         }
 
         let mut command = AsyncCommand::new(&self.git);
+        scope_command(command.as_std_mut());
         command.stdin(Stdio::null()).current_dir(&repo);
 
         if let Some((remote, default_branch)) = &fallback {
@@ -455,6 +621,7 @@ impl RepoStep {
             command.args(extra_arguments.split_whitespace());
         }
 
+        crate::ctrlc::check()?;
         let output = command.output().await?;
         let result = output_checked_utf8(output).wrap_err_with(|| {
             let action = if fetching { "fetch" } else { "pull" };
@@ -471,12 +638,30 @@ impl RepoStep {
             );
         } else {
             let after_revision = get_revision(ctx, &self.git, repo.as_ref(), tracked_revision);
+            if after_revision.is_none() && (before_revision.is_some() || !fetching) {
+                return Err(NoAutomaticRetry(format!(
+                    "Could not verify {tracked_revision} after Git update of {}",
+                    repo.as_ref().display()
+                ))
+                .into());
+            }
+            // Our single-ref fallback must publish exactly the fetched commit.
+            // Custom arguments may change refspecs or disable FETCH_HEAD.
+            if fallback.is_some() && ctx.config().git_arguments().is_none_or(|args| args.trim().is_empty()) {
+                let fetched = get_revision(ctx, &self.git, repo.as_ref(), "FETCH_HEAD");
+                verify_fetched_branch(fetched.as_deref(), after_revision.as_deref()).wrap_err(NoAutomaticRetry(
+                    format!(
+                        "Could not verify fetched {tracked_revision} for {}",
+                        repo.as_ref().display()
+                    ),
+                ))?;
+            }
 
             match (&before_revision, &after_revision) {
                 (Some(before), Some(after)) if before != after => {
                     println!("{} {}", style(t!("Changed")).yellow().bold(), repo.as_ref().display());
 
-                    ctx.execute(&self.git)
+                    project_command(ctx, &self.git)
                         .always()
                         .stdin(Stdio::null())
                         .current_dir(&repo)
@@ -540,40 +725,52 @@ impl RepoStep {
             );
         }
 
-        let futures_iterator = self
-            .repos
-            .iter()
-            .filter(|repo| match self.has_remotes(ctx, repo) {
-                Some(false) => {
-                    println!(
-                        "{} {} {}",
-                        style(t!("Skipping")).yellow().bold(),
-                        repo.display(),
-                        t!("because it has no remotes")
-                    );
-                    false
-                }
-                _ => true, // repo has remotes or command to check for remotes has failed. proceed to pull anyway.
-            })
-            .map(|repo| self.pull_or_fetch_repo(ctx, repo));
+        let futures_iterator = self.repos.iter().map(|repo| async move {
+            crate::ctrlc::check()?;
+            if !self.has_remotes(ctx, repo)? {
+                println!(
+                    "{} {} {}",
+                    style(t!("Skipping")).yellow().bold(),
+                    repo.display(),
+                    t!("because it has no remotes")
+                );
+                return Ok(());
+            }
+            self.pull_or_fetch_repo(ctx, repo).await
+        });
 
-        let stream_of_futures = if let Some(limit) = ctx.config().git_concurrency_limit() {
-            iter(futures_iterator).buffer_unordered(limit).boxed()
-        } else {
-            futures_iterator.collect::<FuturesUnordered<_>>().boxed()
-        };
-
-        let basic_rt = runtime::Runtime::new()?;
-        let results = basic_rt.block_on(async { stream_of_futures.collect::<Vec<Result<()>>>().await });
-
-        let error = results.into_iter().find(std::result::Result::is_err);
-        error.unwrap_or(Ok(()))
+        // Git runs in child processes. One driver can wait on all of them.
+        // Drain the batch even after a failure: other checkouts may have moved.
+        let limit = ctx.config().git_concurrency_limit().unwrap_or(self.repos.len());
+        let updates = iter(futures_iterator).buffer_unordered(limit);
+        let result = runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?
+            .block_on(updates.fold(Ok(()), |first, next| std::future::ready(first.and(next))));
+        match result {
+            Err(error) if !error.is::<NoAutomaticRetry>() => {
+                let message = format!("{error}. Inspect the affected checkouts before retrying.");
+                Err(error).wrap_err(NoAutomaticRetry(message))
+            }
+            result => result,
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::should_fetch_default;
+    use super::{should_fetch_default, verify_fetched_branch};
+
+    #[test]
+    fn fallback_requires_the_exact_fetched_commit() {
+        let target = "1".repeat(40);
+        let moved = "2".repeat(40);
+        assert!(verify_fetched_branch(Some(&target), Some(&target)).is_ok());
+        for observed in [None, Some(moved.as_str()), Some(&target[..7])] {
+            assert!(verify_fetched_branch(Some(&target), observed).is_err());
+        }
+        assert!(verify_fetched_branch(None, Some(&target)).is_err());
+    }
 
     #[test]
     fn fetches_when_on_a_different_branch() {

@@ -1,15 +1,12 @@
-use std::{env, net::IpAddr, path::Path, process::Command};
+use std::{net::IpAddr, path::Path, process::Command};
 
-use color_eyre::eyre::{ContextCompat, Result, ensure};
+use color_eyre::eyre::{Result, ensure, eyre};
 use regex::Regex;
 
 use super::files;
 
 fn value(command: &Command, key: &str) -> Option<String> {
-    match command.get_envs().find(|(name, _)| *name == key) {
-        Some((_, value)) => value.and_then(|value| value.to_str()).map(ToOwned::to_owned),
-        None => env::var(key).ok(),
-    }
+    studio_core::network::inherited_value(command, key)?.into_string().ok()
 }
 
 fn proxy_value(command: &Command, key: &str) -> String {
@@ -28,37 +25,9 @@ fn bare_host(host: &str) -> bool {
         })
 }
 
-fn parse_proxy(proxy: &str) -> Result<(&str, u16)> {
-    let authority = proxy
-        .strip_prefix("http://")
-        .context("Gradle proxy inheritance requires an HTTP proxy")?;
-    let authority = authority.strip_suffix('/').unwrap_or(authority);
-    ensure!(
-        !authority.contains(['@', '/', '?', '#']),
-        "Gradle proxy inheritance requires an unauthenticated HTTP proxy"
-    );
-    let (host, port) = if let Some(ip) = authority.strip_prefix('[') {
-        let (address, port) = ip.split_once(']').context("Invalid Gradle proxy address")?;
-        ensure!(
-            address.parse::<std::net::Ipv6Addr>().is_ok(),
-            "Invalid Gradle proxy IPv6 address"
-        );
-        let port = if port.is_empty() {
-            None
-        } else {
-            Some(port.strip_prefix(':').context("Invalid Gradle proxy port")?)
-        };
-        (address, port)
-    } else {
-        let (host, port) = authority
-            .rsplit_once(':')
-            .map_or((authority, None), |(host, port)| (host, Some(port)));
-        ensure!(bare_host(host), "Invalid Gradle proxy host");
-        (host, port)
-    };
-    let port: u16 = port.map(str::parse).transpose()?.unwrap_or(80);
-    ensure!(port != 0, "Invalid Gradle proxy port");
-    Ok((host, port))
+fn parse_proxy(proxy: &str) -> Result<(String, u16)> {
+    studio_core::network::inherited_http_proxy(proxy)
+        .map_err(|_| eyre!("Gradle proxy inheritance requires an unambiguous, unauthenticated HTTP endpoint"))
 }
 
 fn non_proxy_hosts(value: &str) -> Result<Vec<String>> {
@@ -149,7 +118,7 @@ mod tests {
 
     #[test]
     fn authenticated_or_ambiguous_routes_require_explicit_jvm_configuration() -> Result<()> {
-        assert_eq!(parse_proxy("http://[::1]:7890")?, ("::1", 7890));
+        assert_eq!(parse_proxy("http://[::1]:7890")?, ("::1".to_owned(), 7890));
         assert!(parse_proxy("http://secret@127.0.0.1:7890").is_err());
         assert!(parse_proxy("socks5://127.0.0.1:7890").is_err());
         assert!(non_proxy_hosts("127.0.0.0/8").is_err());

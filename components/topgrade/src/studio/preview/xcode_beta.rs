@@ -44,7 +44,7 @@ fn parse_catalog(text: &str) -> Result<Release> {
         Regex::new(r"^\s*([0-9]{1,4}(?:\.[0-9]{1,4}){1,2})\s+Beta(?:\s+([0-9]{1,4}))?\s+\(([A-Za-z0-9]{2,32})\)\s+\[Apple Silicon\]")
             .expect("valid Xcode catalog pattern")
     });
-    let mut candidates = Vec::new();
+    let mut candidates = crate::revision::Latest::default();
     for parts in text.lines().filter_map(|line| PATTERN.captures(line)) {
         let version = parts[1].to_owned();
         let mut numbers = [0; 3];
@@ -53,23 +53,21 @@ fn parse_catalog(text: &str) -> Result<Release> {
         }
         let beta = parts.get(2).map_or(Ok(1), |part| part.as_str().parse())?;
         ensure!(beta > 0, "Invalid Xcode beta number");
-        candidates.push(Release {
-            version,
-            parts: numbers,
-            beta,
-            build: parts[3].to_owned(),
-        });
+        candidates.consider(
+            (numbers, beta),
+            Release {
+                version,
+                parts: numbers,
+                beta,
+                build: parts[3].to_owned(),
+            },
+            PartialEq::eq,
+        );
     }
-    candidates.sort_by_key(|release| (release.parts, release.beta));
-    let newest = candidates
-        .pop()
+    let (_, newest) = candidates
+        .finish()
+        .wrap_err("Conflicting builds for the newest Xcode Beta")?
         .context("No Apple Silicon Xcode Beta in the xcodes catalog")?;
-    ensure!(
-        !candidates
-            .iter()
-            .any(|other| (other.parts, other.beta) == (newest.parts, newest.beta) && other.build != newest.build),
-        "Conflicting builds for the newest Xcode Beta"
-    );
     Ok(newest)
 }
 
@@ -232,8 +230,8 @@ fn install(executable: &Path, applications: &Path, home: &Path, target: &Release
     fs::create_dir(&archives)?;
     fs::create_dir(&expanded)?;
     let name = target.name();
-    println!("=== 自动下载 {name} ({}) ===", target.build);
-    println!("如需登录，请在此终端完成 Apple 账户验证。登录与下载输出不写入日志。");
+    println!("=== Downloading {name} ({}) ===", target.build);
+    println!("If prompted, sign in to your Apple Account in this terminal. Login and download output is not logged.");
     let mut command = xcodes(executable)?;
     command
         .args(["download", &name, "--data-source", "xcodeReleases", "--directory"])
@@ -242,7 +240,7 @@ fn install(executable: &Path, applications: &Path, home: &Path, target: &Release
     log.sync_all()?;
     download(&mut command, &tty)?;
     let archive = unique_entry(&archives, "xip", false)?;
-    println!("=== 解压并验证官方 XIP ===");
+    println!("=== Extracting and verifying the official XIP ===");
     logged(
         tool_command(Path::new("/usr/bin/xip"))?
             .args(["--expand"])
@@ -275,7 +273,7 @@ fn install(executable: &Path, applications: &Path, home: &Path, target: &Release
         return Err(error);
     }
     println!(
-        "Xcode: INSTALLED — {name} ({})\n安装路径：{}",
+        "Xcode: INSTALLED — {name} ({})\nInstallation path: {}",
         target.build,
         destination.display()
     );
@@ -327,13 +325,17 @@ pub(in crate::studio) fn xcode_beta(check_only: bool) -> Result<()> {
         .suffix(".log")
         .tempfile_in(logs)?
         .keep()?;
-    println!("Xcode 检查与解包日志：{}", path.display());
+    println!("Xcode verification and extraction log: {}", path.display());
     let target = catalog(&executable, &mut log)?;
     let name = target.name();
-    println!("目标：{name} ({})", target.build);
+    println!("Target: {name} ({})", target.build);
     let applications = Path::new(APPLICATIONS);
     if let Some(path) = installed(applications, &target.build)? {
-        println!("Xcode: CURRENT — {name} ({})\n已安装：{}", target.build, path.display());
+        println!(
+            "Xcode: CURRENT — {name} ({})\nInstalled at: {}",
+            target.build,
+            path.display()
+        );
         return Ok(());
     }
     if check_only {

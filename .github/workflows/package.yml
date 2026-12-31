@@ -14,20 +14,30 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Linux native GUI dependencies
-        if: runner.os == 'Linux'
-        run: sudo apt-get update && sudo apt-get install -y libxkbcommon-dev libwayland-dev libegl1-mesa-dev libfontconfig1-dev libfreetype6-dev
       - name: Project Rust toolchain
         run: rustup toolchain install --no-self-update && rustc --version --verbose
       - name: Build and verify desktop binaries
         shell: bash
         run: |
-          revision=$(tr -d '\r\n' < .github/smart-build-revision)
-          [[ "$revision" =~ ^[0-9a-f]{40}$ ]]
+          revision=$(cat .github/smart-build-revision)
+          revision=${revision%$'\r'}
+          [[ "$revision" =~ ^[0-9a-f]{40}$ ]] || { echo 'Invalid Smart Build revision' >&2; exit 1; }
           cargo install --locked --git https://github.com/nowaytouse/smart-build.git --rev "$revision" smart-build
-          [[ "$(smart-build --version)" == *"($revision)" ]]
+          version=$(smart-build --version) || exit 1
+          version=${version%$'\r'}
+          [[ "$version" == "smart-build 0.12.1 ($revision)" ]] || { echo 'Unexpected Smart Build revision' >&2; exit 1; }
           smart-build --config packaging/desktop-binaries.toml
-          smart-build --config packaging/desktop-binaries.toml --check
+          smart-build --config packaging/desktop-binaries.toml --check --json |
+            jq -es --arg rev "$revision" '
+              length == 1 and (.[0] |
+                .builder == $rev and .status == "verified" and .profile == "release" and
+                .inspection == "project" and .artifacts_verified == true and .inputs_match == true)
+            ' >/dev/null
+          suffix=
+          if [[ "$RUNNER_OS" == Windows ]]; then suffix=.exe; fi
+          for binary in topgrade-gui devenv-studio ltsc-studio; do
+            test -s "target/release/$binary$suffix" || exit 1
+          done
       - name: Upload desktop executable
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

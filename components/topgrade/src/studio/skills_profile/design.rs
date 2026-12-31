@@ -1,6 +1,5 @@
 use super::*;
-use crate::studio::{check_file, is_hex};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use crate::studio::is_hex;
 use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -244,13 +243,7 @@ fn git(home: &Path, repo: &Path, route: &Route) -> Result<Command> {
         "-c",
         "http.https://github.com/.followRedirects=false",
     ]);
-    command
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_ALLOW_PROTOCOL", "https")
-        .arg("-C")
-        .arg(repo);
+    studio_core::git::public_source(&mut command, repo);
     Ok(command)
 }
 
@@ -308,30 +301,22 @@ fn extract(archive: Vec<u8>, stage: &Path) -> Result<Hashes> {
     let mut tar = tar::Archive::new(archive.as_slice());
     let mut seen = BTreeSet::new();
     let mut tracked = Hashes::new();
-    let mut total = 0;
+    let mut remaining = ARCHIVE_LIMIT;
     for entry in tar.entries()? {
         let entry = entry?;
-        let raw = String::from_utf8(entry.path_bytes().into_owned())?;
-        let relative = raw.strip_suffix('/').unwrap_or(&raw);
+        let relative = crate::maintenance::tar::inspect(&entry, &mut seen, FILE_LIMIT)?;
+        let relative = relative.as_str();
         ensure!(
-            safe_path(relative)
-                && !matches!(relative, MANIFEST | "node_modules" | ".npmrc")
-                && !relative.starts_with("node_modules/")
-                && seen.insert(relative.to_owned())
-                && seen.len() <= FILE_LIMIT,
-            "Unsafe, duplicate, or excessive design archive member"
+            !matches!(relative, MANIFEST | "node_modules" | ".npmrc") && !relative.starts_with("node_modules/"),
+            "Unsafe design archive member"
         );
         let path = stage.join(relative);
         if entry.header().entry_type().is_dir() {
             directory(stage, Path::new(relative), true)?;
             continue;
         }
-        ensure!(
-            entry.header().entry_type().is_file(),
-            "Unsupported design archive member"
-        );
-        total += entry.size();
-        ensure!(total <= ARCHIVE_LIMIT, "Design archive exceeds its extraction limit");
+        let size = entry.size();
+        ensure!(size <= DATA_LIMIT, "Design file exceeds its extraction limit");
         directory(
             stage,
             Path::new(relative).parent().context("Invalid design archive parent")?,
@@ -342,7 +327,8 @@ fn extract(archive: Vec<u8>, stage: &Path) -> Result<Hashes> {
         } else {
             0o755
         };
-        let content = bounded(entry, DATA_LIMIT)?;
+        let mut content = Vec::new();
+        studio_core::archive::copy_exact(entry, size, &mut content, &mut remaining, crate::ctrlc::interrupted)?;
         let mut file = OpenOptions::new().create_new(true).write(true).mode(mode).open(path)?;
         file.write_all(&content)?;
         file.sync_all()?;
@@ -508,16 +494,9 @@ mod transaction;
 pub(super) fn sync(home: &Path) -> Result<()> {
     let root = directory(home, Path::new(KIT), true)?;
     let lock_path = root.join(".sync.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&lock_path)?;
-    check_file(&lock, &lock_path, false, 0)?;
-    let _guard = SkillLock::acquire(lock).wrap_err("Another design kit sync is running")?;
+    let _guard = studio_core::locking::lock_legacy_empty(&lock_path)
+        .map(SkillLock)
+        .wrap_err("Cannot acquire the design kit sync lock")?;
     transaction::recover(home, &root)?;
     transaction::sync(home, &root)
 }

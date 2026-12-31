@@ -2,15 +2,13 @@
 //! synchronized ggml/llama.cpp upgrade. The sibling symlink is the durable
 //! recovery record: unlike `brew pin`, it never chooses a different HEAD keg.
 use std::{
-    ffi::CString,
     fs::{self, File},
     io,
-    os::unix::ffi::OsStrExt,
     path::{Path, PathBuf},
 };
 
+use crate::maintenance::state::move_exclusive;
 use color_eyre::eyre::{Context, Result, ensure};
-use nix::libc;
 use serde_json::Value;
 
 struct Paths {
@@ -66,8 +64,7 @@ impl Paths {
             "LLVM pin target is not a stable keg"
         );
         let receipt = target.join("INSTALL_RECEIPT.json");
-        let mut file = super::super::open_file(&receipt, false, super::super::MAX_JSON)?;
-        let data: Value = serde_json::from_slice(&super::super::read_json_bytes(&mut file)?)?;
+        let data: Value = crate::strict_json::decode(&super::super::read_json_bytes(&receipt, false)?)?;
         ensure!(
             data.pointer("/source/spec").and_then(Value::as_str) == Some("stable"),
             "LLVM pin receipt does not identify a stable build"
@@ -94,18 +91,6 @@ impl Paths {
         );
         Ok(())
     }
-}
-
-fn move_exclusive(source: &Path, dest: &Path) -> Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let dest = CString::new(dest.as_os_str().as_bytes())?;
-    let rc = unsafe { libc::renamex_np(source.as_ptr(), dest.as_ptr(), libc::RENAME_EXCL) };
-    ensure!(
-        rc == 0,
-        "Could not move LLVM pin without overwriting another file: {}",
-        io::Error::last_os_error()
-    );
-    Ok(())
 }
 
 pub(super) fn present(prefix: &Path) -> Result<bool> {

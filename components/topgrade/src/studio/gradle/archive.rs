@@ -1,85 +1,47 @@
 //! Extract only bounded regular Gradle distribution entries into private staging.
+use crate::maintenance::archive;
 use color_eyre::eyre::{Result, ensure, eyre};
 use std::{
-    collections::HashSet,
     fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Seek},
+    io::{Read, Seek},
     os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
-use zip::ZipArchive;
 
 const MAX_FILES: usize = 8192;
 const MAX_EXPANDED: u64 = 2 * 1024 * 1024 * 1024;
 
-fn entry_path(name: &[u8], directory: bool, expected_root: &str) -> Result<PathBuf> {
-    let name = std::str::from_utf8(name)?;
-    let path = if directory {
-        name.strip_suffix('/')
-            .ok_or_else(|| eyre!("Gradle ZIP directory is missing its separator"))?
-    } else {
-        name
-    };
+fn entry_path(path: &str, directory: bool, expected_root: &str) -> Result<PathBuf> {
     ensure!(
         path.len() <= 1024
-            && path
-                .bytes()
-                .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b':'))
+            && path.bytes().all(|b| b.is_ascii_graphic())
             && path.split('/').next() == Some(expected_root)
-            && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
             && (directory || path.contains('/')),
-        "Unsafe Gradle ZIP entry path"
+        "Unexpected Gradle ZIP root or filename"
     );
     Ok(PathBuf::from(path))
 }
 
 pub(super) fn extract(source: impl Read + Seek, directory: &Path, version: &str) -> Result<PathBuf> {
-    let mut archive = ZipArchive::new(source)?;
-    ensure!(
-        !archive.is_empty() && archive.len() <= MAX_FILES,
-        "Unexpected Gradle ZIP entry count"
-    );
-    archive.validate_header_consistency()?;
+    let mut archive = archive::open(source, MAX_FILES)?;
     DirBuilder::new().mode(0o700).create(directory)?;
     let expected_root = format!("gradle-{version}");
-    let mut paths = HashSet::new();
     let mut remaining = MAX_EXPANDED;
     for index in 0..archive.len() {
         let mut member = archive.by_index(index)?;
         let is_dir = member.is_dir();
-        let expected_type = if is_dir { nix::libc::S_IFDIR } else { nix::libc::S_IFREG };
-        ensure!(
-            !member.is_symlink()
-                && !member.encrypted()
-                && member.unix_mode().is_none_or(|mode| {
-                    let kind = mode & u32::from(nix::libc::S_IFMT);
-                    kind == 0 || kind == u32::from(expected_type)
-                }),
-            "Gradle ZIP contains a symbolic link, encrypted data or special entry"
-        );
-        let path = entry_path(member.name_raw(), is_dir, &expected_root)?;
-        ensure!(
-            paths.insert(path.to_string_lossy().to_ascii_lowercase()),
-            "Gradle ZIP contains conflicting entry names"
-        );
+        let name = archive::inspect(&mut member)?;
+        let path = entry_path(&name, is_dir, &expected_root)?;
         let dest = directory.join(&path);
-        let size = member.size();
-        ensure!(size <= remaining, "Gradle ZIP exceeds the 2 GiB extraction limit");
         if is_dir {
-            ensure!(
-                size == 0 && member.read(&mut [0u8; 1])? == 0,
-                "Gradle ZIP contains a directory with data"
-            );
             fs::create_dir_all(&dest)?;
             continue;
         }
         fs::create_dir_all(dest.parent().ok_or_else(|| eyre!("Gradle ZIP entry has no parent"))?)?;
         let mode = if path.ends_with("bin/gradle") { 0o755 } else { 0o644 };
         let mut file = OpenOptions::new().write(true).create_new(true).mode(mode).open(&dest)?;
-        let expanded = io::copy(&mut member.take(size + 1), &mut file)?;
-        ensure!(expanded == size, "Gradle ZIP entry differs from its declared size");
+        archive::copy(member, &mut file, &mut remaining, crate::ctrlc::interrupted)?;
         file.sync_all()?;
-        remaining -= expanded;
     }
     let root = directory.join(expected_root);
     File::open(&root)?.sync_all()?;
@@ -107,8 +69,15 @@ mod tests {
         assert_eq!(fs::read(verified.join("bin/gradle"))?, b"launcher");
         assert!(verified.join("lib").is_dir());
 
-        assert!(entry_path(format!("{root}/../escape").as_bytes(), false, &root).is_err());
-        assert!(entry_path(format!("/{root}/bin/gradle").as_bytes(), false, &root).is_err());
+        for name in [
+            format!("{root}/../escape"),
+            format!("/{root}/bin/gradle"),
+            "different/bin/gradle".into(),
+        ] {
+            let mut bad = ZipWriter::new(Cursor::new(Vec::new()));
+            bad.start_file(name, opts)?;
+            assert!(extract(bad.finish()?, &base.path().join("unsafe"), VERSION).is_err());
+        }
         let mut writer = ZipWriter::new(Cursor::new(Vec::new()));
         writer.add_symlink(format!("{root}/escape"), "/tmp", opts)?;
         let result = extract(writer.finish()?, &base.path().join("invalid"), VERSION);

@@ -1,16 +1,14 @@
 //! Explicit uv-managed Python command-tool redeployment.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 #[cfg(test)]
 use std::collections::VecDeque;
-#[cfg(any(windows, target_os = "macos"))]
+#[cfg(test)]
+use std::fs;
 use std::time::Duration;
-#[cfg(any(windows, target_os = "macos", test))]
-use std::{collections::BTreeMap, sync::atomic::Ordering};
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
-    io::Read,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
@@ -92,80 +90,19 @@ pub fn save(request: &Request, path: &Path) -> Result<()> {
     studio_core::export_document(request, path)
 }
 pub fn load(path: &Path) -> Result<Request> {
-    let metadata = fs::symlink_metadata(path).context("Read Python tool request metadata")?;
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "Python tool request must be a regular file"
-    );
-    let file = File::open(path).context("Open Python tool request")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata()?;
-        ensure!(
-            opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
-            "Python tool request changed while opening"
-        );
-    }
-    let mut bytes = Vec::new();
-    file.take(studio_core::MAX_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= studio_core::MAX_INPUT_BYTES,
-        "Python tool request exceeds 1 MiB limit"
-    );
-    let request: Request =
-        serde_json::from_slice(&bytes).context("Invalid Python tool request JSON")?;
+    let request = studio_core::json::read(path, studio_core::MAX_INPUT_BYTES)
+        .context("Read Python tool request as JSON within the 1 MiB limit")?;
     validate(&request)?;
     Ok(request)
 }
-#[cfg(any(windows, target_os = "macos"))]
-struct Native(Duration);
-#[cfg(any(windows, target_os = "macos"))]
-impl crate::process::Runner for Native {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<crate::process::Output> {
-        crate::process::run_python_tools(invocation, cancel, self.0)
-    }
-}
-#[cfg(any(windows, target_os = "macos"))]
-struct InventoryRunner(Duration);
-#[cfg(any(windows, target_os = "macos"))]
-impl crate::process::Runner for InventoryRunner {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<crate::process::Output> {
-        crate::process::run_python_inventory(invocation, cancel, self.0)
-    }
-}
-#[cfg(any(windows, target_os = "macos", test))]
-#[derive(Debug)]
-struct Cancelled;
-#[cfg(any(windows, target_os = "macos", test))]
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Python tool operation cancelled")
-    }
-}
-#[cfg(any(windows, target_os = "macos", test))]
-impl std::error::Error for Cancelled {}
-#[cfg(any(windows, target_os = "macos", test))]
 fn step(
     runner: &mut impl crate::process::Runner,
     program: &Path,
     args: &[String],
     cancel: &Arc<AtomicBool>,
 ) -> Result<String> {
-    ensure!(program.is_absolute(), "uv location must be absolute");
-    if cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    let output = runner.run(
+    let output = crate::process::checked_step(
+        runner,
         &crate::process::Invocation {
             program: program.to_path_buf(),
             args: args.to_vec(),
@@ -173,22 +110,17 @@ fn step(
             npm_node: false,
         },
         cancel,
+        "uv",
     )?;
-    if output.cancelled || cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
+    if args == list_args() {
+        ensure!(
+            crate::process::clean_inventory("uv", args, &output),
+            "Unexpected diagnostic in uv tool inventory"
+        );
     }
-    ensure!(
-        !output.timed_out,
-        "uv command timed out; installed state is unverified"
-    );
-    ensure!(
-        output.code == 0,
-        "uv command failed; installed state is unverified"
-    );
     Ok(output.stdout)
 }
-#[cfg(any(windows, target_os = "macos", test))]
-fn list_args() -> Vec<String> {
+pub fn list_args() -> Vec<String> {
     [
         "tool",
         "list",
@@ -201,7 +133,29 @@ fn list_args() -> Vec<String> {
     .map(str::to_owned)
     .collect()
 }
-#[cfg(any(windows, target_os = "macos", test))]
+pub fn install_args(name: &str, version: Option<&str>) -> Vec<String> {
+    let mut args = vec!["tool".into(), "install".into()];
+    if version.is_some() {
+        args.push("--force".into());
+    }
+    args.extend(
+        [
+            "--no-config",
+            "--no-progress",
+            "--color",
+            "never",
+            "--no-python-downloads",
+        ]
+        .into_iter()
+        .map(str::to_owned),
+    );
+    args.push(match version {
+        Some(version) => format!("{name}=={version}"),
+        None => name.to_owned(),
+    });
+    args
+}
+
 fn inventory(
     runner: &mut impl crate::process::Runner,
     program: &Path,
@@ -210,49 +164,56 @@ fn inventory(
     crate::backup::parse_uv_output(&step(runner, program, &list_args(), cancel)?)
 }
 pub fn capture(cancel: Arc<AtomicBool>) -> Result<Vec<crate::backup::Package>> {
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let program = crate::backup::uv_program()?;
-        inventory(
-            &mut InventoryRunner(Duration::from_secs(60)),
+    capture_at(crate::backup::uv_program()?, cancel)
+}
+
+pub(crate) fn capture_at(
+    program: std::path::PathBuf,
+    cancel: Arc<AtomicBool>,
+) -> Result<Vec<crate::backup::Package>> {
+    inventory(
+        &mut crate::process::runtime(
             &program,
-            &cancel,
-        )
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = cancel;
-        anyhow::bail!("Native uv inventory requires macOS or Windows")
-    }
+            Duration::from_secs(60),
+            None,
+            crate::process::configure_python_tools,
+        )?,
+        &program,
+        &cancel,
+    )
 }
 pub fn configure(request: Request, cancel: Arc<AtomicBool>) -> Result<Report> {
     validate(&request)?;
-    #[cfg(any(windows, target_os = "macos"))]
-    {
-        let program = crate::backup::uv_program()?;
-        let history = crate::environment::create_history(&studio_platform::data_directory()?)?;
-        crate::network::record_current(&history.join("network.json"))?;
-        let report = run_recorded(
-            &mut Native(Duration::from_secs(45 * 60)),
-            &program,
-            &request,
-            &cancel,
-            &mut |name, value| studio_core::export_document(value, &history.join(name)),
-            Some(&history),
-        )
-        .with_context(|| format!(
-            "Python tool deployment evidence: {}. Selected tools may be partly changed; inspect before retrying.",
-            history.display()
-        ))?;
-        Ok(report)
-    }
-    #[cfg(not(any(windows, target_os = "macos")))]
-    {
-        let _ = cancel;
-        anyhow::bail!("Native uv deployment requires macOS or Windows")
-    }
+    configure_at(crate::backup::uv_program()?, request, cancel)
 }
-#[cfg(any(windows, target_os = "macos", test))]
+
+pub(crate) fn configure_at(
+    program: std::path::PathBuf,
+    request: Request,
+    cancel: Arc<AtomicBool>,
+) -> Result<Report> {
+    validate(&request)?;
+    let history = crate::environment::deployment_history(&cancel)?;
+    let mut runner = crate::process::runtime(
+        &program,
+        Duration::from_secs(45 * 60),
+        None,
+        crate::process::configure_python_tools,
+    )?;
+    let report = run_recorded(
+        &mut runner,
+        &program,
+        &request,
+        &cancel,
+        &mut |name, value| studio_core::export_document(value, &history.join(name)),
+        Some(&history),
+    )
+    .with_context(|| format!(
+        "Python tool deployment evidence: {}. Selected tools may be partly changed; inspect before retrying.",
+        history.display()
+    ))?;
+    Ok(report)
+}
 fn run_recorded(
     runner: &mut impl crate::process::Runner,
     program: &Path,
@@ -263,34 +224,31 @@ fn run_recorded(
 ) -> Result<Report> {
     validate(request)?;
     let before = inventory(runner, program, cancel)?;
-    persist("before.json", &serde_json::json!({
-        "schema_version":1, "provider":"uv-tool", "tools":before,
+    crate::environment::record_start(
+        persist,
+        "uv-tool",
+        serde_json::json!({
+            "tools":before,
         "scope":"Only uv-managed command tools; pipx environments and project dependencies are separate."
-    })).context("Persist Python tool baseline before installation")?;
-    persist(
-        "request.json",
-        &serde_json::json!({
-            "schema_version":1, "event":"started", "provider":"uv-tool", "request":request,
-            "python_downloads":false, "automatic_rollback":false,
-            "completion":"Unknown until result.json is present."
         }),
-    )
-    .context("Persist Python tool request before installation")?;
+        serde_json::json!({
+            "request":request,
+            "python_downloads":false,
+        }),
+    )?;
 
-    let deployment: Result<(Vec<crate::backup::Package>, Vec<ToolResult>)> = (|| {
-        let existing: BTreeMap<_, _> = before
-            .iter()
-            .map(|item| {
-                (
-                    crate::normalize_pip_id(&item.name).unwrap_or_default(),
-                    item.version.as_str(),
-                )
-            })
-            .collect();
+    let existing: BTreeMap<_, _> = before
+        .iter()
+        .map(|item| {
+            (
+                crate::normalize_pip_id(&item.name).unwrap_or_default(),
+                item.version.as_str(),
+            )
+        })
+        .collect();
+    let attempt = (|| {
         for tool in &request.tools {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Cancelled.into());
-            }
+            crate::process::check_running(cancel)?;
             let current = existing
                 .get(&crate::normalize_pip_id(&tool.name).unwrap_or_default())
                 .copied();
@@ -299,104 +257,71 @@ fn run_recorded(
             {
                 continue;
             }
-            let mut args: Vec<String> = ["tool"].into_iter().map(str::to_owned).collect();
-            match (tool.version.as_deref(), current) {
-                (Some(version), _) => {
-                    args.push("install".into());
-                    args.extend(
-                        [
-                            "--force",
-                            "--no-config",
-                            "--no-progress",
-                            "--color",
-                            "never",
-                            "--no-python-downloads",
-                        ]
-                        .into_iter()
-                        .map(str::to_owned),
-                    );
-                    args.push(format!("{}=={}", tool.name, version));
-                }
-                (None, Some(_)) => {
-                    args.extend(
-                        [
-                            "install",
-                            "--no-config",
-                            "--no-progress",
-                            "--color",
-                            "never",
-                            "--no-python-downloads",
-                        ]
-                        .into_iter()
-                        .map(str::to_owned),
-                    );
-                    args.push(tool.name.clone());
-                }
-                (None, None) => {
-                    args.extend(
-                        [
-                            "install",
-                            "--no-config",
-                            "--no-progress",
-                            "--color",
-                            "never",
-                            "--no-python-downloads",
-                        ]
-                        .into_iter()
-                        .map(str::to_owned),
-                    );
-                    args.push(tool.name.clone());
-                }
-            }
+            let args = install_args(&tool.name, tool.version.as_deref());
             step(runner, program, &args, cancel)
                 .with_context(|| format!("Deploy selected Python tool {}", tool.name))?;
         }
-        let installed = inventory(runner, program, cancel)?;
-        let observed: BTreeMap<_, _> = installed
-            .iter()
-            .map(|item| {
-                (
-                    crate::normalize_pip_id(&item.name).unwrap_or_default(),
-                    item,
-                )
-            })
-            .collect();
-        let mut results = Vec::with_capacity(request.tools.len());
-        for tool in &request.tools {
-            let item = observed
-                .get(&crate::normalize_pip_id(&tool.name).unwrap_or_default())
-                .context("A selected Python tool is missing after deployment")?;
-            if let Some(version) = &tool.version {
-                ensure!(
-                    item.version == *version,
-                    "Installed Python tool version does not match the exact request"
-                );
-            }
-            let action = if tool.version.as_deref().is_some_and(|version| {
-                existing
-                    .get(&crate::normalize_pip_id(&tool.name).unwrap_or_default())
-                    .is_some_and(|installed| *installed == version)
-            }) {
-                "already satisfied"
-            } else if tool.version.is_some() {
-                "installed exact version"
-            } else {
-                "deployed rolling request"
-            };
-            results.push(ToolResult {
-                name: tool.name.clone(),
-                requested_version: tool.version.clone(),
-                installed_version: item.version.clone(),
-                action: action.into(),
-            });
-        }
-        Ok((installed, results))
+        Ok(())
     })();
-    let cancelled = deployment
-        .as_ref()
-        .is_err_and(|error| error.is::<Cancelled>());
-    let report = match &deployment {
-        Ok((_, tools)) => Report {
+    let (deployment, after) = crate::environment::post_inventory(
+        attempt,
+        cancel,
+        || inventory(runner, program, cancel),
+        |installed| {
+            let observed: BTreeMap<_, _> = installed
+                .iter()
+                .map(|item| {
+                    (
+                        crate::normalize_pip_id(&item.name).unwrap_or_default(),
+                        item,
+                    )
+                })
+                .collect();
+            let mut results = Vec::with_capacity(request.tools.len());
+            for tool in &request.tools {
+                let item = observed
+                    .get(&crate::normalize_pip_id(&tool.name).unwrap_or_default())
+                    .context("A selected Python tool is missing after deployment")?;
+                if let Some(version) = &tool.version {
+                    ensure!(
+                        item.version == *version,
+                        "Installed Python tool version does not match the exact request"
+                    );
+                }
+                let action = if tool.version.as_deref().is_some_and(|version| {
+                    existing
+                        .get(&crate::normalize_pip_id(&tool.name).unwrap_or_default())
+                        .is_some_and(|installed| *installed == version)
+                }) {
+                    "already satisfied"
+                } else if tool.version.is_some() {
+                    "installed exact version"
+                } else {
+                    "deployed rolling request"
+                };
+                results.push(ToolResult {
+                    name: tool.name.clone(),
+                    requested_version: tool.version.clone(),
+                    installed_version: item.version.clone(),
+                    action: action.into(),
+                });
+            }
+            Ok(results)
+        },
+    );
+    let cancelled = crate::environment::cancelled(&deployment);
+    let missing_post_state = after.is_none() && !cancelled;
+    if let Some(packages) = after {
+        persist(
+            "after.json",
+            &serde_json::json!({
+                "schema_version":1,"provider":"uv-tool","tools":packages,
+            }),
+        )
+        .context("Persist uv tool post-deployment inventory")?;
+    }
+    let mut report = match &deployment {
+        Ok(tools) => Report {
             requested: request.tools.len(),
             verified: true,
             cancelled: false,
@@ -421,17 +346,12 @@ fn run_recorded(
             ),
         },
     };
-    persist("result.json", &serde_json::json!({
-        "schema_version":1, "event":"finished",
-        "status":if report.verified { "verified" } else if cancelled { "cancelled" } else { "failed" },
-        "report":report,
-        "failure":deployment.as_ref().err().map(|error| format!("{error:#}")),
-    })).context("Terminal Python tool evidence could not be persisted; the started record remains unresolved")?;
-    if cancelled {
-        return Ok(report);
+    if missing_post_state {
+        report
+            .detail
+            .push_str(" Post-deployment inventory is unavailable.");
     }
-    deployment?;
-    Ok(report)
+    crate::environment::record_finish(persist, "uv-tool", report, deployment)
 }
 #[cfg(test)]
 mod tests {
@@ -617,7 +537,7 @@ mod tests {
                 .iter()
                 .map(|(name, _)| name.as_str())
                 .collect::<Vec<_>>(),
-            ["before.json", "request.json", "result.json"]
+            ["before.json", "request.json", "after.json", "result.json"]
         );
     }
     #[test]
@@ -655,8 +575,67 @@ mod tests {
             )
             .is_err()
         );
-        assert_eq!(terminal.unwrap()["status"], "failed");
+        let result = terminal.unwrap();
+        assert_eq!(result["status"], "failed");
+        assert!(
+            result["report"]["detail"]
+                .as_str()
+                .unwrap()
+                .contains("inventory is unavailable")
+        );
+        assert_eq!(fake.calls.len(), 3);
+        assert_eq!(fake.calls[2].args, list_args());
     }
+    #[test]
+    fn failure_gets_only_one_offline_probe_and_cancellation_gets_none() {
+        for cancelled in [false, true] {
+            let mut fake = Fake {
+                calls: vec![],
+                outputs: VecDeque::from([
+                    output(""),
+                    Output {
+                        code: 1,
+                        cancelled,
+                        ..output("")
+                    },
+                    output("ruff v0.14.0\n- ruff\n"),
+                ]),
+            };
+            let mut evidence = BTreeMap::new();
+            let result = run_recorded(
+                &mut fake,
+                &std::env::temp_dir().join("uv"),
+                &Request {
+                    schema_version: 1,
+                    tools: vec![PythonTool {
+                        name: "ruff".into(),
+                        version: Some("0.14.0".into()),
+                    }],
+                },
+                &Arc::new(AtomicBool::new(false)),
+                &mut |name, value| {
+                    evidence.insert(name.to_owned(), value.clone());
+                    Ok(())
+                },
+                None,
+            );
+            let terminal = &evidence["result.json"];
+            assert_eq!(terminal["report"]["verified"], false);
+            if cancelled {
+                assert!(result.unwrap().cancelled);
+                assert_eq!(terminal["status"], "cancelled");
+                assert!(!evidence.contains_key("after.json"));
+                assert_eq!(fake.calls.len(), 2);
+            } else {
+                assert!(result.is_err());
+                assert_eq!(terminal["status"], "failed");
+                assert_eq!(evidence["after.json"]["tools"][0]["version"], "0.14.0");
+                assert_eq!(fake.calls.len(), 3);
+                assert_eq!(fake.calls[2].args, list_args());
+            }
+        }
+    }
+
     #[test]
     fn exact_installed_version_is_left_untouched_but_still_read_back() {
         let mut fake = Fake {

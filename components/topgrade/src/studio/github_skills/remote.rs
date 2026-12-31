@@ -43,8 +43,8 @@ fn github_json(
         output.success && status == Some("200"),
         "GitHub API request failed for {repo}"
     );
-    let result: Value =
-        serde_json::from_str(body).map_err(|_| color_eyre::eyre::eyre!("Invalid GitHub API response for {repo}"))?;
+    let result: Value = crate::strict_json::decode(body.as_bytes())
+        .map_err(|_| color_eyre::eyre::eyre!("Invalid GitHub API response for {repo}"))?;
     ensure!(result.is_object(), "Invalid GitHub API response for {repo}");
     Ok(Some(result))
 }

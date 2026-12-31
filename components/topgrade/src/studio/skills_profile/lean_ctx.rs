@@ -26,9 +26,7 @@ fn verify_tree(root: &Path, expected: &str) -> Result<cursor::Tree> {
     let scratch = tempfile::tempdir()?;
     let git = || {
         let mut cmd = crate::studio::command(Path::new("/usr/bin/git"));
-        cmd.current_dir(scratch.path())
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null");
+        studio_core::git::anonymous(&mut cmd, scratch.path());
         cmd
     };
     let run = |cmd: &mut Command| -> Result<String> {

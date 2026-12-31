@@ -4,28 +4,18 @@ use std::{
     ffi::OsString,
     fs::File,
     io::{self, BufRead, BufReader, Read, Seek},
-    net::{Ipv4Addr, Ipv6Addr, SocketAddr, TcpStream},
     os::unix::ffi::OsStringExt,
     path::Path,
     process::{Child, ChildStdout, ExitStatus, Stdio},
-    thread,
     time::Duration,
 };
 
-use super::super::{sha256, tool_command};
+use super::super::{proxy::Route, sha256, tool_command};
 use super::{API, Nightly};
 
 const MAX_HEADERS: u64 = 64 * 1024;
 const MAX_METADATA: u64 = 256 * 1024;
 const MAX_ZIP: u64 = 1024 * 1024 * 1024;
-const PROXIES: [&str; 6] = [
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-];
 
 #[derive(Debug)]
 pub(super) enum Failure {
@@ -55,6 +45,7 @@ struct Headers {
     range: Option<String>,
     encoding: Option<String>,
     location: Option<String>,
+    retry_after: Option<String>,
 }
 
 fn line(reader: &mut impl BufRead, left: &mut u64) -> Result<Option<Vec<u8>>> {
@@ -83,6 +74,7 @@ fn headers(reader: &mut impl BufRead) -> Result<Option<Headers>> {
         );
         let status = fields
             .next()
+            .filter(|field| field.len() == 3 && field.as_bytes().iter().all(u8::is_ascii_digit))
             .and_then(|field| field.parse::<u16>().ok())
             .filter(|status| (100..=599).contains(status))
             .ok_or_else(|| eyre!("Invalid Gradle HTTP status code"))?;
@@ -120,6 +112,11 @@ fn headers(reader: &mut impl BufRead) -> Result<Option<Headers>> {
                     headers.encoding.replace(as_text()?).is_none(),
                     "Duplicate Gradle Content-Encoding"
                 );
+            } else if name.eq_ignore_ascii_case(b"retry-after") {
+                ensure!(
+                    headers.retry_after.replace(as_text()?).is_none(),
+                    "Duplicate Gradle Retry-After"
+                );
             } else if name.eq_ignore_ascii_case(b"location") {
                 ensure!(
                     headers.location.replace(as_text()?).is_none(),
@@ -155,44 +152,31 @@ fn curl_failure(status: ExitStatus) -> Failure {
     }
 }
 
-fn status_ok(status: u16) -> Transfer<()> {
+fn status_ok(headers: &Headers) -> Transfer<()> {
+    let status = headers.status;
     match status {
         200 | 206 => Ok(()),
-        408 | 429 | 500 | 502 | 503 | 504 => Err(Failure::Retry(format!("Gradle HTTP {status}"))),
+        _ if studio_core::https::temporary_status(status)
+            && headers.range.is_none()
+            && headers.location.is_none()
+            && headers.retry_after.as_deref().is_none_or(|value| {
+                studio_core::https::retry_after(value, std::time::SystemTime::now())
+                    .is_some_and(|wait| wait <= Duration::from_secs(2))
+            }) =>
+        {
+            Err(Failure::Retry(format!("Gradle HTTP {status}")))
+        }
         _ => Err(Failure::Fatal(eyre!("Unexpected Gradle HTTP status {status}"))),
     }
 }
 
-fn local_proxy(value: &str) -> Option<(&str, u16)> {
-    let authority = value.split_once("://").map_or(value, |(_, rest)| rest);
-    let (host, port) = authority.split('/').next()?.split_once(':')?;
-    matches!(host, "127.0.0.1" | "localhost").then_some((host, port.parse().ok()?))
-}
-
 pub(super) struct Transport {
-    bypass_proxy: bool,
+    route: Route,
 }
 
 impl Transport {
     pub(super) fn new() -> Self {
-        let mut bypass_proxy = false;
-        for key in PROXIES {
-            let Ok(value) = std::env::var(key) else { continue };
-            let Some((host, port)) = local_proxy(&value) else {
-                continue;
-            };
-            let v4 = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-            let v6 = SocketAddr::from((Ipv6Addr::LOCALHOST, port));
-            let timeout = Duration::from_secs(1);
-            if TcpStream::connect_timeout(&v4, timeout).is_err()
-                && (host != "localhost" || TcpStream::connect_timeout(&v6, timeout).is_err())
-            {
-                eprintln!("Gradle: loopback proxy {host}:{port} is offline; using direct/VIF");
-                bypass_proxy = true;
-                break;
-            }
-        }
-        Self { bypass_proxy }
+        Self { route: Route::detect() }
     }
 
     fn request(
@@ -204,11 +188,7 @@ impl Transport {
         let mut url = urls[0].to_owned();
         for _ in 0..4 {
             let mut command = tool_command(Path::new("/usr/bin/curl"))?;
-            if self.bypass_proxy {
-                for key in PROXIES {
-                    command.env_remove(key);
-                }
-            }
+            self.route.apply(&mut command);
             command.args([
                 "--disable",
                 "--silent",
@@ -263,7 +243,7 @@ impl Transport {
                     .ok_or_else(|| eyre!("Gradle redirect left the approved HTTPS URLs"))?;
                 continue;
             }
-            status_ok(headers.status)?;
+            status_ok(&headers)?;
             return Ok((response, headers));
         }
         Err(eyre!("Too many Gradle redirects").into())
@@ -285,7 +265,7 @@ impl Transport {
                     "Gradle metadata transfer ended before its declared length".into(),
                 ));
             }
-            serde_json::from_slice(&bytes).map_err(|_| eyre!("Invalid Gradle Nightly metadata").into())
+            crate::strict_json::decode(&bytes).map_err(|_| eyre!("Invalid Gradle Nightly metadata").into())
         })
     }
 
@@ -344,10 +324,13 @@ impl Transport {
 
 fn retry<T>(label: &str, mut action: impl FnMut() -> Transfer<T>) -> Transfer<T> {
     for attempt in 1..=3 {
-        match action() {
+        crate::ctrlc::check()?;
+        let result = action();
+        crate::ctrlc::check()?;
+        match result {
             Err(Failure::Retry(problem)) if attempt < 3 => {
                 eprintln!("Gradle {label}: attempt {attempt}/3 failed: {problem}");
-                thread::sleep(Duration::from_secs(attempt * 2));
+                crate::ctrlc::backoff(Duration::from_secs(attempt * 2));
             }
             result => return result,
         }
@@ -425,6 +408,27 @@ fn body_plan(headers: Headers, requested: Option<(u64, &Representation)>) -> Res
         length: headers.length,
         representation,
     })
+}
+
+#[test]
+fn large_or_ambiguous_server_delays_do_not_restart_gradle() -> Result<()> {
+    let response = |header: &str| -> Result<_> {
+        let text = format!("HTTP/2 503\r\n{header}\r\n\r\n");
+        headers(&mut text.as_bytes())?.ok_or_else(|| eyre!("Missing response"))
+    };
+    for value in ["Retry-After: 2", "Retry-After: 0"] {
+        assert!(matches!(status_ok(&response(value)?), Err(Failure::Retry(_))));
+    }
+    for value in [
+        "Retry-After: 3",
+        "Retry-After: invalid",
+        "Content-Range: bytes 0-1/2",
+        "Location: elsewhere",
+    ] {
+        assert!(matches!(status_ok(&response(value)?), Err(Failure::Fatal(_))));
+    }
+    assert!(response("Retry-After: 0\r\nRetry-After: 1").is_err());
+    Ok(())
 }
 
 #[cfg(test)]

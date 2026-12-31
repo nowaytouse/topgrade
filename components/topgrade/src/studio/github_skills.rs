@@ -1,14 +1,9 @@
 //! Update only verified GitHub CLI-owned skills and protect the shared NPX lock.
 use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
-use regex::Regex;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    io::Read,
     path::{Path, PathBuf},
-    process::Stdio,
-    sync::{LazyLock, mpsc},
-    thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 mod lock;
@@ -20,12 +15,11 @@ mod staged;
 #[cfg(test)]
 mod tests;
 
-use crate::command::CommandExt as _;
 use lock::{Lock, Snapshot};
 use ownership::{Metadata, directory, metadata, preflight};
 
 const COMMAND_LIMIT: Duration = Duration::from_secs(600);
-const OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+use crate::steps::generic::SKILL_OUTPUT_LIMIT as OUTPUT_LIMIT;
 
 struct Item {
     path: PathBuf,
@@ -54,12 +48,7 @@ impl Item {
     }
 }
 
-fn hex(value: &str, len: usize) -> bool {
-    value.len() == len
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
-}
+use studio_core::revision::valid_hex as hex;
 
 struct Output {
     success: bool,
@@ -79,99 +68,29 @@ fn gh(executable: &Path, args: &[&str], stage: Option<(&Path, &str)>) -> Result<
             .env("HOME", stage)
             .current_dir(stage);
     }
-    let mut child = command
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_checked()
-        .context("Could not start GitHub CLI")?;
-
-    fn read(mut pipe: impl Read) -> Result<String> {
-        let mut bytes = Vec::new();
-        (&mut pipe).take(OUTPUT_LIMIT + 1).read_to_end(&mut bytes)?;
-        ensure!(
-            bytes.len() as u64 <= OUTPUT_LIMIT,
-            "GitHub CLI output exceeded its verification limit"
-        );
-        String::from_utf8(bytes).context("GitHub CLI output was not valid UTF-8")
-    }
-
-    let (out_send, out_read) = mpsc::channel();
-    let (err_send, err_read) = mpsc::channel();
-    let result = (|| {
-        let stdout = child.stdout.take().context("Missing GitHub CLI stdout")?;
-        let stderr = child.stderr.take().context("Missing GitHub CLI stderr")?;
-        thread::spawn(move || {
-            let _ = out_send.send(read(stdout));
-        });
-        thread::spawn(move || {
-            let _ = err_send.send(read(stderr));
-        });
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            ensure!(
-                started.elapsed() < COMMAND_LIMIT,
-                "GitHub CLI did not complete before its deadline"
-            );
-            thread::sleep(Duration::from_millis(25));
-        };
-        let deadline = Instant::now() + Duration::from_secs(2);
-        let stdout = out_read
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("GitHub CLI stdout did not close")??;
-        let stderr = err_read
-            .recv_timeout(deadline.saturating_duration_since(Instant::now()))
-            .context("GitHub CLI stderr did not close")??;
-        Ok(Output {
-            success: status.success(),
-            code: status.code(),
-            stdout,
-            stderr,
-        })
-    })();
-
-    if result.is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
-        let termination = child.kill();
-        let reaped = child.wait();
-        reaped.context("Could not reap GitHub CLI")?;
-        termination.context("Could not terminate GitHub CLI")?;
-    }
-    result
+    let output = crate::command::Utf8Output::try_from(
+        crate::executor::probe(
+            command.args(args),
+            COMMAND_LIMIT,
+            OUTPUT_LIMIT,
+            None,
+            crate::ctrlc::interrupted,
+        )
+        .context("Could not complete GitHub CLI command")?,
+    )?;
+    Ok(Output {
+        success: output.status.success(),
+        code: output.status.code(),
+        stdout: output.stdout,
+        stderr: output.stderr,
+    })
 }
 
 fn accepted(output: &Output, group: &[&Item]) -> Result<()> {
     ensure!(output.success, "Native GH skill update failed (exit {:?})", output.code);
-    static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI regex"));
-    static WARNING: LazyLock<Regex> =
-        LazyLock::new(|| Regex::new(r"(?im)!|✗|✘|^\s*Error:|\bSkipping\b").expect("static warning regex"));
-    static EMPTY: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?i)\bno (?:installed |updatable )?skills\b|none of the specified skills")
-            .expect("static no-skills regex")
-    });
-
-    let text = format!("{}\n{}", output.stdout, output.stderr);
-    let text = ANSI.replace_all(&text, "");
-    ensure!(
-        !WARNING.is_match(&text),
-        "Native GH skill updater reported a warning or error despite exit 0"
-    );
-    ensure!(
-        !EMPTY.is_match(&text),
-        "Native GH updater did not select the verified skills"
-    );
-    if text.lines().any(|line| line.trim() == "All skills are up to date.") {
-        return Ok(());
-    }
-    let mut updates = text.lines().filter_map(|line| line.strip_prefix("Updated ")).peekable();
-    ensure!(
-        updates.peek().is_some() && updates.all(|name| group.iter().any(|item| item.keys().contains(&name.trim()))),
-        "Native GH updater returned an unrecognized success summary"
-    );
-    Ok(())
+    crate::maintenance::skills::github_confirmed(&output.stdout, &output.stderr, |name| {
+        group.iter().any(|item| item.keys().contains(&name))
+    })
 }
 
 fn resolve_expected(items: &mut [&mut Item], run: &mut impl FnMut(&[&str]) -> Result<Output>) -> Result<()> {
@@ -267,7 +186,7 @@ fn update(
         "GitHub CLI skill discovery failed (exit {:?})",
         listing.code
     );
-    let rows = serde_json::from_str(&listing.stdout)
+    let rows = crate::strict_json::decode(listing.stdout.as_bytes())
         .map_err(|_| color_eyre::eyre::eyre!("Unsupported GitHub CLI skill discovery schema"))?;
     let mut snapshot = Snapshot::read(home)?;
     let (mut selected, delegated) = preflight(rows, home, &snapshot.lock)?;

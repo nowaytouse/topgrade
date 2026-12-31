@@ -2,14 +2,19 @@
 mod cli_transaction;
 mod python;
 
-use super::{account_home, check_dir, check_file, command, exists, is_hex, open_file, tool_command, user_only};
-use crate::command::CommandExt as _;
+use super::{account_home, check_dir, command, exists, is_hex, open_file, tool_command, user_only};
+use crate::{
+    command::CommandExt as _,
+    executor::Executor,
+    maintenance::sqlite::{
+        source::{self, OFFICIAL},
+        verify_cli,
+    },
+};
 use color_eyre::eyre::{Context, Result, ensure};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use std::{
-    fs::{DirBuilder, File, OpenOptions},
-    io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt},
+    fs::File,
+    os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
     process::Command,
     sync::OnceLock,
@@ -18,9 +23,7 @@ use std::{
 const SOURCE: &str = "Developer/sqlite-git";
 const BIN: &str = ".local/bin/sqlite3-trunk";
 const STATE: &str = ".local/state/sqlite-trunk";
-const OFFICIAL: &str = "https://github.com/sqlite/sqlite.git";
 const FILE_LIMIT: u64 = 128 * 1024 * 1024;
-const SQL: &str = "CREATE TABLE t(id INTEGER PRIMARY KEY); INSERT INTO t VALUES(1); SELECT id FROM t; PRAGMA quick_check; SELECT sqlite_source_id();";
 static SYNCED: OnceLock<String> = OnceLock::new();
 
 pub(super) fn run(python: bool) -> Result<()> {
@@ -29,16 +32,7 @@ pub(super) fn run(python: bool) -> Result<()> {
     let state = owned_directories(&home, Path::new(STATE), true)?;
     let bin_dir = owned_directories(&home, Path::new(".local/bin"), true)?;
     let lock_path = state.join("update.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&lock_path)?;
-    check_file(&lock, &lock_path, true, 0)?;
-    lock.try_lock().wrap_err("Another SQLite trunk update is active")?;
+    let _lock = studio_core::locking::lock_empty(&lock_path).wrap_err("Cannot acquire the SQLite trunk update lock")?;
     cli_transaction::recover(&state, &bin_dir.join("sqlite3-trunk"))?;
     if python {
         python::run(&home, &state)?;
@@ -48,52 +42,15 @@ pub(super) fn run(python: bool) -> Result<()> {
     Ok(())
 }
 
-fn owned_directories(root: &Path, relative: &Path, create: bool) -> Result<PathBuf> {
-    let mut path = root.to_path_buf();
-    for component in relative.components() {
-        let std::path::Component::Normal(name) = component else {
-            color_eyre::eyre::bail!("Unsafe SQLite directory: {}", relative.display());
-        };
-        path.push(name);
-        if create
-            && let Err(error) = DirBuilder::new().mode(0o700).create(&path)
-            && error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error).wrap_err_with(|| format!("Create SQLite directory {}", path.display()));
-        }
-        check_dir(&path, false)?;
-    }
-    Ok(path)
-}
+use crate::input::owned_directories;
 
 fn read_small(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_file(path, false, limit)?.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "SQLite state exceeds its limit");
-    Ok(bytes)
+    crate::studio::read_owned(path, false, limit).wrap_err("SQLite state exceeds its limit or could not be read")
 }
 
 fn git(source: &Path) -> Result<Command> {
     let mut git = tool_command(Path::new("/usr/bin/git"))?;
-    git.args([
-        "-c",
-        "core.hooksPath=/dev/null",
-        "-c",
-        "core.fsmonitor=false",
-        "-c",
-        "http.sslVerify=true",
-        "-c",
-        "http.https://github.com/.sslVerify=true",
-        "-c",
-        "http.followRedirects=false",
-        "-c",
-        "http.https://github.com/.followRedirects=false",
-        "-C",
-    ])
-    .arg(source)
-    .env("GIT_TERMINAL_PROMPT", "0")
-    .env("GIT_HTTP_LOW_SPEED_LIMIT", "1")
-    .env("GIT_HTTP_LOW_SPEED_TIME", "30");
+    source::configure(&mut git, source);
     Ok(git)
 }
 
@@ -102,20 +59,12 @@ fn git_text(source: &Path, args: &[&str]) -> Result<String> {
 }
 
 fn clean_source(source: &Path) -> Result<()> {
-    ensure!(
-        git_text(source, &["symbolic-ref", "--quiet", "--short", "HEAD"])? == "master",
-        "SQLite source is not on master"
-    );
-    ensure!(
-        git_text(source, &["remote", "get-url", "origin"])? == OFFICIAL
-            && git_text(source, &["ls-remote", "--get-url", OFFICIAL])? == OFFICIAL,
-        "SQLite source origin is not the approved HTTPS mirror"
-    );
-    ensure!(
-        git_text(source, &["status", "--porcelain=v1", "--untracked-files=all"])?.is_empty(),
-        "SQLite source has local modifications; update stopped"
-    );
-    Ok(())
+    source::clean(|args| git_text(source, args))
+}
+
+fn checkout_fossil(dir: &Path, revision: &str) -> Result<String> {
+    let manifest = read_small(&dir.join("manifest.uuid"), 128)?;
+    source::check(revision, &manifest, |args| git_text(dir, args))
 }
 
 struct Source {
@@ -126,10 +75,8 @@ struct Source {
 
 impl Source {
     fn check(&self) -> Result<()> {
-        clean_source(&self.dir)?;
         ensure!(
-            git_text(&self.dir, &["rev-parse", "HEAD"])? == self.revision
-                && String::from_utf8(read_small(&self.dir.join("manifest.uuid"), 128)?)?.trim() == self.fossil,
+            checkout_fossil(&self.dir, &self.revision)? == self.fossil,
             "SQLite source changed during the update"
         );
         Ok(())
@@ -170,15 +117,7 @@ impl Source {
             );
             revision
         };
-        let fossil = String::from_utf8(read_small(&dir.join("manifest.uuid"), 128)?)?
-            .trim()
-            .to_owned();
-        ensure!(is_hex(&fossil, 64), "Invalid SQLite Fossil source identity");
-        ensure!(
-            String::from_utf8(read_small(&dir.join("manifest.uuid"), 128)?)?
-                == git_text(&dir, &["show", "HEAD:manifest.uuid"])? + "\n",
-            "SQLite manifest identity differs from the official revision"
-        );
+        let fossil = checkout_fossil(&dir, &revision)?;
         Ok(Self { dir, revision, fossil })
     }
 
@@ -210,23 +149,7 @@ fn cli_source_id(binary: &Path, fossil: &str) -> Result<String> {
         file.metadata()?.permissions().mode() & 0o111 != 0,
         "SQLite CLI is not executable"
     );
-    let output = command(binary)
-        .args(["-batch", "-bail", "-noheader", "-init", "/dev/null", ":memory:", SQL])
-        .output_checked_utf8()?;
-    ensure!(
-        output.stderr.is_empty(),
-        "SQLite CLI produced unexpected diagnostic output"
-    );
-    verified_source_id(&output.stdout, fossil)
-}
-
-fn verified_source_id(stdout: &str, fossil: &str) -> Result<String> {
-    let lines = stdout.lines().collect::<Vec<_>>();
-    ensure!(
-        matches!(lines.as_slice(), ["1", "ok", id] if id.split_ascii_whitespace().count() == 3 && id.split_ascii_whitespace().last() == Some(fossil)),
-        "SQLite CLI failed SQL, quick-check, or exact Fossil source verification"
-    );
-    Ok(lines[2].into())
+    verify_cli(Executor::Wet(command(binary)), Some(fossil))
 }
 
 fn ensure_cli(home: &Path, state: &Path) -> Result<(Source, String)> {
@@ -267,20 +190,6 @@ fn ensure_cli(home: &Path, state: &Path) -> Result<(Source, String)> {
 fn sync_dir(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
-}
-
-#[cfg(test)]
-#[test]
-fn cli_verification_requires_all_sql_results_and_complete_source_id() {
-    let fossil = "f".repeat(64);
-    let identity = format!("2026-11-03 20:30:33 {fossil}");
-    assert_eq!(
-        verified_source_id(&format!("1\nok\n{identity}\n"), &fossil).unwrap(),
-        identity
-    );
-    assert!(verified_source_id(&format!("1\nok\n{identity}a\n"), &fossil).is_err());
-    assert!(verified_source_id(&format!("1\nwrong\n{identity}\n"), &fossil).is_err());
-    assert!(verified_source_id(&format!("1\nok\n{identity}\nextra\n"), &fossil).is_err());
 }
 
 #[cfg(test)]

@@ -56,6 +56,8 @@ pub struct ExecutionContext<'a> {
     run_type: RunType,
     sudo: Option<Sudo>,
     config: &'a Config,
+    #[cfg(windows)]
+    pub(crate) maintenance: Option<crate::maintenance::WindowsLock>,
     /// Name of a tmux session to execute commands in, if any.
     /// This is used in `./steps/remote/ssh.rs`, where we want to run `topgrade` in a new
     /// tmux window for each remote.
@@ -72,6 +74,7 @@ impl<'a> ExecutionContext<'a> {
         run_type: RunType,
         sudo: Option<Sudo>,
         config: &'a Config,
+        #[cfg(windows)] maintenance: Option<crate::maintenance::WindowsLock>,
         #[cfg(target_os = "linux")] distribution: &'a Result<Distribution>,
     ) -> Self {
         let under_ssh = var("SSH_CLIENT").is_ok() || var("SSH_TTY").is_ok();
@@ -79,6 +82,8 @@ impl<'a> ExecutionContext<'a> {
             run_type,
             sudo,
             config,
+            #[cfg(windows)]
+            maintenance,
             tmux_session: Mutex::new(None),
             under_ssh,
             #[cfg(target_os = "linux")]
@@ -106,6 +111,13 @@ impl<'a> ExecutionContext<'a> {
         } else {
             Err(MissingSudo().into())
         }
+    }
+
+    #[cfg(windows)]
+    pub(crate) fn maintenance_lock(&self) -> Result<&crate::maintenance::WindowsLock> {
+        self.maintenance
+            .as_ref()
+            .ok_or_else(|| eyre!("Missing CLI maintenance lock"))
     }
 
     pub fn config(&self) -> &Config {

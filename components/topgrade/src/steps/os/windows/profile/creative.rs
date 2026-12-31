@@ -1,10 +1,9 @@
 use super::super::dotnetup::signature::verify_publisher;
-use super::{FRONTIER, LOG, desktop, env_path, field, python::optional, read_json, sha};
+use super::{backup_directory, env_path, field, python::optional, read_json, sha, state};
 use color_eyre::eyre::{Context, Result, ensure, eyre};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
-    collections::BTreeMap,
     fs,
     os::windows::fs::{MetadataExt, OpenOptionsExt},
     path::{Path, PathBuf},
@@ -16,49 +15,40 @@ use crate::{command::CommandExt, execution_context::RunType};
 mod win32;
 const KDE: &str = "K Desktop Environment e.V.";
 const MICROSOFT: &str = "Microsoft Corporation";
-const INDEX: &str = "https://cdn.kde.org/ci-builds/graphics/krita/master/windows/";
+use crate::maintenance::{https, krita as kde};
 const RELEASES: &str = "https://github.com/microsoft/PowerToys/releases";
 
 fn page(url: &str) -> Result<String> {
-    let client = reqwest::blocking::Client::builder()
-        .user_agent("Topgrade Windows preview updater")
-        .https_only(true)
-        .timeout(Duration::from_secs(40))
-        .build()?;
-    Ok(client.get(url).send()?.error_for_status()?.text()?)
+    ensure!(
+        studio_core::network::trusted_https(url, &["api.github.com", "github.com"]),
+        "Unexpected release page"
+    );
+    crate::ctrlc::check()?;
+    let client = https::client(Duration::from_secs(40), &[])?;
+    Ok(String::from_utf8(https::bytes(
+        client.get(url).send(),
+        8 * 1024 * 1024,
+    )?)?)
 }
-fn download(mode: RunType, url: &str, dest: &Path) -> Result<()> {
-    // The system curl supports HTTPS-only redirects and bounded retries for immutable release assets.
-    mode.execute(env_path("SystemRoot")?.join("System32/curl.exe"))
-        .args([
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--location",
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--retry",
-            "2",
-            "--connect-timeout",
-            "20",
-            "--max-time",
-            "900",
-            "--output",
-        ])
-        .arg(dest)
-        .arg(url)
-        .status_checked()
-        .wrap_err("Release download failed")?;
+
+fn download(url: &str, hosts: &'static [&'static str], file: &mut fs::File) -> Result<()> {
+    const MAX_INSTALLER: u64 = 1_500_000_000;
+    ensure!(
+        studio_core::network::trusted_https(url, hosts),
+        "Unexpected installer URL"
+    );
+    ensure!(file.metadata()?.len() == 0, "Release staging file is not empty");
+    let client = https::client(Duration::from_secs(900), hosts)?;
+    // The retry budget ends before the first byte is written.
+    let response = https::retry_read(
+        || https::checked(client.get(url).send(), MAX_INSTALLER),
+        crate::ctrlc::backoff,
+    )?;
+    https::copy_response(response, file, MAX_INSTALLER)?;
+    file.sync_all()?;
     Ok(())
 }
-fn build_matches(version: &str, build: &str) -> bool {
-    Regex::new(r"\bgit ([a-f0-9]{7,40})\b")
-        .unwrap()
-        .captures(version)
-        .is_some_and(|c| build.starts_with(&c[1]))
-}
+
 pub(super) fn krita_running() -> Result<bool> {
     let mut system = sysinfo::System::new()?;
     system.refresh_processes_specifics(
@@ -110,25 +100,70 @@ pub(super) fn verified_krita() -> Result<PathBuf> {
     verify_publisher(&exe, KDE)?;
     Ok(root)
 }
-pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
+fn stage_krita(
+    setup: &Path,
+    fetch: impl FnOnce(&mut fs::File) -> Result<()>,
+    verify: impl Fn(&Path) -> Result<()>,
+) -> Result<(fs::File, String)> {
+    let stage = setup.parent().ok_or_else(|| eyre!("Missing Krita staging directory"))?;
+    plain(stage)?;
+    // Cached signed binaries can be from a different KDE build. Compare to
+    // the exact selected URL before allowing an existing package to run.
+    use std::io::Seek;
+    let temp = tempfile::Builder::new().suffix(".exe").make_in(stage, |path| {
+        fs::OpenOptions::new()
+            .create_new(true)
+            .read(true)
+            .write(true)
+            .share_mode(1)
+            .open(path)
+    })?;
+    // This writer denies deletion on Windows. Close it before TempPath
+    // cleanup even when fetching, rewinding or hashing fails.
+    let (writer, tmp) = temp.into_parts();
+    let expected = {
+        let mut file = writer;
+        fetch(&mut file)?;
+        file.rewind()?;
+        let size = file.metadata()?.len();
+        ensure!((1..=1_500_000_000).contains(&size), "Invalid Krita installer size");
+        studio_core::input::sha256(&file, size)?
+    };
+    plain(&tmp)?;
+    verify(&tmp)?;
+    ensure!(sha(&tmp)? == expected, "Downloaded Krita package changed");
+    if !setup.try_exists()? {
+        tmp.persist_noclobber(setup).map_err(|e| e.error)?;
+    }
+    plain(setup)?;
+    let installer = studio_core::input::open(setup, 1_500_000_000, studio_core::input::Access::Snapshot)?;
+    verify(setup)?;
+    ensure!(
+        sha(setup)? == expected,
+        "Existing Krita installer differs from the selected package"
+    );
+    Ok((installer, expected))
+}
+
+pub(super) fn krita(state_root: &Path, mode: RunType, check: bool) -> Result<Value> {
     let root = verified_krita()?;
     let exe = root.join("bin/krita.exe");
     let before = win32::version(&exe, "ProductVersion")?;
-    let re = Regex::new(r#"href="(krita-x64-[0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.]+)?-([a-f0-9]{7,40})-setup\.exe)""#)?;
-    let html = page(INDEX)?;
-    let files: BTreeMap<_, _> = re
-        .captures_iter(&html)
-        .map(|c| (c[1].to_owned(), c[2].to_owned()))
-        .collect();
-    ensure!(
-        files.len() == 1,
-        "KDE CI did not provide one unambiguous Windows x64 installer"
-    );
-    let (file, build) = files.into_iter().next().unwrap();
-    let url = format!("{INDEX}{file}");
-    let mut report =
-        json!({"before":before,"selected_build":build,"official_url":url,"status":"Current","changed":false});
-    if build_matches(&before, &build) {
+    ensure!(!mode.dry(), "Preview cannot contact KDE");
+    crate::ctrlc::check()?;
+    let client = https::client(Duration::from_secs(40), kde::CDN_HOSTS)?;
+    let body = https::bytes(client.get(kde::WINDOWS).send(), kde::MAX_LISTING)?;
+    let release = kde::listing(std::str::from_utf8(&body)?, kde::WINDOWS)?
+        .pop()
+        .expect("one Windows installer");
+    let pending = kde::windows_update(&before, &release, |url| {
+        crate::ctrlc::check()?;
+        let web = https::client(Duration::from_secs(25), &[])?;
+        https::bytes(web.get(url).send(), 32 * 1024)
+    })?;
+    let mut report = json!({"before":before,"selected_build":release.sha,"official_url":release.url,"status":"Current","changed":false});
+    if !pending {
+        crate::summary::verified("Krita", &before, &before);
         return Ok(report);
     }
     if check {
@@ -136,28 +171,16 @@ pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
         return Ok(report);
     }
     krita_closed()?;
+    let prior = sha(&exe)?;
     let stage = staging()?;
-    let setup = stage.join(file);
-    if !setup.try_exists()? {
-        let tmp = tempfile::Builder::new()
-            .suffix(".exe")
-            .tempfile_in(&stage)?
-            .into_temp_path();
-        download(mode, &url, &tmp)?;
-        verify_publisher(&tmp, KDE)?;
-        tmp.persist_noclobber(&setup).map_err(|e| e.error)?;
-    }
-    plain(&setup)?;
-    // Pin the verified installer until the elevated child exits.
-    let _installer = fs::OpenOptions::new().read(true).share_mode(1).open(&setup)?;
-    verify_publisher(&setup, KDE)?;
-    report["installer_sha256"] = json!(sha(&setup)?);
-    let logs = desktop()?.join(LOG);
-    fs::create_dir_all(&logs)?;
-    let backup = tempfile::Builder::new()
-        .prefix("KritaNext-before-")
-        .tempdir_in(logs)?
-        .keep();
+    let setup = stage.join(&release.name);
+    let (_installer, expected) = stage_krita(
+        &setup,
+        |file| download(&release.url, kde::CDN_HOSTS, file),
+        |path| verify_publisher(path, KDE),
+    )?;
+    report["installer_sha256"] = json!(expected);
+    let backup = backup_directory(state_root, "KritaNext-before-")?;
     let mut prefs = Vec::new();
     for path in [
         env_path("LOCALAPPDATA")?.join("kritarc"),
@@ -173,11 +196,23 @@ pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
         }
     }
     krita_closed()?;
+    ensure!(
+        verified_krita()? == root && win32::version(&exe, "ProductVersion")? == before && sha(&exe)? == prior,
+        "Krita changed during download"
+    );
+    for (path, hash) in &prefs {
+        ensure!(sha(path)? == *hash, "Krita preferences changed before installation");
+    }
+    crate::ctrlc::check()?;
     win32::elevated_krita(&setup, &root)?;
     verify_publisher(&exe, KDE)?;
     let after = win32::version(&exe, "ProductVersion")?;
     ensure!(
-        build_matches(&after, &build),
+        !kde::windows_update(&after, &release, |url| {
+            crate::ctrlc::check()?;
+            let web = https::client(Duration::from_secs(25), &[])?;
+            https::bytes(web.get(url).send(), 32 * 1024)
+        })?,
         "Installed Krita differs from selected KDE build"
     );
     for (path, hash) in &prefs {
@@ -188,6 +223,7 @@ pub(super) fn krita(mode: RunType, check: bool) -> Result<Value> {
         );
     }
     retire_krita_backup(&backup, &prefs)?;
+    crate::summary::verified("Krita", &before, &after);
     report["after"] = json!(after);
     report["installer_retained"] = json!(setup);
     report["changed"] = json!(true);
@@ -250,7 +286,7 @@ fn krita_backup_retirement_preserves_unexpected_content() -> Result<()> {
 }
 
 fn numbers(s: &str) -> Result<[u32; 4]> {
-    let parts = s.split('.').map(str::parse).collect::<Result<Vec<u32>, _>>()?;
+    let parts = crate::revision::version_numbers(s)?;
     ensure!((3..=4).contains(&parts.len()), "Invalid release version {s}");
     let mut result = [0; 4];
     result[..parts.len()].copy_from_slice(&parts);
@@ -267,25 +303,72 @@ fn release(tag: &str, name: &str, checksum_text: &str) -> Result<Release> {
     let caps = ver
         .captures(name)
         .ok_or_else(|| eyre!("Unexpected per-user x64 filename"))?;
-    numbers(tag.strip_prefix('v').ok_or_else(|| eyre!("Unexpected release tag"))?)?;
+    let text = tag.strip_prefix('v').ok_or_else(|| eyre!("Unexpected release tag"))?;
+    let published = numbers(text)?;
+    let file_version = numbers(&caps[1])?;
+    ensure!(
+        published[..3] == file_version[..3] && (text.matches('.').count() == 2 || published == file_version),
+        "PowerToys installer version disagrees with its release tag"
+    );
     let hashes = Regex::new(r"(?i)\b[0-9a-f]{64}\b")?
         .find_iter(checksum_text)
         .map(|h| h.as_str().to_ascii_lowercase())
         .collect::<std::collections::BTreeSet<_>>();
     ensure!(hashes.len() == 1, "Missing or ambiguous PowerToys installer checksum");
     Ok(Release {
-        version: numbers(&caps[1])?,
+        version: file_version,
         name: name.into(),
         url: format!("{RELEASES}/download/{tag}/{name}"),
         hash: hashes.into_iter().next().unwrap(),
     })
 }
+#[derive(Debug)]
+struct PowerToysApiLimit;
+
+impl std::fmt::Display for PowerToysApiLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("GitHub's public core API quota is exhausted")
+    }
+}
+
+impl std::error::Error for PowerToysApiLimit {}
+
+fn api_core_quota_exhausted(status: reqwest::StatusCode, headers: &reqwest::header::HeaderMap) -> bool {
+    let one = |key: &str, value: &str| {
+        let mut values = headers.get_all(key).iter();
+        values.next().and_then(|v| v.to_str().ok()) == Some(value) && values.next().is_none()
+    };
+    let mut resets = headers.get_all("x-ratelimit-reset").iter();
+    let primary_reset = resets
+        .next()
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.parse::<u64>().ok())
+        .is_some_and(|v| v > 0)
+        && resets.next().is_none();
+    status == reqwest::StatusCode::FORBIDDEN
+        && primary_reset
+        && one("x-ratelimit-remaining", "0")
+        && one("x-ratelimit-resource", "core")
+        && !headers.contains_key(reqwest::header::RETRY_AFTER)
+        && !headers.contains_key(reqwest::header::WWW_AUTHENTICATE)
+        && !headers.contains_key(reqwest::header::LOCATION)
+        && !headers.contains_key(reqwest::header::CONTENT_RANGE)
+        && !headers.contains_key("x-github-otp")
+}
+
 fn api_release() -> Result<Release> {
-    let data: Vec<Value> = serde_json::from_str(&page(
-        "https://api.github.com/repos/microsoft/PowerToys/releases?per_page=20",
-    )?)?;
+    crate::ctrlc::check()?;
+    let client = https::client(Duration::from_secs(40), &[])?;
+    let response = client
+        .get("https://api.github.com/repos/microsoft/PowerToys/releases?per_page=20")
+        .send()?;
+    crate::ctrlc::check()?;
+    if api_core_quota_exhausted(response.status(), response.headers()) {
+        return Err(PowerToysApiLimit.into());
+    }
+    let data: Vec<Value> = crate::strict_json::decode(&https::bytes(Ok(response), 8 * 1024 * 1024)?)?;
     let filename = Regex::new(r"^PowerToysUserSetup-(\d+\.\d+\.\d+\.\d+)-x64\.exe$")?;
-    let mut candidates = Vec::new();
+    let mut candidates = crate::revision::Latest::default();
     for r in &data {
         if r["draft"] != false {
             continue;
@@ -293,13 +376,13 @@ fn api_release() -> Result<Release> {
         for asset in r["assets"].as_array().ok_or_else(|| eyre!("Invalid release assets"))? {
             let name = field(asset, "name")?;
             if let Some(c) = filename.captures(name) {
-                candidates.push((numbers(&c[1])?, r, asset, name));
+                candidates.consider(numbers(&c[1])?, (r, asset, name), |_, _| false);
             }
         }
     }
-    let (_, r, asset, name) = candidates
-        .into_iter()
-        .max_by_key(|c| c.0)
+    let (_, (r, asset, name)) = candidates
+        .finish()
+        .wrap_err("Ambiguous PowerToys release")?
         .ok_or_else(|| eyre!("Missing official Windows release"))?;
     let rows = field(r, "body")?
         .lines()
@@ -311,18 +394,33 @@ fn api_release() -> Result<Release> {
         field(asset, "browser_download_url")? == selected.url,
         "Unexpected PowerToys asset URL"
     );
+    // Older releases have no API digest. The independent checksum in
+    // the release notes is always mandatory, also for the HTML fallback.
+    if !asset["digest"].is_null() {
+        let (_, digest) = studio_core::https::github_asset(asset, &selected.url, 1_500_000_000)?;
+        ensure!(
+            digest == selected.hash,
+            "PowerToys release and asset checksums disagree"
+        );
+    }
     Ok(selected)
 }
-fn html_release() -> Result<Release> {
-    let html = page(RELEASES)?;
+fn latest_html_tag(html: &str) -> Result<&str> {
     let tags = Regex::new(r#"/microsoft/PowerToys/releases/tag/(v\d+\.\d+\.\d+(?:\.\d+)?)["'/?#]"#)?;
-    let mut versions = BTreeMap::new();
-    for c in tags.captures_iter(&html) {
-        versions.insert(numbers(&c[1][1..])?, c[1].to_owned());
+    let mut versions = crate::revision::Latest::default();
+    for c in tags.captures_iter(html) {
+        let tag = c.get(1).expect("matched release tag").as_str();
+        versions.consider(numbers(&tag[1..])?, tag, PartialEq::eq);
     }
-    let (_, tag) = versions
-        .last_key_value()
-        .ok_or_else(|| eyre!("No numeric PowerToys release tag"))?;
+    Ok(versions
+        .finish()
+        .wrap_err("Ambiguous PowerToys release tags")?
+        .ok_or_else(|| eyre!("No numeric PowerToys release tag"))?
+        .1)
+}
+fn html_release() -> Result<Release> {
+    let listing = page(RELEASES)?;
+    let tag = latest_html_tag(&listing)?;
     let html = page(&format!("{RELEASES}/tag/{tag}"))?;
     let names = Regex::new(r"PowerToysUserSetup-\d+\.\d+\.\d+\.\d+-x64\.exe")?;
     let rows = Regex::new(r"(?is)<tr\b[^>]*>.*?</tr>")?
@@ -333,12 +431,65 @@ fn html_release() -> Result<Release> {
     let row = rows[0].as_str();
     release(tag, names.find(row).unwrap().as_str(), row)
 }
-pub(super) fn powertoys(mode: RunType, check: bool) -> Result<Value> {
+#[test]
+fn only_explicit_public_core_quota_exhaustion_allows_the_special_fallback() {
+    use reqwest::{StatusCode, header::HeaderMap};
+    let mut h = HeaderMap::new();
+    assert!(!api_core_quota_exhausted(StatusCode::FORBIDDEN, &h));
+    h.insert("x-ratelimit-remaining", "0".parse().unwrap());
+    h.insert("x-ratelimit-resource", "core".parse().unwrap());
+    assert!(!api_core_quota_exhausted(StatusCode::FORBIDDEN, &h));
+    h.insert("x-ratelimit-reset", "1798565178".parse().unwrap());
+    assert!(api_core_quota_exhausted(StatusCode::FORBIDDEN, &h));
+    assert!(!api_core_quota_exhausted(StatusCode::UNAUTHORIZED, &h));
+    h.insert("retry-after", "60".parse().unwrap());
+    assert!(!api_core_quota_exhausted(StatusCode::FORBIDDEN, &h));
+    h.remove("retry-after");
+    h.insert("www-authenticate", "Basic".parse().unwrap());
+    assert!(!api_core_quota_exhausted(StatusCode::FORBIDDEN, &h));
+    h.remove("www-authenticate");
+    h.append("x-ratelimit-remaining", "1".parse().unwrap());
+    assert!(!api_core_quota_exhausted(StatusCode::FORBIDDEN, &h));
+}
+
+#[test]
+fn html_listing_cannot_select_between_distinct_top_tags() -> Result<()> {
+    let html =
+        |a: &str, b: &str| format!("/microsoft/PowerToys/releases/tag/{a}/ /microsoft/PowerToys/releases/tag/{b}/");
+    assert_eq!(latest_html_tag(&html("v1.10.0", "v1.9.0"))?, "v1.10.0");
+    assert_eq!(latest_html_tag(&html("v1.10.0", "v1.10.0"))?, "v1.10.0");
+    assert!(latest_html_tag(&html("v1.10.0", "v1.10.0.0")).is_err());
+    assert!(latest_html_tag(&html("v1.010.0", "v1.10.0")).is_err());
+    Ok(())
+}
+fn backup_powertoys(root: &Path, original: &[u8]) -> Result<PathBuf> {
+    let backup = backup_directory(root, "PowerToys-before-")?;
+    state::publish(&backup.join("settings.json"), original, false)?;
+    Ok(backup)
+}
+
+#[test]
+fn powertoys_recovery_keeps_each_run_and_never_reuses_an_installer_log() -> Result<()> {
+    let home = tempfile::tempdir()?;
+    let root = home.path();
+    let first = backup_powertoys(root, b"{ }\r\n")?;
+    fs::write(first.join("installer.log"), b"first")?;
+    let next = backup_powertoys(root, b"{}")?;
+    assert_ne!(first, next);
+    assert!(next.starts_with(root.join("rollback")));
+    assert_eq!(fs::read(first.join("settings.json"))?, b"{ }\r\n");
+    assert_eq!(fs::read(first.join("installer.log"))?, b"first");
+    assert_eq!(fs::read(next.join("settings.json"))?, b"{}");
+    assert!(!next.join("installer.log").try_exists()?);
+    Ok(())
+}
+
+pub(super) fn powertoys(root: &Path, mode: RunType, check: bool) -> Result<Value> {
     let local = env_path("LOCALAPPDATA")?;
     let exe = local.join("PowerToys/PowerToys.exe");
     let settings = local.join("Microsoft/PowerToys/settings.json");
     verify_publisher(&exe, MICROSOFT)?;
-    let before = read_json(&settings)?;
+    let (original, before) = state::read_json_with_bytes(&settings)?;
     ensure!(
         before["include_prerelease_updates"] == true,
         "PowerToys preview updates are disabled"
@@ -354,29 +505,53 @@ pub(super) fn powertoys(mode: RunType, check: bool) -> Result<Value> {
     let current = win32::version(&exe, "FileVersion")?;
     let (latest, metadata) = match api_release() {
         Ok(r) => (r, "GitHub API"),
-        Err(err) => (
-            html_release().wrap_err_with(|| format!("API failed ({err:#}); official HTML fallback failed"))?,
-            "GitHub HTML",
+        Err(err) if err.downcast_ref::<PowerToysApiLimit>().is_some() => (
+            // No API retry or credential substitution. Use Microsoft's independent
+            // public release notes, with the same tag, checksum and publisher gates.
+            html_release().wrap_err("Public API quota exhausted; official release page unavailable")?,
+            "GitHub HTML (API quota exhausted)",
         ),
+        Err(err)
+            if err.downcast_ref::<reqwest::Error>().is_some_and(|e| {
+                e.is_timeout()
+                    || e.is_connect()
+                    || e.status()
+                        .is_some_and(|s| s.is_server_error() || matches!(s.as_u16(), 403 | 404 | 408 | 429))
+            }) && !crate::runner::transport_retry_blocked(&format!("{err:#}")) =>
+        {
+            (
+                html_release().wrap_err_with(|| format!("API failed ({err:#}); official HTML fallback failed"))?,
+                "GitHub HTML",
+            )
+        }
+        Err(err) => return Err(err),
     };
     let pending = latest.version > numbers(&current)?;
     let mut report = json!({"status":if pending{"UpdateAvailable"}else{"Current"},"before":current,"release":latest.name,"metadata":metadata,"source":latest.url,"changed":false});
     if !pending || check {
         return Ok(report);
     }
-    let logs = desktop()?.join(FRONTIER).join("PowerToys");
-    fs::create_dir_all(&logs)?;
-    fs::copy(&settings, logs.join("最近更新前-settings.json"))?;
+    let backup = backup_powertoys(root, &original)?;
+    report["backup_directory"] = json!(backup);
     let tmp = tempfile::tempdir()?;
     let setup = tmp.path().join(&latest.name);
-    download(mode, &latest.url, &setup)?;
-    let _installer = fs::OpenOptions::new().read(true).share_mode(1).open(&setup)?;
+    {
+        let mut file = fs::File::create_new(&setup)?;
+        download(&latest.url, https::GITHUB_ASSETS, &mut file)?;
+    }
+    let _installer = studio_core::input::open(&setup, 1_500_000_000, studio_core::input::Access::Snapshot)?;
     ensure!(sha(&setup)? == latest.hash, "PowerToys download checksum mismatch");
     verify_publisher(&setup, MICROSOFT)?;
+    verify_publisher(&exe, MICROSOFT)?;
+    ensure!(
+        win32::version(&exe, "FileVersion")? == current && state::read_json_with_bytes(&settings)?.0 == original,
+        "PowerToys changed during download"
+    );
+    crate::ctrlc::check()?;
     let rc = mode
         .execute(setup)
         .args(["/install", "/quiet", "/norestart", "/log"])
-        .arg(logs.join("最近PowerToys正常更新.log"))
+        .arg(backup.join("installer.log"))
         .output_checked_with(|o| {
             if matches!(o.status.code(), Some(0 | 3010)) {
                 Ok(())
@@ -420,10 +595,62 @@ pub(super) fn powertoys(mode: RunType, check: bool) -> Result<Value> {
 mod tests {
     use super::*;
     #[test]
+    fn installer_identity_survives_staging_and_excludes_writers() -> Result<()> {
+        use std::io::Write;
+        let dir = tempfile::tempdir()?;
+        let setup = dir.path().join("离线-setup.exe");
+        let fetch = |file: &mut fs::File| -> Result<()> {
+            file.write_all(b"current")?;
+            Ok(())
+        };
+        for _ in 0..2 {
+            let (guard, digest) = stage_krita(&setup, fetch, |path| {
+                ensure!(fs::read(path)? == b"current", "Unexpected staged content");
+                Ok(())
+            })?;
+            assert_eq!(sha(&setup)?, digest);
+            assert!(fs::write(&setup, b"changed").is_err());
+            drop(guard);
+            assert_eq!(fs::read(&setup)?, b"current");
+        }
+        fs::write(&setup, b"older but also signed")?;
+        assert!(stage_krita(&setup, fetch, |_| Ok(())).is_err());
+        assert_eq!(fs::read(&setup)?, b"older but also signed");
+        let other = dir.path().join("other-setup.exe");
+        assert!(stage_krita(&other, fetch, |_| Err(eyre!("publisher rejected"))).is_err());
+        assert!(!other.exists());
+        assert!(
+            stage_krita(&other, fetch, |path| {
+                fs::write(path, b"changed after download")?;
+                Ok(())
+            })
+            .is_err()
+        );
+        assert!(!other.exists());
+        assert!(stage_krita(&other, |_| Ok(()), |_| Ok(())).is_err());
+        assert!(
+            stage_krita(
+                &other,
+                |file| {
+                    file.write_all(b"partial")?;
+                    Err(eyre!("connection lost"))
+                },
+                |_| panic!("Cannot verify incomplete bytes")
+            )
+            .is_err()
+        );
+        assert_eq!(fs::read_dir(dir.path())?.count(), 1);
+        Ok(())
+    }
+
+    #[test]
     fn no_ambiguous_checksum_or_non_release_tags() {
         let name = "PowerToysUserSetup-1.2.3.4-x64.exe";
         assert!(release("v1.2.3", name, &"a".repeat(64)).is_ok());
         assert!(release("v1.2.3", name, &format!("{} {}", "a".repeat(64), "b".repeat(64))).is_err());
         assert!(release("v1.2.3/other", name, &"a".repeat(64)).is_err());
+        assert!(release("v1.2.2", name, &"a".repeat(64)).is_err());
+        assert!(release("v1.2.3.5", name, &"a".repeat(64)).is_err());
+        assert!(release("v1.2.3.4", name, &"a".repeat(64)).is_ok());
     }
 }

@@ -117,8 +117,8 @@ fn studio_llvm_requires_an_exclusive_candidate_and_manual_entry() {
         fs::write(&path, serde_json::to_vec(&data).unwrap()).unwrap();
         assert!(request(&dir).is_err());
     }
-    assert!(run_native_profile("llvm_stable", RunType::Dry).is_err());
-    assert!(run_native_profile("llvm_head", RunType::Dry).is_err());
+    assert!(run_native_profile("llvm_stable", RunType::Dry, &[]).is_err());
+    assert!(run_native_profile("llvm_head", RunType::Dry, &[]).is_err());
 }
 
 #[test]

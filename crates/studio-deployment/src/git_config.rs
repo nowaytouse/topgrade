@@ -1,21 +1,16 @@
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-#[cfg(any(windows, target_os = "macos", test))]
 use std::sync::atomic::Ordering;
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::Read,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
 };
-#[cfg(any(windows, target_os = "macos"))]
 use std::{sync::Mutex, time::Duration};
 
 const SCHEMA_VERSION: u32 = 1;
 const MAX_PROFILE_BYTES: u64 = 64 * 1024;
 const MAX_VALUE_BYTES: usize = 512;
-#[cfg(any(windows, target_os = "macos"))]
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 pub const KEYS: [&str; 9] = [
     "user.name",
@@ -29,7 +24,6 @@ pub const KEYS: [&str; 9] = [
     "push.default",
 ];
 
-#[cfg(any(windows, target_os = "macos"))]
 static APPLY_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -87,24 +81,26 @@ pub fn save(profile: &Profile, path: &Path) -> Result<()> {
 }
 
 pub fn load(path: &Path) -> Result<Profile> {
-    let bytes = read_profile(path)?;
-    let profile: Profile = serde_json::from_slice(&bytes).context("Invalid Git profile JSON")?;
+    let profile: Profile = studio_core::json::read(path, MAX_PROFILE_BYTES)
+        .context("Read Git profile as JSON within the 64 KiB limit")?;
     profile.validate()?;
     Ok(profile)
 }
 
 pub fn capture(cancel: &Arc<AtomicBool>) -> Result<Profile> {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let git = git_program()?;
-        let mut runner = NativeRunner;
-        capture_with(&mut runner, &git, &KEYS, cancel)
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = cancel;
-        bail!("Git profile capture is supported on macOS and Windows only")
-    }
+    let git = git_program(cancel)?;
+    let work = studio_core::output::Workspace::new("studio-git-config-")?;
+    let mut runner = crate::process::git_config_runner(&git, GIT_TIMEOUT, &work)?;
+    capture_with(&mut runner, &git, &KEYS, cancel)
+}
+
+fn git_program(cancel: &AtomicBool) -> Result<PathBuf> {
+    ensure!(
+        crate::environment::NATIVE_RUNTIMES,
+        "Unsupported Git profile host"
+    );
+    crate::process::check_running(cancel)?;
+    crate::process::git_program(true)
 }
 
 pub fn apply(
@@ -113,28 +109,21 @@ pub fn apply(
     expected_current: &Profile,
     cancel: &Arc<AtomicBool>,
 ) -> Result<ApplyReport> {
-    #[cfg(any(target_os = "macos", windows))]
-    {
-        let _guard = APPLY_LOCK
-            .lock()
-            .map_err(|_| anyhow::anyhow!("Git configuration lock was poisoned"))?;
-        let git = git_program()?;
-        let mut runner = NativeRunner;
-        apply_with(
-            profile,
-            selected,
-            expected_current,
-            &mut runner,
-            &git,
-            &studio_platform::data_directory()?,
-            cancel,
-        )
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    {
-        let _ = (profile, selected, expected_current, cancel);
-        bail!("Git profile application is supported on macOS and Windows only")
-    }
+    let _guard = APPLY_LOCK
+        .lock()
+        .map_err(|_| anyhow::anyhow!("Git configuration lock was poisoned"))?;
+    let git = git_program(cancel)?;
+    let work = studio_core::output::Workspace::new("studio-git-config-")?;
+    let mut runner = crate::process::git_config_runner(&git, GIT_TIMEOUT, &work)?;
+    apply_with(
+        profile,
+        selected,
+        expected_current,
+        &mut runner,
+        &git,
+        &studio_platform::data_directory()?,
+        cancel,
+    )
 }
 
 fn validate_value(key: &str, value: &str) -> Result<()> {
@@ -194,47 +183,6 @@ fn matches_any(value: &str, choices: &[&str]) -> bool {
         .any(|choice| value.eq_ignore_ascii_case(choice))
 }
 
-fn read_profile(path: &Path) -> Result<Vec<u8>> {
-    let metadata = fs::symlink_metadata(path).context("Inspect Git profile file")?;
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "Git profile must be a regular file"
-    );
-    ensure!(
-        metadata.len() <= MAX_PROFILE_BYTES,
-        "Git profile exceeds 64 KiB"
-    );
-    let file = File::open(path).context("Open Git profile file")?;
-    let opened = file.metadata()?;
-    ensure!(
-        opened.is_file(),
-        "Opened Git profile must be a regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
-            "Git profile changed while opening"
-        );
-    }
-    let current = fs::symlink_metadata(path)?;
-    ensure!(
-        current.is_file() && !current.file_type().is_symlink(),
-        "Git profile changed while opening"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_PROFILE_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Read Git profile")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_PROFILE_BYTES,
-        "Git profile exceeds 64 KiB"
-    );
-    Ok(bytes)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
 fn capture_with(
     runner: &mut impl crate::process::Runner,
     git: &Path,
@@ -251,7 +199,6 @@ fn capture_with(
     Ok(profile)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn read_value(
     runner: &mut impl crate::process::Runner,
     git: &Path,
@@ -265,23 +212,30 @@ fn read_value(
             "--global",
             "--no-includes",
             "--null",
-            "--get",
+            "--get-all",
             key,
         ]
         .map(str::to_owned),
     );
-    let output = runner.run(&invocation, cancel)?;
-    ensure!(!output.cancelled, "Git configuration read was cancelled");
+    crate::process::check_running(cancel)?;
+    let output = runner.run(&invocation, cancel);
+    crate::process::check_running(cancel)?;
+    let output = output?;
+    if output.cancelled {
+        return Err(crate::process::Cancelled.into());
+    }
     ensure!(!output.timed_out, "Git configuration read timed out");
     parse_get_value(output.code, &output.stdout, &output.stderr, key)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn parse_get_value(code: u32, stdout: &str, stderr: &str, key: &str) -> Result<Option<String>> {
     if code == 1 && stdout.is_empty() && stderr.is_empty() {
         return Ok(None);
     }
-    ensure!(code == 0, "Git could not read {key} (exit {code})");
+    ensure!(
+        code == 0 && stderr.is_empty() && !stdout.contains('\u{fffd}'),
+        "Git could not read an unambiguous {key} (exit {code})"
+    );
     let bytes = stdout.as_bytes();
     ensure!(
         bytes.last() == Some(&0),
@@ -298,7 +252,6 @@ fn parse_get_value(code: u32, stdout: &str, stderr: &str, key: &str) -> Result<O
     Ok(Some(value))
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn check_branch(
     runner: &mut impl crate::process::Runner,
     git: &Path,
@@ -313,14 +266,12 @@ fn check_branch(
         git,
         &["check-ref-format", "--branch", value].map(str::to_owned),
     );
-    let output = runner.run(&invocation, cancel)?;
-    ensure!(!output.cancelled, "Git branch validation was cancelled");
-    ensure!(!output.timed_out, "Git branch validation timed out");
-    ensure!(output.code == 0, "Git default branch name is invalid");
+    let output = crate::process::checked_step(runner, &invocation, cancel, "Git branch validation")
+        .context("Git default branch name is invalid")?;
+    ensure!(output.stderr.is_empty(), "Unexpected Git branch diagnostic");
     Ok(())
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn apply_with(
     profile: &Profile,
     selected: &BTreeSet<String>,
@@ -366,6 +317,7 @@ fn apply_with(
     studio_core::export_document(&requested, &history.join("request.json"))?;
 
     let mut operation_error = None;
+    let mut cancelled = false;
     for key in selected {
         if cancel.load(Ordering::Acquire) {
             operation_error = Some("Git configuration apply was cancelled".to_owned());
@@ -387,6 +339,7 @@ fn apply_with(
                 break;
             }
             Err(error) => {
+                cancelled = error.is::<crate::process::Cancelled>();
                 operation_error =
                     Some(format!("Could not recheck {key} before writing: {error:#}"));
                 break;
@@ -404,39 +357,37 @@ fn apply_with(
             ]
             .map(str::to_owned),
         );
-        match runner.run(&invocation, cancel) {
-            Ok(output) if output.code == 0 && !output.cancelled && !output.timed_out => {}
-            Ok(output) if output.cancelled => {
-                operation_error = Some(format!("Apply was cancelled while writing {key}"));
-                break;
-            }
-            Ok(output) if output.timed_out => {
-                operation_error = Some(format!(
-                    "Writing {key} timed out; its final state is uncertain"
-                ));
-                break;
-            }
-            Ok(output) => {
-                operation_error = Some(format!("Git could not write {key} (exit {})", output.code));
+        match crate::process::checked_step(runner, &invocation, cancel, "Git configuration") {
+            Ok(output) if output.stderr.is_empty() && output.stdout.is_empty() => {}
+            Ok(_) => {
+                operation_error = Some(format!("Unexpected diagnostic while writing {key}"));
                 break;
             }
             Err(error) => {
+                cancelled = error.is::<crate::process::Cancelled>();
                 operation_error = Some(format!("Git could not write {key}: {error:#}"));
                 break;
             }
         }
     }
 
-    let verify_cancel = Arc::new(AtomicBool::new(false));
-    let after = capture_with(runner, git, &selected_keys, &verify_cancel);
+    let after = if cancelled || cancel.load(Ordering::Acquire) {
+        Err(crate::process::Cancelled.into())
+    } else {
+        capture_with(runner, git, &selected_keys, cancel)
+    };
     if let Ok(after) = &after {
         studio_core::export_document(after, &history.join("after.json"))?;
     }
-    let verified = operation_error.is_none()
+    cancelled |= cancel.load(Ordering::Acquire)
+        || after
+            .as_ref()
+            .is_err_and(|e| e.is::<crate::process::Cancelled>());
+    let verified = !cancelled
+        && operation_error.is_none()
         && after
             .as_ref()
             .is_ok_and(|actual| actual.settings == requested.settings);
-    let cancelled = cancel.load(Ordering::Acquire);
     let changed = after.as_ref().map_or_else(
         |_| Vec::new(),
         |actual| {
@@ -447,7 +398,9 @@ fn apply_with(
                 .collect()
         },
     );
-    let detail = if verified {
+    let detail = if cancelled {
+        "Git configuration was cancelled. Read the selected settings again before retrying. Some values may have changed.".to_owned()
+    } else if verified {
         "All selected Git settings match the requested values.".to_owned()
     } else if let Some(error) = operation_error {
         format!("{error}; later settings were not written.")
@@ -470,7 +423,6 @@ fn apply_with(
     Ok(report)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn select(profile: &Profile, selected: &BTreeSet<String>) -> Profile {
     Profile {
         schema_version: profile.schema_version,
@@ -483,7 +435,6 @@ fn select(profile: &Profile, selected: &BTreeSet<String>) -> Profile {
     }
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
 fn invocation(program: &Path, args: &[String]) -> crate::process::Invocation {
     crate::process::Invocation {
         program: program.to_path_buf(),
@@ -493,63 +444,10 @@ fn invocation(program: &Path, args: &[String]) -> crate::process::Invocation {
     }
 }
 
-#[cfg(any(windows, target_os = "macos"))]
-struct NativeRunner;
-
-#[cfg(any(windows, target_os = "macos"))]
-impl crate::process::Runner for NativeRunner {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<crate::process::Output> {
-        crate::process::run_git_config(invocation, cancel, GIT_TIMEOUT)
-    }
-}
-
-#[cfg(any(windows, target_os = "macos"))]
-fn git_program() -> Result<PathBuf> {
-    let executable = if cfg!(windows) { "git.exe" } else { "git" };
-    let mut candidates = Vec::new();
-    #[cfg(target_os = "macos")]
-    candidates.extend([
-        PathBuf::from("/opt/homebrew/bin/git"),
-        PathBuf::from("/usr/local/bin/git"),
-        PathBuf::from("/usr/bin/git"),
-    ]);
-    #[cfg(windows)]
-    {
-        if let Some(program_files) = std::env::var_os("ProgramFiles") {
-            candidates.push(PathBuf::from(program_files).join("Git/cmd/git.exe"));
-        }
-        if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
-            candidates.push(PathBuf::from(local_app_data).join("Programs/Git/cmd/git.exe"));
-        }
-        if let Some(home) = std::env::var_os("USERPROFILE") {
-            candidates.push(PathBuf::from(home).join("scoop/shims/git.exe"));
-        }
-    }
-    if let Some(path) = std::env::var_os("PATH") {
-        candidates.extend(
-            std::env::split_paths(&path)
-                .filter(|directory| directory.is_absolute())
-                .map(|directory| directory.join(executable)),
-        );
-    }
-    for candidate in candidates {
-        let Ok(program) = candidate.canonicalize() else {
-            continue;
-        };
-        if fs::metadata(&program).is_ok_and(|metadata| metadata.is_file()) {
-            return Ok(program);
-        }
-    }
-    bail!("Install Git in a standard location or add its executable to PATH")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::{
         sync::atomic::{AtomicU64, Ordering},
         time::{SystemTime, UNIX_EPOCH},
@@ -607,7 +505,7 @@ mod tests {
                     String::new(),
                 ));
             }
-            if args.iter().any(|arg| arg == "--get") {
+            if args.iter().any(|arg| arg == "--get-all") {
                 let key = args.last().context("Missing setting name")?;
                 return Ok(match self.values.get(key) {
                     Some(value) => output(0, format!("{value}\0"), String::new()),
@@ -623,7 +521,7 @@ mod tests {
                 self.values.insert(key, value);
                 return Ok(output(0, String::new(), String::new()));
             }
-            bail!("Unexpected fake Git invocation")
+            anyhow::bail!("Unexpected fake Git invocation")
         }
     }
 
@@ -682,7 +580,7 @@ mod tests {
             ]),
             ..FakeRunner::default()
         };
-        let git = Path::new("/usr/bin/git");
+        let git = &std::env::temp_dir().join("git");
         let cancel = Arc::new(AtomicBool::new(false));
         let captured = capture_with(&mut runner, git, &KEYS, &cancel)?;
         assert_eq!(captured.settings.len(), 2);
@@ -695,6 +593,202 @@ mod tests {
                 .iter()
                 .all(|args| args.contains(&"--no-includes".into()))
         );
+        Ok(())
+    }
+
+    #[test]
+    fn real_git_profile_isolated_round_trip() -> Result<()> {
+        if let Some(root) = std::env::var_os("STUDIO_TEST_GIT_HOME") {
+            let root = PathBuf::from(root);
+            let config = root.join("用户 设置.gitconfig");
+            ensure!(studio_platform::data_directory()?.starts_with(&root));
+            ensure!(
+                std::env::current_dir()?.canonicalize()? == root.canonicalize()?
+                    && root.is_absolute()
+            );
+            ensure!(std::env::var_os("GIT_CONFIG_GLOBAL").as_deref() == Some(config.as_os_str()));
+            ensure!(std::env::var_os("HOME").as_deref() == Some(root.as_os_str()));
+            ensure!(fs::read(root.join("synthetic"))? == b"isolated Git profile");
+            let cancel = Arc::new(AtomicBool::new(false));
+            let initial = capture(&cancel)?;
+            assert_eq!(
+                initial.settings,
+                BTreeMap::from([("user.name".into(), "Local fixture".into())])
+            );
+            let fields = selected(&["init.defaultBranch", "user.name"]);
+            let target = profile(&[
+                ("user.name", "Only Fixture"),
+                ("init.defaultBranch", "fixture-main"),
+            ]);
+            let report = apply(&target, &fields, &initial, &cancel)?;
+            assert!(report.verified && !report.cancelled);
+            assert_eq!(report.changed.len(), 2);
+            assert!(
+                report
+                    .history
+                    .canonicalize()?
+                    .starts_with(root.canonicalize()?)
+            );
+            assert_eq!(load(&report.history.join("before.json"))?, initial);
+            assert_eq!(load(&report.history.join("after.json"))?, target);
+            assert_eq!(capture(&cancel)?, target);
+            let bytes = fs::read(&config)?;
+            assert!(String::from_utf8_lossy(&bytes).contains("untouched"));
+            let repeat = apply(&target, &fields, &target, &cancel)?;
+            assert!(repeat.verified && repeat.changed.is_empty());
+            assert!(apply(&target, &fields, &initial, &cancel).is_err());
+            assert!(
+                apply(
+                    &initial,
+                    &selected(&["user.name"]),
+                    &target,
+                    &Arc::new(AtomicBool::new(true))
+                )
+                .is_err()
+            );
+            assert_eq!(fs::read(&config)?, bytes);
+            let duplicate = b"[user]\n name = first\n name = second\n";
+            fs::write(&config, duplicate)?;
+            assert!(capture(&cancel).is_err());
+            assert!(apply(&target, &fields, &initial, &cancel).is_err());
+            assert_eq!(fs::read(&config)?, duplicate);
+            assert_eq!(fs::read(root.join(".gitconfig"))?, b"unselected");
+            fs::write(root.join("finished"), b"ok")?;
+            return Ok(());
+        }
+
+        let work = studio_core::output::Workspace::new("git-config-test-")?;
+        #[cfg(windows)]
+        let root = &std::env::temp_dir().join(
+            work.path()
+                .file_name()
+                .context("Expected a temporary directory")?,
+        );
+        #[cfg(not(windows))]
+        let root = work.path();
+        ensure!(root.canonicalize()? == work.path());
+        let config = root.join("用户 设置.gitconfig");
+        fs::write(root.join("synthetic"), "isolated Git profile")?;
+        fs::write(root.join(".gitconfig"), b"unselected")?;
+        fs::write(
+            root.join("included"),
+            "[user]\n email = included@example.test\n",
+        )?;
+        fs::write(
+            &config,
+            "[user]\n name = Local fixture\n[include]\n path = included\n[fixture]\n note = untouched\n",
+        )?;
+        // Some Linux builders mount system programs under an unmapped UID.
+        // Use a private copy in the supported user location. Keep production
+        // executable ownership and mode checks enabled in the child.
+        #[cfg(target_os = "linux")]
+        let program = {
+            let program = root.join(".local/bin/git");
+            fs::create_dir_all(program.parent().unwrap())?;
+            fs::copy("/usr/bin/git", &program)?;
+            program
+        };
+        #[cfg(not(target_os = "linux"))]
+        let program = crate::process::git_program(true)?;
+        let mut cmd = std::process::Command::new(std::env::current_exe()?);
+        cmd.current_dir(root)
+            .env_clear()
+            .args([
+                "--exact",
+                "git_config::tests::real_git_profile_isolated_round_trip",
+                "--nocapture",
+            ])
+            .env("STUDIO_TEST_GIT_HOME", root)
+            .env("GIT_CONFIG_GLOBAL", &config)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "user.name")
+            .env("GIT_CONFIG_VALUE_0", "injected")
+            .env(
+                "PATH",
+                program
+                    .parent()
+                    .context("Expected a Git installation directory")?,
+            );
+        for name in [
+            "HOME",
+            "USERPROFILE",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "XDG_CONFIG_HOME",
+            "XDG_STATE_HOME",
+            "XDG_DATA_HOME",
+            "XDG_CACHE_HOME",
+            "TMPDIR",
+            "TMP",
+            "TEMP",
+        ] {
+            cmd.env(name, root);
+        }
+        for name in ["SystemRoot", "WINDIR", "SystemDrive", "COMSPEC", "PATHEXT"] {
+            if let Some(value) = std::env::var_os(name) {
+                cmd.env(name, value);
+            }
+        }
+        let result = cmd.output()?;
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        assert_eq!(fs::read(root.join("finished"))?, b"ok");
+        Ok(())
+    }
+
+    #[test]
+    fn cancellation_stops_writes_and_does_not_launch_post_state_commands() -> Result<()> {
+        struct Stop {
+            calls: usize,
+        }
+        impl crate::process::Runner for Stop {
+            fn run(
+                &mut self,
+                inv: &crate::process::Invocation,
+                cancel: &Arc<AtomicBool>,
+            ) -> Result<crate::process::Output> {
+                self.calls += 1;
+                if self.calls <= 2 {
+                    assert!(inv.args.iter().any(|a| a == "--get-all"));
+                    return Ok(crate::process::Output {
+                        code: 0,
+                        stdout: "Before\0".into(),
+                        stderr: String::new(),
+                        cancelled: false,
+                        timed_out: false,
+                    });
+                }
+                assert_eq!(self.calls, 3);
+                assert!(inv.args.iter().any(|a| a == "--replace-all"));
+                cancel.store(true, Ordering::Release);
+                Ok(crate::process::Output {
+                    code: 0,
+                    stdout: String::new(),
+                    stderr: String::new(),
+                    cancelled: false,
+                    timed_out: false,
+                })
+            }
+        }
+        let mut runner = Stop { calls: 0 };
+        let temp = TestDirectory::new()?;
+        let report = apply_with(
+            &profile(&[("user.name", "After")]),
+            &selected(&["user.name"]),
+            &profile(&[("user.name", "Before")]),
+            &mut runner,
+            &temp.0.join("git"),
+            &temp.0,
+            &Arc::new(AtomicBool::new(false)),
+        )?;
+        assert!(report.cancelled && !report.verified);
+        assert_eq!(runner.calls, 3);
+        assert!(!report.history.join("after.json").try_exists()?);
+        assert!(report.history.join("result.json").is_file());
         Ok(())
     }
 
@@ -712,7 +806,7 @@ mod tests {
             &selected(&["user.name"]),
             &expected,
             &mut runner,
-            Path::new("/usr/bin/git"),
+            &std::env::temp_dir().join("git"),
             &directory.0,
             &Arc::new(AtomicBool::new(false)),
         );
@@ -744,7 +838,7 @@ mod tests {
             &selected(&["user.name"]),
             &expected,
             &mut runner,
-            Path::new("/usr/bin/git"),
+            &std::env::temp_dir().join("git"),
             &directory.0,
             &Arc::new(AtomicBool::new(false)),
         )?;
@@ -790,7 +884,7 @@ mod tests {
             &selected(&["core.autocrlf", "user.name"]),
             &expected,
             &mut runner,
-            Path::new("/usr/bin/git"),
+            &std::env::temp_dir().join("git"),
             &directory.0,
             &Arc::new(AtomicBool::new(false)),
         )?;
@@ -826,7 +920,7 @@ mod tests {
             &selected(&["init.defaultBranch"]),
             &Profile::default(),
             &mut runner,
-            Path::new("/usr/bin/git"),
+            &std::env::temp_dir().join("git"),
             &directory.0,
             &Arc::new(AtomicBool::new(false)),
         );

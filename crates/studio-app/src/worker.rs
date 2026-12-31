@@ -20,7 +20,8 @@ impl<T: Send + 'static, E> Worker<T, E> {
         let worker_cancel = Arc::clone(&cancel);
         let (sender, receiver) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            let result = operation(worker_cancel).map_err(|error| format!("{error:#}"));
+            let result = operation(worker_cancel)
+                .map_err(|error| studio_core::diagnostics::error_chain(&error));
             // A closed receiver does not change the durable operation's result.
             let _ = sender.send(result);
         });
@@ -48,6 +49,15 @@ mod tests {
         let mut worker =
             Worker::<(), ()>::spawn("test", |_| Err(anyhow::anyhow!("inner").context("outer")));
         assert_eq!(worker.receiver.recv().unwrap().unwrap_err(), "outer: inner");
+        worker.thread.take().unwrap().join().unwrap();
+    }
+
+    #[test]
+    fn worker_suppresses_sensitive_nested_causes() {
+        let mut worker = Worker::<(), ()>::spawn("test", |_| {
+            Err(anyhow::anyhow!("token=fixture-value").context("outer"))
+        });
+        assert_eq!(worker.receiver.recv().unwrap().unwrap_err(), "<redacted>");
         worker.thread.take().unwrap().join().unwrap();
     }
 

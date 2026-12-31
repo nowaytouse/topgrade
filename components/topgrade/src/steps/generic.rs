@@ -15,11 +15,14 @@ use std::ffi::{OsStr, OsString};
 #[cfg(unix)]
 use std::fs::remove_dir_all;
 use std::iter::once;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::{fs, io::Write};
+use studio_core::input::portable_component as is_safe_obsolete_extension_name;
 use sysinfo::{ProcessRefreshKind, RefreshKind, System, UpdateKind};
-use tempfile::{tempdir, tempfile_in};
+#[cfg(test)]
+use tempfile::tempdir;
+use tempfile::tempfile_in;
 use tracing::{debug, error, warn};
 
 use crate::HOME_DIR;
@@ -28,7 +31,7 @@ use crate::XDG_DIRS;
 use crate::command::{CommandExt, Utf8Output};
 use crate::config::SkillsPackageManager;
 use crate::execution_context::{ExecutionContext, RunType};
-use crate::executor::{ExecutorChild, ExecutorOutput};
+use crate::executor::ExecutorOutput;
 use crate::output_changed_message;
 use crate::step::Step;
 use crate::sudo::SudoExecuteOpts;
@@ -37,15 +40,13 @@ use crate::utils::{
     PathExt, check_is_python_2_or_shim, is_installed_via_homebrew, require, require_one, require_option, which,
 };
 use crate::{
-    error::{DryRun, PartialStep, SkipStep, StepFailed, TopgradeError},
+    error::{PartialStep, SkipStep, StepFailed, TopgradeError},
     terminal::print_warning,
 };
 
 mod cargo_output;
-#[cfg(any(windows, target_os = "macos"))]
 mod cursor_output;
-#[cfg(target_os = "macos")]
-mod cursor_update;
+mod editor_update;
 
 #[cfg(target_os = "linux")]
 pub static IS_WSL: LazyLock<bool> = LazyLock::new(|| {
@@ -694,24 +695,30 @@ fn is_antigravity_hub(bin: &Path) -> bool {
     })
 }
 
-fn is_safe_obsolete_extension_name(name: &str) -> bool {
-    let components = Path::new(name).components().collect::<Vec<_>>();
-    matches!(components.as_slice(), [Component::Normal(_)])
-}
-
 fn cleanup_obsolete_extensions(extension_root: &Path, dry_run: bool) -> Result<()> {
     let obsolete_path = extension_root.join(".obsolete");
-    let obsolete = match fs::read_to_string(&obsolete_path) {
+    studio_core::input::regular_directory_if_present(extension_root)?;
+    let list = match studio_core::input::open(&obsolete_path, INVENTORY_LIMIT, studio_core::input::Access::Snapshot) {
         Ok(obsolete) => obsolete,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(error) => {
             return Err(error).wrap_err(format!("Failed to read {}", obsolete_path.display()));
         }
     };
+    let stamp = list.metadata()?;
+    let bytes = studio_core::input::read_snapshot(&list, INVENTORY_LIMIT)?;
     let obsolete: BTreeMap<String, bool> =
-        serde_json::from_str(&obsolete).wrap_err_with(|| format!("Failed to parse {}", obsolete_path.display()))?;
+        crate::strict_json::decode(&bytes).wrap_err_with(|| format!("Failed to parse {}", obsolete_path.display()))?;
+
+    // A retained extension must not also be marked for deletion by a
+    // case variant of its name on a case-insensitive file system.
+    let mut names = HashSet::new();
+    if !obsolete.keys().all(|key| names.insert(key.to_lowercase())) {
+        bail!("Ambiguous extension names in {}", obsolete_path.display());
+    }
 
     for (extension, should_remove) in &obsolete {
+        crate::ctrlc::check()?;
         if !should_remove {
             continue;
         }
@@ -734,7 +741,7 @@ fn cleanup_obsolete_extensions(extension_root: &Path, dry_run: bool) -> Result<(
             }
         };
 
-        if metadata.file_type().is_symlink() {
+        if crate::input::is_link(&metadata) {
             warn!(
                 path = %extension_path.display(),
                 "Ignoring obsolete extension path because it is a symbolic link"
@@ -753,6 +760,10 @@ fn cleanup_obsolete_extensions(extension_root: &Path, dry_run: bool) -> Result<(
         if dry_run {
             print_info(t!("Would remove obsolete extension directory: {path}", path = path));
         } else {
+            studio_core::input::check_directory(extension_root)?;
+            if !studio_core::input::unchanged(&stamp, &obsolete_path.symlink_metadata()?)? {
+                bail!("Extension cleanup list changed during the operation");
+            }
             fs::remove_dir_all(&extension_path)
                 .wrap_err_with(|| format!("Failed to remove {}", extension_path.display()))?;
             print_info(t!("Removed obsolete extension directory: {path}", path = path));
@@ -788,6 +799,10 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
         .into());
     }
 
+    // Some launchers (e.g. Snap) select the app by argv[0]. Check the
+    // resolved target throughout, but execute via the original alias.
+    let launcher = studio_core::input::SelectedFile::program(&bin.canonicalize()?)?;
+    launcher.check(&bin)?;
     // VSCode has an update command only since version 1.86 ("January 2024" update); disable the update for prior versions
     //
     // The output of `code --version` has two possible formats:
@@ -798,9 +813,20 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
     //    The bin-name can also be `code` on `code-insiders`.
     // This should apply to VSCodium as well.
 
-    let version_output = ctx.execute(&bin).always().arg("--version").output_checked_utf8()?;
+    let ExecutorOutput::Wet(output) = ctx
+        .execute(&bin)
+        .always()
+        .arg("--version")
+        .bounded_output(std::time::Duration::from_secs(60))?
+    else {
+        bail!("Missing version probe for {name}");
+    };
+    if !output.status.success() {
+        return Err(TopgradeError::ProcessFailed(format!("{bin_name} --version"), output.status).into());
+    }
+    let version_output = Utf8Output::try_from(output)?;
 
-    debug!(version_output.stdout);
+    debug!("{}", studio_core::diagnostics::text(&version_output.stdout));
 
     let line = version_output.stdout.lines().next().ok_or_else(|| {
         eyre!(output_changed_message!(
@@ -809,37 +835,26 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
         ))
     })?;
 
-    let version_string = if line.starts_with(bin_name) || line.starts_with("code") {
-        // Case 2
-        let mut it = line.split_whitespace();
-        match (it.next(), it.next()) {
-            (None, None) => {
-                return Err(eyre!(output_changed_message!(
-                    &format!("{bin_name} --version"),
-                    "No output"
-                )));
-            }
-            (Some(prefix), None) => {
-                return Err(eyre!(output_changed_message!(
-                    &format!("{bin_name} --version"),
-                    format!("No version after '{prefix}'")
-                )));
-            }
-            (Some(_prefix), Some(version)) => version,
-            (None, Some(_)) => unreachable!(),
-        }
-    } else {
-        // Case 1
-        // The whole line should be the version
-        // Insiders versions have "-insider" suffix which we can simply ignore.
-        line.trim_end_matches("-insider")
+    let mut fields = line.split_whitespace();
+    let version_string = match fields.next() {
+        Some(prefix) if prefix == bin_name || prefix == "code" => fields.next().ok_or_else(|| {
+            eyre!(output_changed_message!(
+                &format!("{bin_name} --version"),
+                format!("No version after '{prefix}'")
+            ))
+        })?,
+        _ => line,
     };
-
-    // Strip leading zeroes because `semver` does not allow them, but VSCodium uses them sometimes.
-    //  This is not the case for VSCode, but just in case, and it can't really cause any issues.
+    // VSCodium can pad numeric fields. Keep a single zero, but do not
+    // turn an empty field into a valid version.
     let version_string = version_string
+        .strip_suffix("-insider")
+        .unwrap_or(version_string)
         .split('.')
-        .map(|s| if s == "0" { "0" } else { s.trim_start_matches('0') })
+        .map(|s| match s.trim_start_matches('0') {
+            "" if !s.is_empty() => "0",
+            number => number,
+        })
         .join(".");
 
     let version = Version::parse(&version_string)
@@ -859,39 +874,36 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
 
     print_separator(variant.display_name());
 
-    let mut command = ctx.execute(bin);
+    let profile = ctx.config().vscode_profile().filter(|_| variant.supports_profiles());
+    if profile.is_some_and(|name| {
+        name.trim().is_empty() || name.trim_start().starts_with('-') || name.chars().any(char::is_control)
+    }) {
+        return Err(crate::error::NoAutomaticRetry("Invalid editor profile name".into()).into());
+    }
+    let mut command = ctx.execute(&bin);
     command
-        .args_if_some(
-            // If the variant supports profiles and we have configured use of a profile
-            if variant.supports_profiles() {
-                ctx.config().vscode_profile()
-            } else {
-                None
-            },
-            // Add the profile argument
-            |profile| ["--profile", profile],
-        )
+        .args_if_some(profile, |profile| ["--profile", profile])
         .arg("--update-extensions");
-    #[cfg(target_os = "macos")]
-    if matches!(variant, VSCodeVariant::Cursor) {
-        cursor_update::run(
-            &mut command,
-            std::time::Duration::from_secs(360),
-            ctx.config().verbose(),
-        )
-        .inspect_err(|error| eprintln!("Cursor extensions: {error:#}"))?;
+    let timeout = if matches!(variant, VSCodeVariant::Cursor) {
+        std::time::Duration::from_secs(360)
     } else {
-        command.status_checked()?;
-    }
-    #[cfg(windows)]
-    if matches!(variant, VSCodeVariant::Cursor) {
-        cursor_output::run(&mut command, ctx.config().verbose())?;
-    } else {
-        command.status_checked()?;
-    }
-    #[cfg(not(any(target_os = "macos", windows)))]
-    command.status_checked()?;
+        std::time::Duration::MAX
+    };
+    crate::error::run_package_batch(
+        || {
+            launcher.check(&bin)?;
+            editor_update::run(&mut command, name, timeout, ctx.config().verbose())
+                .inspect_err(|error| eprintln!("{name} extensions: {error:#}"))
+        },
+        || {
+            launcher.check(&bin)?;
+            finish_editor_update(&variant, ctx)
+        },
+    )
+}
 
+fn finish_editor_update(variant: &VSCodeVariant, ctx: &ExecutionContext) -> Result<()> {
+    let name = variant.name();
     if !ctx.config().vscode_cleanup_obsolete_extensions() {
         return Ok(());
     }
@@ -912,7 +924,7 @@ fn run_vscode_compatible(variant: VSCodeVariant, ctx: &ExecutionContext) -> Resu
         &variant.extensions_root(HOME_DIR.as_path(), configured_root.as_deref()),
         dry_run,
     )
-    .wrap_err(format!("Failed to clean obsolete {name} extensions"))?;
+    .wrap_err_with(|| format!("Failed to clean obsolete {name} extensions"))?;
 
     Ok(())
 }
@@ -1151,6 +1163,51 @@ mod vscode_tests {
     }
 
     #[test]
+    fn ambiguous_or_redirected_obsolete_list_cannot_authorize_removal() {
+        let temp = tempdir().unwrap();
+        let root = temp.path().join("extensions");
+        let target = root.join("old");
+        fs::create_dir_all(&target).unwrap();
+        let file = root.join(".obsolete");
+        fs::write(&file, r#"{"old":false,"\u006fld":true}"#).unwrap();
+        assert!(cleanup_obsolete_extensions(&root, false).is_err());
+        assert!(target.is_dir());
+        fs::write(&file, r#"{"old":true,"OLD":false}"#).unwrap();
+        assert!(cleanup_obsolete_extensions(&root, false).is_err());
+        assert!(target.is_dir());
+        fs::File::create(&file).unwrap().set_len(16 * 1024 * 1024 + 1).unwrap();
+        assert!(cleanup_obsolete_extensions(&root, false).is_err());
+        assert!(target.is_dir());
+        for unsafe_name in [
+            "../outside",
+            "old/",
+            "old.",
+            "old ",
+            "dir\\old",
+            "old:stream",
+            "con",
+            "LPT².log",
+            "extension?",
+        ] {
+            assert!(!is_safe_obsolete_extension_name(unsafe_name));
+        }
+        #[cfg(unix)]
+        {
+            fs::remove_file(&file).unwrap();
+            let away = temp.path().join("away");
+            fs::write(&away, r#"{"old":true}"#).unwrap();
+            std::os::unix::fs::symlink(&away, &file).unwrap();
+            assert!(cleanup_obsolete_extensions(&root, false).is_err());
+            fs::remove_file(&file).unwrap();
+            fs::write(&file, r#"{"old":true}"#).unwrap();
+            let alias = temp.path().join("alias");
+            std::os::unix::fs::symlink(&root, &alias).unwrap();
+            assert!(cleanup_obsolete_extensions(&alias, false).is_err());
+            assert!(target.is_dir());
+        }
+    }
+
+    #[test]
     fn malformed_obsolete_file_does_not_delete_anything() {
         let temp = tempdir().unwrap();
         let root = temp.path().join("extensions");
@@ -1270,7 +1327,7 @@ pub fn run_conda_update(ctx: &ExecutionContext) -> Result<()> {
         .always()
         .args(["config", "--show", "auto_activate"])
         .output_checked_utf8()?;
-    debug!("Conda output: {}", output.stdout);
+    debug!("Conda output: {}", studio_core::diagnostics::text(&output.stdout));
     if output.stdout.contains("False") {
         return Err(SkipStep("auto_activate is set to False".to_string()).into());
     }
@@ -1536,13 +1593,11 @@ pub fn run_tldr(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("tldr");
 
-    #[cfg(target_os = "macos")]
-    if !ctx.run_type().dry() {
-        let cache = env::var_os("XDG_CACHE_HOME")
-            .map(PathBuf::from)
-            .filter(|path| path.is_absolute())
-            .unwrap_or_else(|| HOME_DIR.join("Library/Caches"));
-        return crate::studio::tldr::update(&XDG_DIRS.config_dir(), &cache, || Ok(ctx.execute(&tldr)));
+    #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+    if !ctx.run_type().dry()
+        && let Some((config, cache)) = crate::tldr::roots()
+    {
+        return crate::tldr::update(&config, &cache, || Ok(ctx.execute(&tldr)));
     }
     ctx.execute(tldr).arg("--update").status_checked()
 }
@@ -1675,15 +1730,33 @@ fn windows_shell_isolates_pwsh_runtime_without_losing_custom_modules() -> Result
 pub fn run_custom_command(name: &str, command: &str, ctx: &ExecutionContext) -> Result<()> {
     print_separator(name);
 
+    if !ctx.config().krita_updates() && crate::krita_policy::managed_command(command) {
+        return Err(SkipStep(crate::krita_policy::FROZEN.to_owned()).into());
+    }
+
     if command == "@studio:gcloud_verified" {
         return run_gcloud_components_update(ctx);
     }
+    #[cfg(target_os = "macos")]
+    // Older managed profiles called the pre-freeze helper directly. Only recognize
+    // the shipped binding here, leaving arbitrary shell commands to the user.
+    if matches!(
+        command.trim(),
+        "@studio:mas_verified" | "$HOME/.local/bin/topgrade-mas-verified"
+    ) {
+        return crate::studio::run_verified_mas(ctx.run_type(), ctx.config().krita_updates());
+    }
+    if command == "@studio:helm" {
+        return run_verified_helm(ctx.run_type());
+    }
     if let Some(id) = command.strip_prefix("@studio:") {
         #[cfg(target_os = "macos")]
-        return crate::studio::run_native_profile(id, ctx.run_type());
-        #[cfg(windows)]
-        return crate::steps::os::windows::profile::automation::run(ctx, id);
-        #[cfg(not(any(windows, target_os = "macos")))]
+        if !crate::maintenance::profile::supported(id) {
+            return crate::studio::run_native_profile(id, ctx.run_type(), ctx.config().skip_tool_updates());
+        }
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        return crate::maintenance::profile::run(ctx, id);
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
         bail!("Studio native task {id} is unavailable on this platform");
     }
 
@@ -2039,15 +2112,22 @@ pub fn run_crowdsec_hub_upgrade(ctx: &ExecutionContext) -> Result<()> {
     sudo.execute(ctx, &cscli)?.args(["hub", "upgrade"]).status_checked()
 }
 
+fn github_supports(ctx: &ExecutionContext, gh: &Path, args: &[&str]) -> Result<bool> {
+    let ExecutorOutput::Wet(output) = ctx
+        .execute(gh)
+        .always()
+        .args(args)
+        .bounded_output(std::time::Duration::from_secs(60))?
+    else {
+        unreachable!("explicit read-only probe")
+    };
+    Ok(output.status.success() && crate::command::Utf8Output::try_from(output).is_ok())
+}
+
 pub fn run_ghcli_extensions_upgrade(ctx: &ExecutionContext) -> Result<()> {
     let gh = require("gh")?;
-    let result = ctx
-        .execute(&gh)
-        .always()
-        .args(["extensions", "list"])
-        .output_checked_utf8();
-    if result.is_err() {
-        debug!("GH result {:?}", result);
+    if !github_supports(ctx, &gh, &["extensions", "list"])? {
+        debug!("GitHub CLI extension command probe failed");
         return Err(SkipStep(t!("GH failed").to_string()).into());
     }
 
@@ -2065,21 +2145,27 @@ pub fn run_ghcli_skills_upgrade(ctx: &ExecutionContext) -> Result<()> {
         #[cfg(target_os = "macos")]
         {
             print_separator("GitHub CLI Skills");
-            return crate::studio::run_native_profile("github_cli_skills", ctx.run_type());
+            return crate::studio::run_native_profile(
+                "github_cli_skills",
+                ctx.run_type(),
+                ctx.config().skip_tool_updates(),
+            );
         }
-        #[cfg(not(target_os = "macos"))]
-        bail!("skills_native is available only on macOS");
+        #[cfg(any(windows, target_os = "linux"))]
+        {
+            print_separator("GitHub CLI Skills");
+            return github_batch(ctx.run_type(), &require("gh")?, true).wrap_err(crate::error::NoAutomaticRetry(
+                "GitHub CLI skills verification stopped".into(),
+            ));
+        }
+        #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
+        bail!("Native GitHub CLI skill verification is unavailable on this platform");
     }
     let gh = require("gh")?;
 
     // `gh skill` only exists in recent versions of the GitHub CLI.
-    let result = ctx
-        .execute(&gh)
-        .always()
-        .args(["skill", "--help"])
-        .output_checked_utf8();
-    if result.is_err() {
-        debug!("GH skill result {:?}", result);
+    if !github_supports(ctx, &gh, &["skill", "--help"])? {
+        debug!("GitHub CLI skill command probe failed");
         return Err(SkipStep("GitHub CLI has no skill command".to_string()).into());
     }
 
@@ -2097,26 +2183,25 @@ fn update_github_cli_skills(run_type: RunType, gh: &Path, updater: Option<&Path>
             .status_checked();
     }
 
+    github_batch(run_type, gh, false).wrap_err(crate::error::NoAutomaticRetry(
+        "GitHub CLI skills update stopped".into(),
+    ))
+}
+
+pub(crate) const SKILL_OUTPUT_LIMIT: u64 = 16 * 1024 * 1024;
+
+fn github_batch(run_type: RunType, gh: &Path, strict: bool) -> Result<()> {
     if run_type.dry() {
         return run_type.execute(gh).args(["skill", "update", "--all"]).status_checked();
     }
 
-    // JSON describes GitHub tracking, not ownership by another installer. Do not
-    // infer a repository or inject metadata into copies managed by another tool.
-    let ExecutorOutput::Wet(inventory) = run_type
-        .execute(gh)
-        .args(["skill", "list", "--json", "skillName,sourceURL,pinned"])
-        .output()?
-    else {
-        return Ok(());
-    };
-    std::io::stderr().lock().write_all(&inventory.stderr)?;
-    if !inventory.status.success() {
-        std::io::stdout().lock().write_all(&inventory.stdout)?;
-        return Err(github_cli_skills_process_error(&inventory, "gh skill list"));
+    let (skills, inventory_warnings) = github_inventory(run_type, gh, strict)?;
+    if strict {
+        verify_github_cli_skills_coverage(0, inventory_warnings)?;
+        if skills.iter().any(|skill| skill.source_url.trim().is_empty()) {
+            bail!("Untracked GitHub skill installation");
+        }
     }
-    let skills: Vec<GithubCliSkillTracking> = serde_json::from_slice(&inventory.stdout)
-        .wrap_err("Could not verify GitHub CLI skill tracking from JSON; no skills were updated")?;
     let (untracked, tracked) = skills
         .iter()
         .filter(|skill| !skill.pinned)
@@ -2133,47 +2218,102 @@ fn update_github_cli_skills(run_type: RunType, gh: &Path, updater: Option<&Path>
     {
         println!("Unverified skill: {}", skill.name.escape_debug());
     }
-    let inventory_warnings = github_cli_skills_warning_count(&inventory.stderr);
     if tracked == 0 {
         verify_github_cli_skills_coverage(untracked, inventory_warnings)?;
         println!("No unpinned GitHub-tracked skills to update.");
         return Ok(());
     }
 
-    let ExecutorOutput::Wet(output) = run_type.execute(gh).args(["skill", "update", "--all"]).output()? else {
-        return Ok(());
+    crate::ctrlc::check()?;
+    let ExecutorOutput::Wet(output) = run_type.execute(gh).args(["skill", "update", "--all"]).limited_output(
+        std::time::Duration::MAX,
+        SKILL_OUTPUT_LIMIT,
+        None,
+    )?
+    else {
+        unreachable!()
     };
-    std::io::stdout().lock().write_all(&output.stdout)?;
-    std::io::stderr().lock().write_all(&output.stderr)?;
-    verify_github_cli_skills_output(&output, untracked, inventory_warnings)
+    crate::command::display_output(&output)?;
+    crate::ctrlc::check()?;
+    verify_github_cli_skills_output(&output, untracked, inventory_warnings)?;
+    if strict {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        crate::maintenance::skills::github_confirmed(
+            &String::from_utf8_lossy(&output.stdout),
+            &String::from_utf8_lossy(&output.stderr),
+            |name| skills.iter().any(|row| !row.pinned && row.name == name),
+        )?;
+        let (after, warnings) = github_inventory(run_type, gh, true)?;
+        verify_github_cli_skills_coverage(0, warnings)?;
+        if skills != after {
+            return Err(
+                PartialStep("GitHub skill tracking, paths or pin state changed during the update".into()).into(),
+            );
+        }
+    }
+    Ok(())
 }
 
-#[derive(Deserialize)]
-struct GithubCliSkillTracking {
+pub(crate) fn github_inventory(
+    run_type: RunType,
+    gh: &Path,
+    include_paths: bool,
+) -> Result<(Vec<GithubCliSkillTracking>, usize)> {
+    crate::ctrlc::check()?;
+    let fields = if include_paths {
+        "skillName,path,sourceURL,pinned"
+    } else {
+        "skillName,sourceURL,pinned"
+    };
+    // JSON describes GitHub tracking, not ownership by another installer. Do not
+    // infer a repository or inject metadata into copies managed by another tool.
+    let ExecutorOutput::Wet(inventory) = run_type
+        .execute(gh)
+        .args(["skill", "list", "--json", fields])
+        .limited_output(std::time::Duration::from_secs(600), SKILL_OUTPUT_LIMIT, None)?
+    else {
+        unreachable!("inventory only runs for a live maintenance command");
+    };
+    std::io::stderr().lock().write_all(&inventory.stderr)?;
+    if !inventory.status.success() {
+        std::io::stdout().lock().write_all(&inventory.stdout)?;
+        return Err(crate::command::output_error(&inventory, "gh skill list"));
+    }
+    let mut skills: Vec<GithubCliSkillTracking> = crate::strict_json::decode(&inventory.stdout)
+        .wrap_err("Could not verify GitHub CLI skill tracking from JSON")?;
+    if include_paths {
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        {
+            use crate::maintenance::skills::{discovery, repository};
+            discovery(
+                skills
+                    .iter()
+                    .map(|row| (row.name.as_str(), Path::new(row.path.as_deref().unwrap_or_default()))),
+            )?;
+            for row in &skills {
+                if !row.source_url.is_empty() {
+                    repository(&row.source_url)?;
+                }
+            }
+        }
+        skills.sort_unstable();
+    }
+    crate::ctrlc::check()?;
+    Ok((skills, github_cli_skills_warning_count(&inventory.stderr)))
+}
+
+#[derive(Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct GithubCliSkillTracking {
+    pub(crate) path: Option<String>,
     #[serde(rename = "skillName")]
-    name: String,
+    pub(crate) name: String,
     #[serde(rename = "sourceURL")]
-    source_url: String,
+    pub(crate) source_url: String,
     pinned: bool,
 }
 
-fn github_cli_skills_process_error(output: &std::process::Output, command: &str) -> color_eyre::eyre::Report {
-    TopgradeError::ProcessFailedWithOutput(
-        command.into(),
-        output.status,
-        format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
-    )
-    .into()
-}
-
 fn github_cli_skills_warning_count(output: &[u8]) -> usize {
-    static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI regex"));
-    let plain = ANSI.replace_all(output, &b""[..]);
-    String::from_utf8_lossy(&plain)
+    crate::command::diagnostic_lines(&String::from_utf8_lossy(output))
         .lines()
         .filter(|line| {
             let line = line.trim().to_ascii_lowercase();
@@ -2194,7 +2334,7 @@ fn verify_github_cli_skills_output(
     // A real process failure must remain a failure, even if it also printed
     // metadata warnings or an optimistic "up to date" message.
     if !output.status.success() {
-        return Err(github_cli_skills_process_error(output, "gh skill update --all"));
+        return Err(crate::command::output_error(output, "gh skill update --all"));
     }
     let warnings = inventory_warnings
         + github_cli_skills_warning_count(&output.stdout)
@@ -2356,17 +2496,24 @@ pub fn run_helm_repo_update(ctx: &ExecutionContext) -> Result<()> {
         if ctx.config().helm_repository_updater().is_some() {
             bail!("Choose repository_native or repository_updater, not both");
         }
-        #[cfg(target_os = "macos")]
-        {
-            print_separator("Helm");
-            return crate::studio::run_native_profile("helm", ctx.run_type());
-        }
-        #[cfg(not(target_os = "macos"))]
-        bail!("repository_native is available only on macOS");
+        print_separator("Helm");
+        return run_verified_helm(ctx.run_type());
     }
     let helm = require("helm")?;
     print_separator("Helm");
-    update_helm_repositories(ctx.run_type(), &helm, ctx.config().helm_repository_updater())
+    update_helm_repositories(ctx.run_type(), &helm, ctx.config().helm_repository_updater()).wrap_err(
+        crate::error::NoAutomaticRetry("Helm repository update may have made changes".into()),
+    )
+}
+
+fn run_verified_helm(run_type: RunType) -> Result<()> {
+    if run_type.dry() {
+        println!("Would verify Helm repository indexes");
+        return Ok(());
+    }
+    crate::helm::run().wrap_err(crate::error::NoAutomaticRetry(
+        "Helm repository verification stopped".into(),
+    ))
 }
 
 fn update_helm_repositories(run_type: RunType, helm: &Path, updater: Option<&Path>) -> Result<()> {
@@ -2382,19 +2529,17 @@ fn update_helm_repositories(run_type: RunType, helm: &Path, updater: Option<&Pat
     let output = run_type
         .execute(helm)
         .args(["repo", "update"])
-        .output_checked_with_utf8(|output| {
-            if output.status.success()
-                || output.stdout.contains("no repositories found")
-                || output.stderr.contains("no repositories found")
-            {
+        .output_checked_with(|output| {
+            if output.status.success() || crate::helm::empty(output, true) {
                 Ok(())
             } else {
                 Err(())
             }
         })?;
-    print!("{}", output.stdout);
-    eprint!("{}", output.stderr);
-    Ok(())
+    if crate::helm::empty(&output, true) {
+        return Ok(());
+    }
+    crate::helm::verify_update(&output)
 }
 
 #[cfg(all(test, unix))]
@@ -2659,7 +2804,10 @@ pub fn run_freshclam(ctx: &ExecutionContext) -> Result<()> {
     }
 
     // Since running without sudo failed (hopefully due to permission errors), try running with sudo.
-    debug!("`freshclam` (without sudo) resulted in error: {:?}", output);
+    debug!(
+        "`freshclam` (without sudo) resulted in error: {}",
+        crate::command::describe_output(&output)
+    );
     let sudo = ctx.require_sudo()?;
 
     match sudo.execute(ctx, freshclam)?.status_checked() {
@@ -2667,7 +2815,8 @@ pub fn run_freshclam(ctx: &ExecutionContext) -> Result<()> {
         Err(err) => {
             // Error! We add onto the error the output of running without sudo for more information.
             Err(err.wrap_err(format!(
-                "Running `freshclam` with sudo failed as well as running without sudo. Output without sudo: {output:?}"
+                "Running `freshclam` with sudo failed as well as running without sudo. Output without sudo: {}",
+                crate::command::describe_output(&output)
             )))
         }
     }
@@ -2878,7 +3027,11 @@ pub fn run_poetry(ctx: &ExecutionContext) -> Result<()> {
     } else {
         let (interp, interp_args) = get_interpreter(&poetry)
             .map_err(|e| SkipStep(format!("Could not find interpreter for {}: {}", poetry.display(), e)))?;
-        debug!("poetry interpreter: {:?}, args: {:?}", interp, interp_args);
+        debug!(
+            "poetry interpreter: {:?}, args: {:?}",
+            interp,
+            studio_core::diagnostics::arguments(&interp_args)
+        );
 
         let check_official_install_script = "import sys; from os import path; print('Y') if path.isfile(path.join(sys.prefix, 'poetry_env')) else print('N')";
 
@@ -2912,137 +3065,8 @@ pub fn run_poetry(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(&poetry).args(["self", "update"]).status_checked()
 }
 
-pub fn run_uv(ctx: &ExecutionContext) -> Result<()> {
-    let uv_exec = require("uv")?;
-    print_separator("uv");
-
-    // Run `uv self update` if the `uv` binary is built with the `self-update`
-    //    cargo feature enabled.
-    //
-    // To check if this feature is enabled or not, different version of `uv` need
-    // different approaches, we need to know the version first and handle them
-    // separately.
-    let uv_version_output = ctx.execute(&uv_exec).always().arg("--version").output_checked_utf8()?;
-    // Multiple possible output formats are possible according to uv source code
-    //
-    // https://github.com/astral-sh/uv/blob/6b7f60c1eaa840c2e933a0fb056ab46f99c991a5/crates/uv-cli/src/version.rs#L28-L42
-    //
-    // For example:
-    //  "uv 0.5.11 (c4d0caaee 2024-12-19)\n"
-    //  "uv 0.5.11+1 (xxxd0cee 2024-12-20)\n"
-    //  "uv 0.6.14\n"
-
-    let uv_version_output_stdout = uv_version_output.stdout;
-
-    let version_str = {
-        // Trim the starting "uv" and " " (whitespace)
-        let start_trimmed = uv_version_output_stdout
-            .trim_start_matches("uv")
-            .trim_start_matches(' ');
-        // Remove the trailing part " (c4d0caaee 2024-12-19)\n", if it's there
-        match start_trimmed.find(' ') {
-            None => start_trimmed.trim_end_matches('\n'), // Otherwise, just strip the newline
-            Some(i) => &start_trimmed[..i],
-        }
-
-        // After trimming, it should be a string in 2 possible formats, both can be handled by `Version::parse()`
-        //
-        // 1. "0.5.11"
-        // 2. "0.5.11+1"
-    };
-    let version =
-        Version::parse(version_str).wrap_err_with(|| output_changed_message!("uv --version", "Invalid version"))?;
-
-    if version < Version::new(0, 4, 25) {
-        // For uv before version 0.4.25 (exclusive), the `self` sub-command only
-        // exists under the `self-update` feature, we run `uv self --help` to check
-        // the feature gate.
-        let self_update_feature_enabled = ctx
-            .execute(&uv_exec)
-            .always()
-            .args(["self", "--help"])
-            .output_checked()
-            .is_ok();
-
-        if self_update_feature_enabled {
-            ctx.execute(&uv_exec).args(["self", "update"]).status_checked()?;
-        }
-    } else {
-        // After 0.4.25 (inclusive), running `uv self` succeeds regardless of the
-        // feature gate, so the above approach won't work.
-        //
-        // We run `uv self update` directly, and ignore an error if it outputs:
-        //
-        // "error: uv was installed through an external package manager" [various continuations]
-        //
-        // or:
-        //
-        // "
-        // error: Self-update is only available for uv binaries installed via the standalone installation scripts.
-        //
-        // If you installed uv with pip, brew, or another package manager, update uv with `pip install --upgrade`, `brew upgrade`, or similar.
-        // "
-        //
-        // These two error messages can both occur, in different situations.
-
-        const ERROR_MSGS: [&str; 2] = [
-            "uv was installed through an external package manager",
-            "Self-update is only available for uv binaries installed via the standalone installation scripts.",
-        ];
-
-        let output = ctx
-            .execute(&uv_exec)
-            .args(["self", "update"])
-            // `output()` captures the output so that users won't see it for now.
-            .output()?;
-        let output = match output {
-            ExecutorOutput::Wet(wet) => wet,
-            ExecutorOutput::Dry => return Err(DryRun().into()),
-        };
-        let stderr = std::str::from_utf8(&output.stderr)
-            .wrap_err_with(|| output_changed_message!("uv self update", "output should be UTF-8 encoded"))?;
-
-        if ERROR_MSGS.iter().any(|&n| stderr.contains(n)) {
-            // Feature `self-update` is disabled, nothing to do.
-        } else {
-            // Feature is enabled, flush the captured output so that users know we did the self-update.
-
-            std::io::stdout().write_all(&output.stdout)?;
-            std::io::stderr().write_all(&output.stderr)?;
-
-            // And, if self update failed, fail the step as well.
-            if !output.status.success() {
-                bail!("uv self update failed");
-            }
-        }
-    };
-
-    // Limit concurrent index requests on constrained connections. Respect explicit uv settings.
-    ctx.execute(&uv_exec)
-        .env_if(
-            std::env::var_os("UV_CONCURRENT_DOWNLOADS").is_none(),
-            "UV_CONCURRENT_DOWNLOADS",
-            "4",
-        )
-        .env_if(std::env::var_os("UV_HTTP_TIMEOUT").is_none(), "UV_HTTP_TIMEOUT", "60")
-        .args(["tool", "upgrade", "--all"])
-        .status_checked()?;
-
-    // Update uv-managed Python installations from uv>=0.10.0
-    if version >= Version::new(0, 10, 0) {
-        ctx.execute(&uv_exec).args(["python", "upgrade"]).status_checked()?;
-    }
-
-    if ctx.config().cleanup() {
-        // Prune cache
-        ctx.execute(&uv_exec)
-            .args(["cache", "prune"])
-            .arg_if(ctx.config().uv_cache_force(), "--force")
-            .status_checked()?;
-    }
-
-    Ok(())
-}
+mod uv;
+pub use uv::run_uv;
 
 /// Involve `zvm upgrade` to update ZVM
 pub fn run_zvm(ctx: &ExecutionContext) -> Result<()> {
@@ -3098,6 +3122,7 @@ pub fn run_bun(ctx: &ExecutionContext) -> Result<()> {
     if !ctx.run_type().dry() {
         let after = revision()?;
         verify_bun_channel(&before, &after)?;
+        crate::summary::verified("Bun", &before, &after);
         println!("Bun: {after}");
     }
     Ok(())
@@ -3250,8 +3275,9 @@ fn run_jetbrains_ide_generic<const IS_JETBRAINS: bool>(ctx: &ExecutionContext, b
             .ok_or_eyre("Failed to get status code; was killed with signal")?;
         if status_code != 1 {
             bail!(
-                "Expected status code 1 ('Only one instance of <IDE> can be run at a time.'), but found status code {}. Output: {output:?}",
-                status_code
+                "Expected status code 1 ('Only one instance of <IDE> can be run at a time.'), but found status code {}. Output: {}",
+                status_code,
+                crate::command::describe_output(&output)
             );
         }
         // Don't crash, but don't be silent either
@@ -3259,7 +3285,10 @@ fn run_jetbrains_ide_generic<const IS_JETBRAINS: bool>(ctx: &ExecutionContext, b
         Err(SkipStep(format!("{name} is already running, can't update it now.")).into())
     } else if !output.status.success() {
         // Unknown failure
-        Err(eyre!("Running `{bin:?} update` failed. Output: {output:?}"))
+        Err(eyre!(
+            "Running `{bin:?} update` failed. Output: {}",
+            crate::command::describe_output(&output)
+        ))
     } else {
         // Success. Output was already written above
         Ok(())
@@ -3399,6 +3428,28 @@ pub fn run_yazi(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(ya).args(["pkg", "upgrade"]).status_checked()
 }
 
+const INVENTORY_LIMIT: u64 = 16 * 1024 * 1024;
+
+/// An inspection cannot authorize a write with a partial or ambiguous document.
+/// Only the caller knows which non-zero statuses still describe a complete inventory.
+fn json_probe<T: serde::de::DeserializeOwned>(
+    command: &mut crate::executor::Executor,
+    name: &str,
+    codes: &[i32],
+) -> Result<T> {
+    let ExecutorOutput::Wet(output) =
+        command.limited_output(std::time::Duration::from_secs(60), INVENTORY_LIMIT, None)?
+    else {
+        return Err(crate::error::DryRun().into());
+    };
+    if !output.status.code().is_some_and(|code| codes.contains(&code)) {
+        bail!("{name} failed ({})", output.status);
+    }
+    crate::strict_json::decode(&output.stdout).map_err(|_| {
+        crate::error::NoAutomaticRetry(format!("{name} returned invalid, ambiguous or incomplete JSON")).into()
+    })
+}
+
 #[derive(Deserialize)]
 struct TypstInfo {
     build: TypstBuild,
@@ -3418,25 +3469,22 @@ struct TypstSettings {
 pub fn run_typst(ctx: &ExecutionContext) -> Result<()> {
     let typst = require("typst")?;
 
-    let raw_info = ctx
-        .execute(&typst)
-        .always()
-        .args(["info", "-f", "json"])
-        .output_checked_utf8()?
-        .stdout;
-    let info: TypstInfo = serde_json::from_str(&raw_info).wrap_err_with(|| {
-        output_changed_message!(
-            "typst info -f json",
-            "json output invalid or does not contain .build.settings.self-update"
-        )
-    })?;
+    let info: TypstInfo = json_probe(
+        ctx.execute(&typst).always().args(["info", "-f", "json"]),
+        "typst info -f json",
+        &[0],
+    )?;
     if !info.build.settings.self_update {
         return Err(SkipStep("This build of typst does not have self-update enabled".to_string()).into());
     }
 
     print_separator("Typst");
 
-    ctx.execute(typst).args(["update"]).status_checked()
+    crate::ctrlc::check()?;
+    ctx.execute(typst)
+        .args(["update"])
+        .status_checked()
+        .wrap_err(crate::error::NoAutomaticRetry("Typst update failed".into()))
 }
 
 pub fn run_claude_code(ctx: &ExecutionContext) -> Result<()> {
@@ -3456,15 +3504,6 @@ mod claude_marketplace;
 
 pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
     #[derive(Deserialize)]
-    #[serde(rename_all = "camelCase")]
-    struct ClaudePlugin {
-        id: String,
-        scope: String,
-        #[serde(default)]
-        project_path: Option<PathBuf>,
-    }
-
-    #[derive(Deserialize)]
     struct ClaudeMarketplace {
         name: String,
     }
@@ -3473,51 +3512,25 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("Claude Code Plugins");
 
-    let output = ctx
-        .execute(&claude)
-        .args(["plugin", "marketplace", "list", "--json"])
-        .output_checked_utf8()?;
-    let marketplaces: Vec<ClaudeMarketplace> = serde_json::from_str(&output.stdout).wrap_err_with(|| {
-        output_changed_message!(
-            "claude plugin marketplace list --json",
-            "json output is invalid or does not match expected structure"
-        )
-    })?;
-    let marketplaces: HashSet<String> = marketplaces.into_iter().map(|m| m.name).collect();
+    let entries: Vec<ClaudeMarketplace> = json_probe(
+        ctx.execute(&claude).args(["plugin", "marketplace", "list", "--json"]),
+        "claude plugin marketplace list --json",
+        &[0],
+    )?;
+    let mut marketplaces = HashSet::new();
+    for entry in entries {
+        if entry.name.trim().is_empty() || !marketplaces.insert(entry.name) {
+            return Err(crate::error::NoAutomaticRetry("Empty or duplicate Claude marketplace".into()).into());
+        }
+    }
     let directory_skipped = claude_marketplace::refresh(ctx, &claude, &marketplaces)?;
-
-    // The list was reported cut at 64 KiB when read from a pipe, so it goes through a file:
-    // https://github.com/topgrade-rs/topgrade/pull/2062#issuecomment-4703754240
-    let temp_dir = tempdir().context("Failed to create temp dir for `claude plugin list`")?;
-    let json_path = temp_dir.path().join("plugins.json");
-    let json_file = fs::File::create(&json_path).context("Failed to create temp file for `claude plugin list`")?;
-
-    ctx.execute(&claude)
-        .args(["plugin", "list", "--json"])
-        .stdout(json_file)
-        .output_checked()?;
-
-    let plugins: Vec<ClaudePlugin> = serde_json::from_reader(std::io::BufReader::new(
-        fs::File::open(&json_path).context("Failed to read `claude plugin list --json` output")?,
-    ))
-    .wrap_err_with(|| {
-        output_changed_message!(
-            "claude plugin list --json",
-            "json output is invalid or does not match expected structure"
-        )
-    })?;
+    let plugins = claude_marketplace::inventory(ctx, &claude, &marketplaces).wrap_err(
+        crate::error::NoAutomaticRetry("Invalid Claude plugin inventory after marketplace refresh".into()),
+    )?;
 
     let mut success = true;
     for plugin in &plugins {
-        // Plugin ids are `<name>@<marketplace>`. A plugin whose marketplace is not configured
-        // (e.g. one loaded straight from `~/.claude/skills/`, reported as `@skills-dir`) has
-        // nothing to pull from, so `claude plugin update` refuses it.
-        let marketplace = plugin.id.rsplit_once('@').map(|(_, marketplace)| marketplace);
-        if !marketplace.is_some_and(|m| marketplaces.contains(m)) {
-            debug!("Skipping plugin {}: no configured marketplace behind it", plugin.id);
-            continue;
-        }
-
+        crate::ctrlc::check()?;
         let mut cmd = ctx.execute(&claude);
         cmd.args(["plugin", "update", &plugin.id, "--scope", &plugin.scope]);
 
@@ -3556,10 +3569,34 @@ pub fn run_claude_code_plugins(ctx: &ExecutionContext) -> Result<()> {
     }
 }
 
+fn codex_is_app_bundle(path: &Path) -> bool {
+    path.components()
+        .any(|part| part.as_os_str() == OsStr::new("ChatGPT.app"))
+}
+
+#[cfg(test)]
+#[test]
+fn codex_desktop_bundle_is_not_a_standalone_installation() {
+    assert!(codex_is_app_bundle(Path::new(
+        "/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex"
+    )));
+    assert!(!codex_is_app_bundle(Path::new("/home/user/.local/bin/codex")));
+    assert!(!codex_is_app_bundle(Path::new(
+        "/home/user/.local/share/codex/bin/codex"
+    )));
+}
+
 pub fn run_codex(ctx: &ExecutionContext) -> Result<()> {
     let codex = require("codex")?;
 
-    // `codex` will only update if the standalone binary is installed under `~/.local/bin`.
+    // A launcher in ~/.local/bin may be a symlink into the independently
+    // updated ChatGPT desktop app. Its bundled CLI cannot self-update.
+    let resolved = fs::canonicalize(&codex).wrap_err("Resolve installed Codex launcher")?;
+    if codex_is_app_bundle(&resolved) {
+        return Err(SkipStep("Codex is bundled with ChatGPT; update the desktop app instead".into()).into());
+    }
+
+    // Standalone installations under ~/.local/bin can self-update.
     let local_bin = HOME_DIR.join(".local/bin");
     if !codex.starts_with(&local_bin) {
         return Err(SkipStep(format!(
@@ -3616,35 +3653,53 @@ pub fn run_cursor_agent(ctx: &ExecutionContext) -> Result<()> {
     ctx.execute(cursor_agent).arg("update").status_checked()
 }
 
+/// Prefer the lock the selected skills CLI will actually use. For a
+/// non-default state directory never write back to the default lock.
+pub(crate) fn skills_lock_path() -> PathBuf {
+    match std::env::var_os("XDG_STATE_HOME").filter(|dir| !dir.is_empty()) {
+        Some(state) => Path::new(&state).join("skills"),
+        None => crate::HOME_DIR.join(".agents"),
+    }
+    .join(".skill-lock.json")
+}
+
 pub fn run_skills(ctx: &ExecutionContext) -> Result<()> {
     if ctx.config().skills_native() {
         #[cfg(target_os = "macos")]
         {
             print_separator("Skills");
-            return crate::studio::run_native_profile("skills_unattended", ctx.run_type());
+            return crate::studio::run_native_profile(
+                "skills_unattended",
+                ctx.run_type(),
+                ctx.config().skip_tool_updates(),
+            );
         }
-        #[cfg(not(target_os = "macos"))]
-        bail!("Native Skills updates require macOS");
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        bail!("Native Skills updates are unavailable on this platform");
     }
-    // Can't use XDG_DIRS since its `state_dir()` falls back to `~/.local/state` instead
-    // of `~/.agents` and it'd also break on non-unix systems
-    let skill_lock = match env::var_os("XDG_STATE_HOME")
-        .as_deref()
-        .filter(|state| !state.is_empty())
+    let skill_lock = skills_lock_path();
+    if skill_lock
+        .symlink_metadata()
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
     {
-        Some(state) => Path::new(state).join("skills"),
-        None => HOME_DIR.join(".agents"),
-    }
-    .join(".skill-lock.json");
-
-    if !skill_lock.exists() {
         return Err(SkipStep(format!("No skill lock file found at {}", skill_lock.display())).into());
     }
 
-    // Prefer a locally installed `skills` binary over a package runner
+    let run = |command: &mut crate::executor::Executor| {
+        #[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+        return crate::maintenance::skills::update(ctx, command, &skill_lock, ctx.config().skills_native());
+        #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+        command.status_checked()
+    };
+
+    // Prefer a locally installed skills binary over a package runner.
     if let Some(skills) = which("skills")? {
         print_separator("Skills");
-        return ctx.execute(skills).args(["update", "--global"]).status_checked();
+        return run(ctx.execute(skills).args(["update", "--global"]));
+    }
+    #[cfg(any(windows, target_os = "linux"))]
+    if ctx.config().skills_native() {
+        return Err(SkipStep("Native skills verification requires a local skills executable".into()).into());
     }
 
     // Fall back to a package runner; only npx needs `--yes` to auto-confirm the download
@@ -3657,11 +3712,11 @@ pub fn run_skills(ctx: &ExecutionContext) -> Result<()> {
 
     let runner = require(runner)?;
     print_separator("Skills");
-    ctx.execute(runner)
+    run(ctx
+        .execute(runner)
         .arg_if(uses_yes_flag && ctx.config().yes(Step::Skills), "--yes")
         .args(runner_args)
-        .args(["skills", "update", "--global"])
-        .status_checked()
+        .args(["skills", "update", "--global"]))
 }
 
 pub fn run_opencode(ctx: &ExecutionContext) -> Result<()> {
@@ -3707,196 +3762,6 @@ pub fn run_opencode(ctx: &ExecutionContext) -> Result<()> {
     Ok(())
 }
 
-fn ollama_serve(ctx: &ExecutionContext, ollama: &Path) -> Result<ExecutorChild> {
-    ctx.execute(ollama)
-        .arg("serve")
-        .stdin(std::process::Stdio::null())
-        .spawn()
-        .context("Failed to start Ollama server")
-}
-
-struct OllamaServer(Option<ExecutorChild>);
-
-impl Drop for OllamaServer {
-    fn drop(&mut self) {
-        if let Some(ExecutorChild::Wet(mut child)) = self.0.take() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-
-// Accepts the `ollama list` table: a `NAME  ID  SIZE  MODIFIED` header, then one row per model.
-fn parse_ollama_list(output: &str) -> Result<Vec<String>> {
-    let mut lines = output.lines().filter(|line| !line.trim().is_empty());
-    let Some(header) = lines.next() else {
-        return Err(eyre!(output_changed_message!("ollama list", "empty output")));
-    };
-    if !header.split_whitespace().eq(["NAME", "ID", "SIZE", "MODIFIED"]) {
-        return Err(eyre!(output_changed_message!("ollama list", "unexpected table header")));
-    }
-    Ok(lines
-        .filter_map(|line| line.split_whitespace().next())
-        .map(str::to_string)
-        .collect())
-}
-
-// ollama maps any registry 404 to this message (images.go:1177, 1676-1678 at v0.40.2), so it
-// marks a name no registry can serve: a locally created model, or a tag deleted upstream.
-fn is_missing_model_error(stderr: &str) -> bool {
-    stderr.contains("pull model manifest: file does not exist")
-}
-
-enum PullRetry {
-    Succeeded,
-    MissingManifest,
-    Failed,
-}
-
-fn retry_outcome(success: bool, stderr: &str) -> PullRetry {
-    if success {
-        PullRetry::Succeeded
-    } else if is_missing_model_error(stderr) {
-        PullRetry::MissingManifest
-    } else {
-        PullRetry::Failed
-    }
-}
-
-pub fn run_ollama_pull(ctx: &ExecutionContext) -> Result<()> {
-    let ollama = require("ollama")?;
-
-    let mut server = OllamaServer(None);
-    let probe = ctx
-        .execute(&ollama)
-        .always()
-        .args(["list"])
-        .output_checked_with(|out| {
-            if out.status.success() || String::from_utf8_lossy(&out.stderr).contains("could not connect") {
-                Ok(())
-            } else {
-                Err(())
-            }
-        })?;
-    let probe_stderr = String::from_utf8_lossy(&probe.stderr);
-    let offline = probe_stderr.contains("could not connect");
-    if offline && ctx.run_type().dry() {
-        return Err(SkipStep("Ollama server not running".to_string()).into());
-    }
-    let models = if offline {
-        print_separator("Ollama");
-        debug!("Ollama server not running, starting temporary server");
-        server.0 = Some(ollama_serve(ctx, &ollama)?);
-        // wait max 2 seconds for server to start
-        for _ in 0..10 {
-            std::thread::sleep(std::time::Duration::from_millis(200));
-            if ctx.execute(&ollama).args(["list"]).output_checked().is_ok() {
-                break;
-            }
-        }
-        let list = ctx.execute(&ollama).always().args(["list"]).output_checked_utf8()?;
-        let models = parse_ollama_list(&list.stdout)?;
-        if models.is_empty() {
-            return Ok(());
-        }
-        models
-    } else {
-        let models = parse_ollama_list(&String::from_utf8_lossy(&probe.stdout))?;
-        if models.is_empty() {
-            return Err(SkipStep("No Ollama models to pull".to_string()).into());
-        }
-        print_separator("Ollama");
-        models
-    };
-
-    let mut pull_result = Ok(());
-    for model in &models {
-        let Err(e) = ctx.execute(&ollama).args(["pull", model]).status_checked() else {
-            continue;
-        };
-        // A cancelled pull must not run again; the runner turns the error into the interrupt prompt.
-        if crate::ctrlc::interrupted() {
-            pull_result = Err(e);
-            break;
-        }
-        // A failed pull may name a model no registry has; ask once more with the output captured
-        // so every other failure keeps the error the pull already streamed.
-        let captured = ctx.execute(&ollama).args(["pull", model]).output()?;
-        let ExecutorOutput::Wet(out) = captured else {
-            continue;
-        };
-        match retry_outcome(out.status.success(), &String::from_utf8_lossy(&out.stderr)) {
-            PullRetry::Succeeded => debug!("Ollama pull for {model:?} succeeded on retry"),
-            PullRetry::MissingManifest => {
-                warn!("Ollama model {model:?} is not in the registry, skipping pull");
-            }
-            PullRetry::Failed => {
-                pull_result = Err(e);
-                break;
-            }
-        }
-    }
-
-    pull_result
-}
-
-#[cfg(test)]
-mod ollama_tests {
-    use super::{PullRetry, is_missing_model_error, parse_ollama_list, retry_outcome};
-
-    #[test]
-    fn parses_model_names_from_list_output() {
-        let output = "NAME                                     ID              SIZE      MODIFIED\nllama3.2:1b                              baf6a787fdff    1.3 GB    2 days ago\nhf.co/ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0   58e22d0532d4    2.2 GB    3 days ago\nmylocal:latest                           58bab3232685    270 MB    5 minutes ago\n";
-
-        assert_eq!(
-            parse_ollama_list(output).unwrap(),
-            vec![
-                "llama3.2:1b",
-                "hf.co/ggml-org/Qwen3-ASR-1.7B-GGUF:Q8_0",
-                "mylocal:latest"
-            ]
-        );
-    }
-
-    #[test]
-    fn list_parsing_requires_the_header() {
-        assert!(parse_ollama_list("").is_err());
-        assert!(parse_ollama_list("\n").is_err());
-        assert!(
-            parse_ollama_list("NAME    ID    SIZE    MODIFIED\n")
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn list_parsing_rejects_an_unexpected_header() {
-        assert!(parse_ollama_list("NAME    ID    UPDATED\nmylocal:latest  58bab3232685  now\n").is_err());
-    }
-
-    #[test]
-    fn recognizes_the_registry_missing_manifest_error() {
-        let stderr = "\u{1b}[?2026h\u{1b}[?25l\u{1b}[1Gpulling manifest \u{1b}[K\nError: pull model manifest: file does not exist\n";
-
-        assert!(is_missing_model_error(stderr));
-        assert!(!is_missing_model_error("Error: connection refused"));
-        assert!(!is_missing_model_error(""));
-    }
-
-    #[test]
-    fn classifies_a_retried_pull() {
-        let missing =
-            "\u{1b}[?25l\u{1b}[1Gpulling manifest \u{1b}[K\nError: pull model manifest: file does not exist\n";
-
-        assert!(matches!(retry_outcome(true, ""), PullRetry::Succeeded));
-        assert!(matches!(retry_outcome(false, missing), PullRetry::MissingManifest));
-        assert!(matches!(
-            retry_outcome(false, "Error: connection refused"),
-            PullRetry::Failed
-        ));
-    }
-}
-
 #[derive(Deserialize)]
 struct MiseDoctor {
     // Added in mise 2025.7.2
@@ -3907,26 +3772,30 @@ struct MiseDoctor {
 /// ships a `mise-self-update-instructions.toml`), in which case it still shows up in `mise --help`
 /// but fails when run. `mise doctor` reports whether self-update is actually available.
 fn mise_supports_self_update(ctx: &ExecutionContext, mise: &Path) -> Result<bool> {
-    // `mise doctor` exits with 1 when it finds problems, so don't check the exit code.
-    let output = ctx
-        .execute(mise)
-        .always()
-        .args(["doctor", "--json"])
-        .output_checked_with_utf8(|_| Ok(()))?;
-    let doctor: MiseDoctor = serde_json::from_str(&output.stdout)
-        .wrap_err_with(|| output_changed_message!("mise doctor --json", "json output invalid"))?;
+    // mise doctor can exit with 1 while providing a complete report of problems.
+    let doctor: MiseDoctor = json_probe(
+        ctx.execute(mise).always().args(["doctor", "--json"]),
+        "mise doctor --json",
+        &[0, 1],
+    )?;
     if let Some(available) = doctor.self_update_available {
         return Ok(available);
     }
 
     // Older versions don't report it, but omit the subcommand when built without self-update.
-    Ok(ctx
+    let output = ctx
         .execute(mise)
         .always()
         .arg("--help")
-        .output_checked_utf8()?
+        .bounded_output(std::time::Duration::from_secs(30))?
+        .unwrap_wet();
+    if !output.status.success() {
+        bail!("mise --help failed ({})", output.status);
+    }
+    Ok(Utf8Output::try_from(output)?
         .stdout
-        .contains("self-update"))
+        .lines()
+        .any(|line| line.split_whitespace().next() == Some("self-update")))
 }
 
 pub fn run_mise(ctx: &ExecutionContext) -> Result<()> {
@@ -3934,24 +3803,30 @@ pub fn run_mise(ctx: &ExecutionContext) -> Result<()> {
 
     print_separator("mise");
 
-    ctx.execute(&mise).args(["plugins", "update"]).status_checked()?;
-
-    if is_installed_via_homebrew(&mise) {
-        debug!("Skipping `mise self-update`: mise is installed via Homebrew");
+    let self_update = if is_installed_via_homebrew(&mise) {
+        debug!("Mise is installed via Homebrew");
+        false
     } else {
-        // This used to run self-update and check for exit code 1 and the string 'cannot update' in stderr.
-        //  However, this caused issues with mise's y/n prompt (https://github.com/topgrade-rs/topgrade/issues/2307).
-        if mise_supports_self_update(ctx, &mise)? {
-            ctx.execute(&mise)
-                .args(["self-update"])
-                .arg_if(ctx.config().yes(Step::Mise), "--yes")
-                .status_checked()?;
-        } else {
-            debug!("Mise self-update not available");
-        }
+        mise_supports_self_update(ctx, &mise)?
+    };
+    // Replaying the whole step after an upgrade or environment failure
+    // would also repeat successful updates of every plugin.
+    update_mise(ctx, &mise, self_update).wrap_err(crate::error::NoAutomaticRetry("Mise update did not complete".into()))
+}
+
+fn update_mise(ctx: &ExecutionContext, mise: &Path, self_update: bool) -> Result<()> {
+    crate::ctrlc::check()?;
+    ctx.execute(mise).args(["plugins", "update"]).status_checked()?;
+    crate::ctrlc::check()?;
+    if self_update {
+        ctx.execute(mise)
+            .args(["self-update"])
+            .arg_if(ctx.config().yes(Step::Mise), "--yes")
+            .status_checked()?;
+        crate::ctrlc::check()?;
     }
 
-    ctx.execute(&mise)
+    ctx.execute(mise)
         .arg("upgrade")
         .arg_if(ctx.config().mise_interactive(), "--interactive")
         .arg_if(ctx.config().mise_bump(), "--bump")
@@ -3964,14 +3839,16 @@ pub fn run_mise(ctx: &ExecutionContext) -> Result<()> {
         })
         .status_checked()?;
 
+    crate::ctrlc::check()?;
     if ctx.config().cleanup() {
-        ctx.execute(&mise)
+        ctx.execute(mise)
             .arg("prune")
             .arg_if(ctx.config().yes(Step::Mise), "--yes")
             .status_checked()?;
     }
 
-    refresh_mise_env(ctx, &mise)
+    crate::ctrlc::check()?;
+    refresh_mise_env(ctx, mise)
 }
 
 /// Refresh the process environment after `mise upgrade` so later steps and binary
@@ -3983,14 +3860,19 @@ fn refresh_mise_env(ctx: &ExecutionContext, mise: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let output = ctx
-        .execute(mise)
-        .args(["env", "--json"])
-        .output_checked()
-        .wrap_err("failed to run `mise env --json`")?;
-    let raw = std::str::from_utf8(&output.stdout).wrap_err("`mise env --json` output was not UTF-8")?;
-    let vars: BTreeMap<String, String> = serde_json::from_str(raw).wrap_err("failed to parse mise environment JSON")?;
-
+    let vars: BTreeMap<String, String> =
+        json_probe(ctx.execute(mise).args(["env", "--json"]), "mise env --json", &[0])?;
+    // Validate the complete response before installing even the first variable.
+    #[cfg(windows)]
+    let mut names = HashSet::new();
+    for (name, value) in &vars {
+        crate::config::validate_environment_pair(name, value)?;
+        #[cfg(windows)]
+        if !names.insert(name.to_uppercase()) {
+            bail!("Duplicate Windows environment variable");
+        }
+    }
+    crate::ctrlc::check()?;
     for (key, value) in vars {
         // SAFETY: `set_var` is not thread-safe; this mirrors the existing `env::set_var`
         // calls in `main.rs` and `steps/zsh.rs`. Steps run sequentially, so the only

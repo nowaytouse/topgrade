@@ -78,7 +78,7 @@ fn parse(bytes: &[u8]) -> Result<Inventory> {
         bytes.len() as u64 <= studio_core::MAX_INPUT_BYTES,
         "WinGet export exceeds the inventory size limit"
     );
-    let export: Export = serde_json::from_slice(bytes.trim_prefix(b"\xef\xbb\xbf"))
+    let export: Export = studio_core::json::decode(bytes.trim_prefix(b"\xef\xbb\xbf"))
         .map_err(|_| anyhow::anyhow!("WinGet returned an invalid package export"))?;
     ensure!(
         export.schema == "https://aka.ms/winget-packages.schema.2.0.json",
@@ -159,60 +159,11 @@ mod native {
     use super::*;
     use crate::process::{Invocation, run_bounded};
     use anyhow::Context;
-    use std::{
-        fs::{self, OpenOptions},
-        io::{self, Read},
-        os::windows::fs::{MetadataExt, OpenOptionsExt},
-        path::Path,
-        sync::atomic::{AtomicU64, Ordering},
-        time::{Duration, SystemTime, UNIX_EPOCH},
-    };
-
-    const REPARSE_POINT: u32 = 0x400;
-    const OPEN_REPARSE_POINT: u32 = 0x00200000;
-    const SHARE_READ: u32 = 1;
-
-    fn read_export(path: &Path) -> Result<Vec<u8>> {
-        let file = OpenOptions::new()
-            .read(true)
-            .share_mode(SHARE_READ)
-            .custom_flags(OPEN_REPARSE_POINT)
-            .open(path)
-            .context("Open WinGet's temporary export")?;
-        let metadata = file.metadata()?;
-        ensure!(
-            metadata.is_file()
-                && metadata.file_attributes() & REPARSE_POINT == 0
-                && metadata.len() <= studio_core::MAX_INPUT_BYTES,
-            "WinGet export is not a bounded regular file"
-        );
-        let mut bytes = Vec::with_capacity(metadata.len() as usize);
-        file.take(studio_core::MAX_INPUT_BYTES + 1)
-            .read_to_end(&mut bytes)
-            .context("Read WinGet's temporary export")?;
-        ensure!(
-            bytes.len() as u64 == metadata.len(),
-            "WinGet export changed during the read"
-        );
-        Ok(bytes)
-    }
-
-    fn cleanup(directory: &Path, export: &Path) -> Result<()> {
-        let metadata = fs::symlink_metadata(directory)?;
-        ensure!(
-            metadata.is_dir() && metadata.file_attributes() & REPARSE_POINT == 0,
-            "WinGet temporary directory changed before cleanup"
-        );
-        match fs::remove_file(export) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Remove temporary WinGet export"),
-        }
-        fs::remove_dir(directory).context("Remove WinGet temporary directory")
-    }
+    use std::{sync::atomic::Ordering, time::Duration};
+    use studio_core::output::Workspace;
 
     pub(super) fn read(cancel: &Arc<AtomicBool>) -> Result<Inventory> {
-        static NEXT: AtomicU64 = AtomicU64::new(0);
+        const EXPORT: &str = "packages.json";
         ensure!(
             !cancel.load(Ordering::Acquire),
             "WinGet inventory was cancelled"
@@ -220,14 +171,9 @@ mod native {
         let program = crate::windows::winget_path()
             .context("Microsoft App Installer WinGet is unavailable")?;
         let local = crate::windows::local_app_data()?.canonicalize()?;
-        let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
-        let directory = local.join(format!(
-            "devenv-studio-winget-{}-{now}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        fs::create_dir(&directory).context("Create a private WinGet export directory")?;
-        let export = directory.join("packages.json");
+        let mut directory = Workspace::for_export(&local, "devenv-studio-winget-", EXPORT)
+            .context("Create a private WinGet export directory")?;
+        let export = directory.path().join(EXPORT);
         let result = (|| {
             let invocation = Invocation {
                 program,
@@ -244,6 +190,7 @@ mod native {
                 vscode_node: false,
                 npm_node: false,
             };
+            directory.verify()?;
             let output = run_bounded(&invocation, cancel, Duration::from_secs(60))
                 .context("Could not read the local WinGet inventory")?;
             ensure!(
@@ -256,18 +203,28 @@ mod native {
                 "WinGet could not export packages (exit 0x{:08X}). Check App Installer and configured sources in Terminal.",
                 output.code
             );
+            directory.verify()?;
             ensure!(
                 export.canonicalize()? == export,
                 "WinGet export path changed"
             );
-            let inventory = parse(&read_export(&export)?)?;
+            let inventory = parse(
+                &studio_core::input::read_regular(&export, studio_core::MAX_INPUT_BYTES)
+                    .context("Read bounded temporary WinGet export")?,
+            )?;
+            directory.verify()?;
             ensure!(
                 !cancel.load(Ordering::Acquire),
                 "WinGet inventory was cancelled"
             );
             Ok(inventory)
         })();
-        match (result, cleanup(&directory, &export)) {
+        match (
+            result,
+            directory
+                .cleanup()
+                .context("Clean up the temporary WinGet export"),
+        ) {
             (result, Ok(())) => result,
             (Ok(_), Err(error)) => Err(error),
             (Err(error), Err(cleanup)) => Err(error.context(format!("{cleanup:#}"))),

@@ -54,7 +54,7 @@ impl Studio {
         ))
     }
     pub(super) fn start_rust_redeploy(&mut self) {
-        if !cfg!(any(target_os = "macos", windows))
+        if !studio_deployment::environment::NATIVE_RUNTIMES
             || self.worker.is_some()
             || !self.backup.rust.confirmed
         {
@@ -84,7 +84,7 @@ impl Studio {
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    cfg!(any(target_os = "macos", windows)) && self.worker.is_none(),
+                    studio_deployment::environment::NATIVE_RUNTIMES && self.worker.is_none(),
                     egui::Button::new(tx(
                         "读取已安装 Rust 工具链",
                         "Read installed Rust toolchains",
@@ -201,7 +201,7 @@ impl Studio {
                 "在本机重部署 Rust 工具链",
                 "Redeploy Rust toolchain on this machine",
             ),
-            cfg!(any(target_os = "macos", windows))
+            studio_deployment::environment::NATIVE_RUNTIMES
                 && self.worker.is_none()
                 && self.backup.rust.confirmed
                 && validation.is_ok(),

@@ -81,9 +81,17 @@ pub fn self_update(ctx: &ExecutionContext) -> Result<()> {
 
                 #[cfg(windows)]
                 {
+                    // Windows waits for a new process instead of exec. Hand off
+                    // before spawning and never resume this run without its lock.
+                    ctx.maintenance_lock()?.release_for_restart()?;
                     #[expect(clippy::disallowed_methods)]
-                    let status = command.status()?;
-                    exit(status.code().expect("This cannot return None on Windows"));
+                    match command.status() {
+                        Ok(status) => exit(status.code().unwrap_or(1)),
+                        Err(error) => {
+                            eprintln!("Could not restart Topgrade: {error}");
+                            exit(1);
+                        }
+                    }
                 }
             }
         }

@@ -11,10 +11,22 @@ anyhow.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 studio-platform.workspace = true
+studio-deployment.workspace = true
 studio-core.workspace = true
 chrono = "0.4"
+toml = { version = "1.1.8", default-features = false, features = ["parse", "serde", "std"] }
+
+# Keep synthetic WinGet release and archive checks on every test host.
+[dev-dependencies]
+zip.workspace = true
+studio-core = { workspace = true, features = ["archive", "https"] }
+reqwest.workspace = true
+tokio = { version = "1.54.1", features = ["rt", "time"] }
 
 [target.'cfg(windows)'.dependencies]
+studio-core = { workspace = true, features = ["archive", "https"] }
+reqwest.workspace = true
+tokio = { version = "1.54.1", features = ["rt", "time"] }
 winreg = "0.56"
 windows = { version = "0.62.2", features = ["Foundation", "Management_Deployment", "Win32_System_WinRT"] }
 # Match the collection projection used by windows 0.62.2; upgrade both together.

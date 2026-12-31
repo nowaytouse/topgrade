@@ -1,16 +1,15 @@
 use std::{
     env,
     io::{self, Read},
-    net::{SocketAddr, TcpStream},
-    os::unix::{fs::MetadataExt, process::CommandExt as _},
-    path::{Path, PathBuf},
+    os::unix::process::CommandExt as _,
+    path::Path,
     process::{Command, ExitStatus, Stdio},
     sync::{OnceLock, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
+use color_eyre::eyre::{Context, ContextCompat, Result};
 use nix::{
     sys::signal::{Signal, killpg},
     unistd::Pid,
@@ -21,64 +20,8 @@ use crate::command::CommandExt as _;
 pub(super) const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
 pub(super) const UPDATE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 const MAX_OUTPUT: u64 = 8 * 1024 * 1024;
-const PROXY_KEYS: &[&str] = &[
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "all_proxy",
-];
-
-#[expect(
-    clippy::disallowed_methods,
-    reason = "dependency discovery must never start tool shims"
-)]
-pub(super) fn find_tool(name: &str) -> Result<Option<PathBuf>> {
-    let executable = match which_crate::which(name) {
-        Ok(path) => path,
-        Err(which_crate::Error::CannotFindBinaryPath) => return Ok(None),
-        Err(error) => return Err(error).wrap_err_with(|| format!("Cannot resolve dependency tool {name}")),
-    };
-    let target = executable.canonicalize()?;
-    let metadata = target.metadata()?;
-    ensure!(
-        executable.is_absolute() && metadata.is_file() && metadata.mode() & 0o111 != 0 && metadata.mode() & 0o022 == 0,
-        "Unsafe dependency tool: {name}"
-    );
-    // Use the invocation path so tools such as rustup keep their shim names.
-    Ok(Some(executable))
-}
-
-fn local_proxy(value: &str) -> Option<Vec<SocketAddr>> {
-    let authority = value.split_once("://").map_or(value, |(_, rest)| rest);
-    let authority = authority.split('/').next()?.rsplit('@').next()?;
-    let (host, port) = authority.rsplit_once(':')?;
-    let port = port.parse().ok()?;
-    match host.to_ascii_lowercase().as_str() {
-        "127.0.0.1" => Some(vec![SocketAddr::from(([127, 0, 0, 1], port))]),
-        "[::1]" => Some(vec![SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port))]),
-        "localhost" => Some(vec![
-            SocketAddr::from(([127, 0, 0, 1], port)),
-            SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
-        ]),
-        _ => None,
-    }
-}
-
-fn has_dead_loopback_proxy() -> bool {
-    PROXY_KEYS.iter().any(|key| {
-        env::var(key)
-            .ok()
-            .as_deref()
-            .and_then(local_proxy)
-            .is_some_and(|addresses| {
-                addresses
-                    .iter()
-                    .all(|address| TcpStream::connect_timeout(address, Duration::from_millis(200)).is_err())
-            })
-    })
-}
+pub(super) use crate::maintenance::dependencies::find_tool;
+use crate::studio::proxy::Route;
 
 #[expect(
     clippy::disallowed_methods,
@@ -93,24 +36,9 @@ pub(super) fn command(executable: &Path, root: &Path) -> Command {
         .env("HOMEBREW_NO_AUTO_UPDATE", "1")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_OPTIONAL_LOCKS", "0");
-    for key in [
-        "GIT_DIR",
-        "GIT_WORK_TREE",
-        "GIT_INDEX_FILE",
-        "GIT_COMMON_DIR",
-        "GIT_OBJECT_DIRECTORY",
-        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_PREFIX",
-    ] {
-        command.env_remove(key);
-    }
-    static DIRECT: OnceLock<bool> = OnceLock::new();
-    if *DIRECT.get_or_init(has_dead_loopback_proxy) {
-        for key in PROXY_KEYS {
-            command.env_remove(key);
-        }
-        command.env("PROXY_AUTO_FALLBACK", "direct");
-    }
+    crate::steps::git::scope_command(&mut command);
+    static ROUTE: OnceLock<Route> = OnceLock::new();
+    ROUTE.get_or_init(Route::rolling).apply(&mut command);
     command
 }
 
@@ -133,7 +61,7 @@ pub(super) fn pinact_auth(command: &mut Command, repo: &Path) -> Result<()> {
 pub(super) struct Output {
     pub(super) status: ExitStatus,
     pub(super) stdout: String,
-    stderr: String,
+    pub(super) stderr: String,
 }
 
 impl Output {
@@ -149,12 +77,8 @@ fn read_pipe(pipe: impl Read + Send + 'static) -> mpsc::Receiver<Result<String>>
     let (send, receive) = mpsc::sync_channel(1);
     thread::spawn(move || {
         let read = || -> Result<String> {
-            let mut bytes = Vec::new();
-            pipe.take(MAX_OUTPUT + 1).read_to_end(&mut bytes)?;
-            ensure!(
-                bytes.len() as u64 <= MAX_OUTPUT,
-                "Dependency command exceeded its output limit"
-            );
+            let bytes = studio_core::input::bounded(pipe, MAX_OUTPUT)
+                .wrap_err("Dependency command exceeded its output limit or its pipe failed")?;
             Ok(String::from_utf8_lossy(&bytes).into_owned())
         };
         let _ = send.send(read());
@@ -181,22 +105,25 @@ pub(super) fn capture(mut command: Command, timeout: Duration) -> Result<Output>
     let result = (|| {
         let stdout = read_pipe(child.stdout.take().context("Missing dependency command stdout")?);
         let stderr = read_pipe(child.stderr.take().context("Missing dependency command stderr")?);
-        let started = Instant::now();
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            ensure!(!crate::ctrlc::interrupted(), "Dependency command interrupted");
-            ensure!(started.elapsed() < timeout, CommandTimeout(timeout));
-            thread::sleep(Duration::from_millis(100));
+        use studio_core::process::{Wait, wait_child};
+        let status = match wait_child(
+            &mut child,
+            timeout,
+            Duration::from_millis(100),
+            crate::ctrlc::interrupted,
+        )? {
+            Wait::Exited(status) => status,
+            Wait::Interrupted { cancelled: true, .. } => color_eyre::eyre::bail!("Dependency command interrupted"),
+            Wait::Interrupted { .. } => return Err(CommandTimeout(timeout).into()),
         };
+        let deadline = Instant::now() + Duration::from_secs(2);
         Ok(Output {
             status,
             stdout: stdout
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .wrap_err("Dependency command stdout did not close")??,
             stderr: stderr
-                .recv_timeout(Duration::from_secs(2))
+                .recv_timeout(deadline.saturating_duration_since(Instant::now()))
                 .wrap_err("Dependency command stderr did not close")??,
         })
     })();
@@ -207,17 +134,4 @@ pub(super) fn capture(mut command: Command, timeout: Duration) -> Result<Output>
         wait?;
     }
     result
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_literal_loopback_proxy_addresses_are_probed() {
-        assert!(local_proxy("http://localhost:7890").is_some());
-        assert!(local_proxy("http://user:pass@[::1]:7890").is_some());
-        assert!(local_proxy("http://127.0.0.1.evil.example:7890").is_none());
-        assert!(local_proxy("https://example.com:7890").is_none());
-    }
 }

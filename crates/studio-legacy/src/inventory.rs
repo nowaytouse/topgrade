@@ -2,7 +2,6 @@
 use crate::utils::{CancellationToken, run_native_cmd_timeout};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::io::Read;
 use std::path::Path;
 
 const MAX_INVENTORY_BYTES: u64 = 1_048_576;
@@ -114,19 +113,16 @@ impl MacosInventory {
 
     pub fn load_file(path: &Path) -> anyhow::Result<Self> {
         crate::utils::reject_links(path)?;
-        if !std::fs::symlink_metadata(path)?.is_file() {
+        let metadata = std::fs::symlink_metadata(path)?;
+        if !metadata.is_file() {
             anyhow::bail!("Mac 清单不是普通文件：{}", path.display());
         }
-        let file = std::fs::File::open(path)?;
-        if !file.metadata()?.is_file() {
-            anyhow::bail!("Mac 清单句柄不是普通文件：{}", path.display());
-        }
-        let mut bytes = Vec::new();
-        file.take(MAX_INVENTORY_BYTES + 1).read_to_end(&mut bytes)?;
-        if bytes.len() as u64 > MAX_INVENTORY_BYTES {
+        if metadata.len() > MAX_INVENTORY_BYTES {
             anyhow::bail!("Mac 清单超过 1 MiB：{}", path.display());
         }
-        let inventory: Self = serde_json::from_slice(&bytes)?;
+        let bytes = studio_core::input::read_regular(path, MAX_INVENTORY_BYTES)?;
+        crate::utils::reject_links(path)?;
+        let inventory: Self = studio_core::json::decode(&bytes)?;
         inventory.validate()?;
         Ok(inventory)
     }
@@ -219,7 +215,12 @@ impl MacosInventory {
             &cancellation,
             &mut inventory.warnings,
         );
-        inventory.uv_tools = parse_uv_tool_list(&uv_output);
+        inventory.uv_tools = parse_uv_tool_list(&uv_output).unwrap_or_else(|_| {
+            inventory
+                .warnings
+                .push("Incomplete uv tool inventory".into());
+            Vec::new()
+        });
 
         inventory.vscode_extensions = optional_lines(
             "VS Code extensions",
@@ -358,7 +359,7 @@ fn parse_npm_globals(output: &str) -> anyhow::Result<Vec<String>> {
     if output.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let value: serde_json::Value = serde_json::from_str(output)?;
+    let value: serde_json::Value = studio_core::json::parse::<{ usize::MAX }>(output.as_bytes())?;
     let dependencies = value
         .get("dependencies")
         .and_then(serde_json::Value::as_object)
@@ -367,16 +368,12 @@ fn parse_npm_globals(output: &str) -> anyhow::Result<Vec<String>> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn parse_uv_tool_list(output: &str) -> Vec<String> {
-    output
-        .lines()
-        .filter(|line| !line.starts_with(char::is_whitespace) && !line.starts_with('-'))
-        .filter_map(|line| {
-            line.split_once(" v")
-                .map(|(name, _)| name.trim().to_string())
-        })
-        .filter(|name| !name.is_empty())
-        .collect()
+fn parse_uv_tool_list(output: &str) -> anyhow::Result<Vec<String>> {
+    // This compatibility adapter receives combined stdout and stderr.
+    if studio_core::uv::explicit_empty("", output) {
+        return Ok(Vec::new());
+    }
+    Ok(studio_core::uv::parse_tools(output)?.into_keys().collect())
 }
 
 #[cfg(test)]
@@ -405,9 +402,12 @@ mod tests {
             ["@openai/codex", "typescript"]
         );
         assert_eq!(
-            parse_uv_tool_list("kimi-cli v1.49.0\n- kimi\nosxphotos v0.76.1\n- osxphotos\n"),
+            parse_uv_tool_list("kimi-cli v1.49.0\n- kimi\nosxphotos v0.76.1\n- osxphotos\n")
+                .unwrap(),
             ["kimi-cli", "osxphotos"]
         );
+        assert!(parse_uv_tool_list("tool v1.0\ntool v2.0").is_err());
+        assert!(parse_uv_tool_list("No tools installed").unwrap().is_empty());
     }
 
     #[test]

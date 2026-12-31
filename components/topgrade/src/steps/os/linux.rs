@@ -1,20 +1,15 @@
-use std::io;
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 
-use color_eyre::eyre::{Result, WrapErr, eyre};
+use color_eyre::eyre::{Result, eyre};
 use ini::Ini;
 use rust_i18n::t;
-use semver::Version;
-use serde::Deserialize;
 use tracing::{debug, warn};
 
 use crate::command::CommandExt;
 use crate::config::NixHandler;
 use crate::error::{SkipStep, TopgradeError};
 use crate::execution_context::ExecutionContext;
-use crate::executor::ExecutorChild;
 use crate::step::Step;
 use crate::steps::generic::IS_WSL;
 use crate::steps::os::archlinux;
@@ -240,10 +235,10 @@ fn update_bedrock(ctx: &ExecutionContext) -> Result<()> {
     let brl = require("brl")?;
 
     let output = ctx.execute(&brl).always().arg("list").output_checked_utf8()?;
-    debug!("brl list: {:?} {:?}", output.stdout, output.stderr);
+    debug!("brl list: {output:?}");
 
     for distribution in output.stdout.trim().lines() {
-        debug!("Bedrock distribution {}", distribution);
+        debug!("Bedrock distribution {}", studio_core::diagnostics::text(distribution));
         match distribution {
             "arch" => archlinux::upgrade_arch_linux(ctx)?,
             "debian" | "ubuntu" | "linuxmint" => upgrade_debian(ctx)?,
@@ -599,11 +594,10 @@ pub fn run_deb_get(ctx: &ExecutionContext) -> Result<()> {
     base_cmd().arg("upgrade").args(upgrade_opt).status_checked()?;
 
     if ctx.config().cleanup() {
-        let output = ctx.execute(&deb_get).arg("clean").output_checked()?;
+        ctx.execute(&deb_get).arg("clean").output_checked()?;
         // Swallow the output, as it's very noisy and not useful.
         //  The output is automatically printed as part of `output_checked` when an error occurs.
         println!("{}", t!("<output from `deb-get clean` omitted>"));
-        debug!("`deb-get clean` output: {output:?}");
     }
 
     Ok(())
@@ -940,49 +934,30 @@ pub fn run_flatpak(ctx: &ExecutionContext) -> Result<()> {
 
     let cleanup = ctx.config().cleanup();
     let yes = ctx.config().yes(Step::Flatpak);
-    print_separator(t!("Flatpak User Packages"));
-
-    let mut update_args = vec!["update", "--user"];
-    if yes {
-        update_args.push("-y");
-    }
-    ctx.execute(&flatpak).args(&update_args).status_checked()?;
-
-    if cleanup {
-        let mut cleanup_args = vec!["uninstall", "--user", "--unused"];
-        if yes {
-            cleanup_args.push("-y");
+    for (scope, title) in [
+        ("--user", t!("Flatpak User Packages")),
+        ("--system", t!("Flatpak System Packages")),
+    ] {
+        if crate::ctrlc::interrupted() {
+            break;
         }
-        ctx.execute(&flatpak).args(&cleanup_args).status_checked()?;
-    }
-
-    print_separator(t!("Flatpak System Packages"));
-    if ctx.config().flatpak_use_sudo() || std::env::var("SSH_CLIENT").is_ok() {
-        let sudo = ctx.require_sudo()?;
-        let mut update_args = vec!["update", "--system"];
-        if yes {
-            update_args.push("-y");
-        }
-        sudo.execute(ctx, &flatpak)?.args(&update_args).status_checked()?;
-        if cleanup {
-            let mut cleanup_args = vec!["uninstall", "--system", "--unused"];
-            if yes {
-                cleanup_args.push("-y");
+        print_separator(title);
+        let elevate = scope == "--system" && (ctx.config().flatpak_use_sudo() || std::env::var("SSH_CLIENT").is_ok());
+        let run = |args: &[&str]| -> Result<()> {
+            // Runner reports an interrupted step as partial, without retrying it.
+            if crate::ctrlc::interrupted() {
+                return Ok(());
             }
-            sudo.execute(ctx, &flatpak)?.args(&cleanup_args).status_checked()?;
-        }
-    } else {
-        let mut update_args = vec!["update", "--system"];
-        if yes {
-            update_args.push("-y");
-        }
-        ctx.execute(&flatpak).args(&update_args).status_checked()?;
+            let mut command = if elevate {
+                ctx.require_sudo()?.execute(ctx, &flatpak)?
+            } else {
+                ctx.execute(&flatpak)
+            };
+            command.args(args).arg_if(yes, "-y").status_checked()
+        };
+        run(&["update", scope])?;
         if cleanup {
-            let mut cleanup_args = vec!["uninstall", "--system", "--unused"];
-            if yes {
-                cleanup_args.push("-y");
-            }
-            ctx.execute(flatpak).args(&cleanup_args).status_checked()?;
+            run(&["uninstall", scope, "--unused"])?;
         }
     }
 
@@ -1305,81 +1280,10 @@ pub fn run_protonplus_update(ctx: &ExecutionContext) -> Result<()> {
     cmd().args(["update", "all"]).status_checked()
 }
 
+mod zed;
+
 pub fn run_zed(ctx: &ExecutionContext) -> Result<()> {
-    let zed = require("zed")?;
-
-    if !zed.starts_with(HOME_DIR.join(".local/bin")) {
-        return Err(SkipStep("Not a standalone Zed installation".to_string()).into());
-    }
-
-    print_separator("Zed");
-
-    let output = ctx.execute(zed).always().arg("--version").output_checked_utf8()?.stdout;
-    let mut words = output.split_whitespace();
-    // Stable prints `Zed x.y.z <...>`, other channels print `Zed <channel> x.y.z <...>`
-    let (channel, version) = match (words.next(), words.next(), words.next()) {
-        (Some("Zed"), Some(channel @ ("preview" | "nightly" | "dev")), Some(version)) => (channel, version),
-        (Some("Zed"), Some(version), _) => ("stable", version),
-        _ => {
-            return Err(eyre!(output_changed_message!(
-                "zed --version",
-                "Should be in 'Zed [channel] x.y.z <...>' format"
-            )));
-        }
-    };
-    let version = Version::parse(version)
-        .wrap_err_with(|| output_changed_message!("zed --version", "Should be a valid version"))?;
-
-    if channel != "stable" && channel != "preview" {
-        return Err(
-            SkipStep(t!("Updates unsupported for the Zed {channel} channel", channel = channel).to_string()).into(),
-        );
-    }
-
-    let client = reqwest::blocking::Client::builder().user_agent("Topgrade").build()?;
-
-    #[derive(Deserialize)]
-    struct Response {
-        version: String,
-    }
-
-    let arch = std::env::consts::ARCH;
-    if !["x86_64", "aarch64"].contains(&arch) {
-        return Err(SkipStep(format!("No Zed build for the {arch} architecture")).into());
-    }
-
-    let release = client
-        .get(format!(
-            "https://cloud.zed.dev/releases/{channel}/latest/asset?asset=zed&os=linux&arch={arch}"
-        ))
-        .send()
-        .and_then(|response| response.error_for_status())
-        .wrap_err("Failed to fetch the latest Zed release")?
-        .json::<Response>()?;
-
-    let latest = Version::parse(&release.version)?;
-
-    if version < latest {
-        let mut response = client
-            .get("https://zed.dev/install.sh")
-            .send()
-            .wrap_err("Failed to download install script")?;
-        let child = ctx
-            .execute("sh")
-            .env("ZED_CHANNEL", channel)
-            .stdin(Stdio::piped())
-            .spawn()?;
-        let mut child = match child {
-            ExecutorChild::Wet(child) => child,
-            ExecutorChild::Dry => return Ok(()),
-        };
-        io::copy(&mut response, &mut child.stdin.take().unwrap())?;
-        child.wait()?;
-    } else {
-        println!("Zed is up-to-date");
-    }
-
-    Ok(())
+    zed::run(ctx.run_type())
 }
 
 #[cfg(test)]

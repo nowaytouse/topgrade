@@ -1,7 +1,7 @@
 //! Versioned, validated workspace documents shared by the native workbench.
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::File, io::Read, path::Path};
+use std::{collections::BTreeSet, path::Path};
 use studio_core::{Catalog, Plan, Profile, Target};
 use studio_deployment::DeploymentPlan;
 
@@ -78,28 +78,20 @@ pub fn save(
 }
 
 pub fn load(path: &Path, catalog: &Catalog) -> Result<WorkspaceProfile> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Open profile {}", path.display()))?
-        .take(studio_core::MAX_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= studio_core::MAX_INPUT_BYTES,
-        "Profile exceeds 1 MiB limit"
-    );
+    let bytes = studio_core::input::read_regular(path, studio_core::MAX_INPUT_BYTES)
+        .with_context(|| format!("Read bounded workspace profile {}", path.display()))?;
     parse(&bytes, catalog)
 }
 
 fn parse(bytes: &[u8], catalog: &Catalog) -> Result<WorkspaceProfile> {
-    // Parse a strict struct rather than a generic map so duplicate JSON fields
-    // and unknown keys remain errors, including in legacy documents.
+    // Both current and legacy documents reject duplicate and unknown fields.
     #[derive(Deserialize)]
     #[serde(untagged)]
     enum Document {
         Current(WorkspaceProfile),
         Legacy(Profile),
     }
-    let profile = match serde_json::from_slice::<Document>(bytes)
+    let profile = match studio_core::json::decode::<Document>(bytes)
         .context("Invalid workspace profile JSON")?
     {
         Document::Current(profile) => {

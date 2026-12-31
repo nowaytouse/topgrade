@@ -1,12 +1,9 @@
 //! Read-only legacy migration analysis. Imported data never supplies executable payloads.
 //! Only IDs reconstructed from the current trusted catalogs can become suggestions.
 use anyhow::{Context, Result, bail, ensure};
-use serde::{
-    Deserialize, Serialize,
-    de::{self, MapAccess, SeqAccess, Visitor},
-};
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::{collections::BTreeSet, fs::OpenOptions, io::Read, path::Path};
+use std::{collections::BTreeSet, path::Path};
 use studio_core::{Hive, RegistryChange, Target};
 
 mod winget;
@@ -39,90 +36,30 @@ pub fn load(path: &Path, target: Target) -> Result<MigrationReport> {
         regular_input(&before),
         "Migration input must be a bounded regular file, not a link"
     );
-    let mut options = OpenOptions::new();
-    options.read(true);
-    // shortcut: other Unix ABIs retain metadata guards; add flags after verifying their ABI values.
-    #[cfg(target_os = "macos")]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x104); // Darwin O_NOFOLLOW | O_NONBLOCK.
-    }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x20800); // Linux x86_64 O_NOFOLLOW | O_NONBLOCK.
-    }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x8800); // Linux aarch64 O_NOFOLLOW | O_NONBLOCK.
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT.
-    }
-    let file = options.open(path).context("Open migration input")?;
-    let opened = file.metadata().context("Inspect opened migration input")?;
+    let bytes = studio_core::input::read_regular(path, MAX_BYTES as u64)
+        .context("Read bounded migration input")?;
     ensure!(
-        regular_input(&opened)
-            && opened.len() == before.len()
-            && opened.modified()? == before.modified()?,
-        "Migration input changed while opening or is not a bounded regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            opened.dev() == before.dev() && opened.ino() == before.ino(),
-            "Migration input changed while opening"
-        );
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .context("Read migration input")?;
-    let after = std::fs::symlink_metadata(path).context("Inspect migration input after reading")?;
-    ensure!(
-        regular_input(&after)
-            && after.len() == opened.len()
-            && after.modified()? == opened.modified()?
-            && bytes.len() as u64 == opened.len(),
+        studio_core::input::unchanged(&before, &path.symlink_metadata()?)?,
         "Migration input changed while reading"
     );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            after.dev() == opened.dev() && after.ino() == opened.ino(),
-            "Migration input path changed while reading"
-        );
-    }
     analyze(&bytes, target)
 }
 
 fn regular_input(metadata: &std::fs::Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        if metadata.file_attributes() & 0x400 != 0 {
-            return false;
-        }
-    }
-    metadata.is_file() && !metadata.file_type().is_symlink() && metadata.len() <= MAX_BYTES as u64
+    metadata.is_file()
+        && !studio_core::input::is_link(metadata)
+        && metadata.len() <= MAX_BYTES as u64
 }
 
 pub fn analyze(bytes: &[u8], target: Target) -> Result<MigrationReport> {
     ensure!(bytes.len() <= MAX_BYTES, "Migration input exceeds 1 MiB");
-    let root = serde_json::from_slice::<UniqueValue>(bytes)
-        .map_err(|error| {
-            anyhow::anyhow!(
-                "Invalid or duplicate-key migration JSON at line {}, column {}",
-                error.line(),
-                error.column()
-            )
-        })?
-        .0;
+    let root = studio_core::json::parse::<MAX_LIST>(bytes).map_err(|error| {
+        anyhow::anyhow!(
+            "Invalid or duplicate-key migration JSON at line {}, column {}",
+            error.line(),
+            error.column()
+        )
+    })?;
     let mut nodes = 0;
     check_shape(&root, 0, &mut nodes)?;
     let object = object(&root, "document")?;
@@ -137,7 +74,7 @@ pub fn analyze(bytes: &[u8], target: Target) -> Result<MigrationReport> {
     );
     if !winget_export && (object.contains_key("platform") || object.contains_key("providers")) {
         let snapshot: studio_deployment::backup::Snapshot = serde_json::from_value(root.clone())
-            .map_err(|_| anyhow::anyhow!("Invalid native macOS backup schema"))?;
+            .map_err(|_| anyhow::anyhow!("Invalid native developer backup schema"))?;
         return crate::backup_migration::analyze(&snapshot, target);
     }
     let source = if winget_export {
@@ -895,76 +832,6 @@ impl MacMappings {
             ensure!(mapping.evidence.iter().all(|url|url.starts_with("https://") && !url.chars().any(char::is_whitespace)),"Invalid embedded Mac mapping evidence");
         }
         Ok(())
-    }
-}
-
-/// serde_json::Value normally retains the last duplicate object key. This visitor
-/// rejects duplicates at every depth before any migration decision is made.
-struct UniqueValue(Value);
-impl<'de> Deserialize<'de> for UniqueValue {
-    fn deserialize<D: de::Deserializer<'de>>(
-        deserializer: D,
-    ) -> std::result::Result<Self, D::Error> {
-        struct UniqueVisitor;
-        impl<'de> Visitor<'de> for UniqueVisitor {
-            type Value = UniqueValue;
-            fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-                f.write_str("bounded JSON")
-            }
-            fn visit_bool<E: de::Error>(self, v: bool) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Bool(v)))
-            }
-            fn visit_i64<E: de::Error>(self, v: i64) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_u64<E: de::Error>(self, v: u64) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(v.into()))
-            }
-            fn visit_f64<E: de::Error>(self, v: f64) -> std::result::Result<Self::Value, E> {
-                serde_json::Number::from_f64(v)
-                    .map(|n| UniqueValue(Value::Number(n)))
-                    .ok_or_else(|| E::custom("invalid number"))
-            }
-            fn visit_str<E: de::Error>(self, v: &str) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(v.into())))
-            }
-            fn visit_string<E: de::Error>(self, v: String) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(Value::String(v)))
-            }
-            fn visit_unit<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_none<E: de::Error>(self) -> std::result::Result<Self::Value, E> {
-                Ok(UniqueValue(Value::Null))
-            }
-            fn visit_seq<A: SeqAccess<'de>>(
-                self,
-                mut seq: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut values = Vec::new();
-                while let Some(value) = seq.next_element::<UniqueValue>()? {
-                    if values.len() >= MAX_LIST {
-                        return Err(de::Error::custom("list limit"));
-                    }
-                    values.push(value.0);
-                }
-                Ok(UniqueValue(Value::Array(values)))
-            }
-            fn visit_map<A: MapAccess<'de>>(
-                self,
-                mut map: A,
-            ) -> std::result::Result<Self::Value, A::Error> {
-                let mut values = Map::new();
-                while let Some(key) = map.next_key::<String>()? {
-                    if values.len() >= MAX_LIST || values.contains_key(&key) {
-                        return Err(de::Error::custom("duplicate key or object limit"));
-                    }
-                    values.insert(key, map.next_value::<UniqueValue>()?.0);
-                }
-                Ok(UniqueValue(Value::Object(values)))
-            }
-        }
-        deserializer.deserialize_any(UniqueVisitor)
     }
 }
 

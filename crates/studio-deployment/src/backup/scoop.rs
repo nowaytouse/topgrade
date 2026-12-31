@@ -1,14 +1,9 @@
-#[cfg(any(windows, test))]
 use anyhow::{Context, Result, ensure};
-#[cfg(any(windows, test))]
 use serde::Deserialize;
-#[cfg(any(windows, test))]
 use std::collections::BTreeSet;
 
-#[cfg(any(windows, test))]
 use super::{MAX_PACKAGES, Package};
 
-#[cfg(any(windows, test))]
 #[derive(Deserialize)]
 struct Export {
     buckets: Vec<Bucket>,
@@ -17,7 +12,6 @@ struct Export {
     config: Option<serde_json::Value>,
 }
 
-#[cfg(any(windows, test))]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct Bucket {
@@ -25,7 +19,6 @@ struct Bucket {
     source: String,
 }
 
-#[cfg(any(windows, test))]
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
 struct App {
@@ -37,12 +30,66 @@ struct App {
     info: Option<String>,
 }
 
-#[cfg(any(windows, test))]
-pub(crate) struct Inventory {
+pub struct Inventory {
+    registered: BTreeSet<String>,
     pub packages: Vec<Package>,
-    pub official_buckets: BTreeSet<String>,
+    official_buckets: BTreeSet<String>,
     pub omitted: bool,
-    pub omitted_apps: BTreeSet<String>,
+    omitted_apps: BTreeSet<String>,
+}
+
+impl Inventory {
+    /// A registered but untrusted bucket is not a missing one.
+    pub fn official_bucket(&self, name: &str) -> Result<bool> {
+        ensure!(
+            matches!(name, "main" | "extras" | "versions"),
+            "Unknown Scoop bucket"
+        );
+        ensure!(
+            !self.registered.contains(name) || self.official_buckets.contains(name),
+            "The local Scoop bucket {name} is not registered with its official source"
+        );
+        Ok(self.official_buckets.contains(name))
+    }
+
+    /// Exact restore requests include the bucket and version. Legacy
+    /// selections name only an app. Never choose between two owners.
+    pub fn selected(&self, name: &str, exact: Option<&str>) -> Result<Option<&Package>> {
+        let (owner, app) = match name.split_once('/') {
+            Some((bucket, app)) => {
+                ensure!(
+                    self.official_bucket(bucket)?,
+                    "The official Scoop bucket {bucket} is not registered"
+                );
+                (Some(bucket), app)
+            }
+            None => {
+                ensure!(exact.is_none(), "Missing Scoop package bucket");
+                (None, name)
+            }
+        };
+        ensure!(safe_component(app), "Invalid Scoop app name");
+        let mut found = None;
+        for installed in &self.packages {
+            let (bucket, item) = installed
+                .name
+                .split_once('/')
+                .context("Missing Scoop bucket")?;
+            if item.eq_ignore_ascii_case(app) {
+                ensure!(
+                    owner.is_none_or(|wanted| wanted == bucket) && found.is_none(),
+                    "Scoop package {name} has a same-name installation from another bucket"
+                );
+                found = Some(installed);
+            }
+        }
+        ensure!(
+            !self.omitted_apps.contains(&app.to_ascii_lowercase())
+                || found.is_some_and(|p| Some(p.version.as_str()) == exact),
+            "Existing Scoop state prevents reinstalling {name}. Review its installed source and status"
+        );
+        Ok(found)
+    }
 }
 
 pub(crate) fn valid_identity(name: &str, version: &str) -> bool {
@@ -73,7 +120,6 @@ fn valid_version(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b".,_+~-".contains(&byte))
 }
 
-#[cfg(any(windows, test))]
 fn official_source(name: &str, source: &str) -> bool {
     let expected = match name {
         "main" => "https://github.com/scoopinstaller/main",
@@ -91,13 +137,13 @@ fn official_source(name: &str, source: &str) -> bool {
     normalized == expected
 }
 
-#[cfg(any(windows, test))]
-pub(crate) fn parse_export(text: &str) -> Result<Inventory> {
+pub fn parse_export(text: &str) -> Result<Inventory> {
     ensure!(
         text.len() <= 1024 * 1024 && !text.contains('\u{fffd}'),
         "Incomplete Scoop export capture"
     );
-    let export: Export = serde_json::from_str(text).context("Invalid Scoop export JSON")?;
+    let export: Export =
+        studio_core::json::decode(text.as_bytes()).context("Invalid Scoop export JSON")?;
     ensure!(
         export.config.is_none(),
         "Scoop configuration export is not supported"
@@ -157,6 +203,7 @@ pub(crate) fn parse_export(text: &str) -> Result<Inventory> {
         "Scoop inventory exceeds package count limit"
     );
     Ok(Inventory {
+        registered: names,
         packages,
         official_buckets,
         omitted,
@@ -220,6 +267,7 @@ mod tests {
 
     #[test]
     fn export_rejects_configuration_duplicates_and_unbounded_output() {
+        assert!(parse_export(r#"{"buckets":[],"apps":[],"meta":[{"x":1,"\u0078":2}]}"#).is_err());
         assert!(parse_export(r#"{"buckets":[],"apps":[],"config":{}}"#).is_err());
         assert!(
             parse_export(

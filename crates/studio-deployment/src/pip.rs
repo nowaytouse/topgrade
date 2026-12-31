@@ -1,11 +1,12 @@
 use crate::{
-    Detection, Task, normalize_pip_id,
+    Detection, Task,
+    backup::pip::{inventory_packages, listed},
+    normalize_pip_id,
     process::{Invocation, Output, Runner},
 };
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeSet,
     path::PathBuf,
     sync::{
         Arc,
@@ -89,8 +90,8 @@ pub(crate) fn same_path(actual: &str, expected: &std::path::Path) -> bool {
         )
 }
 fn parse_probe(text: &str, layout: &Layout) -> Result<Identity> {
-    let identity: Identity =
-        serde_json::from_str(text).context("Invalid complete Python preflight JSON")?;
+    let identity: Identity = studio_core::json::decode(text.as_bytes())
+        .context("Invalid complete Python preflight JSON")?;
     ensure!(
         identity.schema_version == 1
             && identity.implementation == "cpython"
@@ -139,7 +140,7 @@ pub(crate) fn incompatible_environment(name: &str, value: &std::ffi::OsStr) -> b
                 | "PYTHONNOUSERSITE"
         )
 }
-pub(crate) fn check_environment() -> Result<()> {
+pub fn check_environment() -> Result<()> {
     for (name, value) in std::env::vars_os() {
         ensure!(
             !incompatible_environment(&name.to_string_lossy(), &value),
@@ -256,52 +257,6 @@ pub(crate) fn invocation(prepared: &Prepared, task: &Task, inspect: bool) -> Res
         npm_node: false,
     })
 }
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Distribution {
-    name: String,
-    version: String,
-    #[serde(default)]
-    editable_project_location: Option<String>,
-}
-fn distributions(text: &str) -> Result<Vec<Distribution>> {
-    let mut entries: Vec<Distribution> =
-        serde_json::from_str(text).context("Invalid complete pip list JSON")?;
-    ensure!(entries.len() <= 16384, "Pip metadata list is too large");
-    let mut names = BTreeSet::new();
-    for entry in &mut entries {
-        let name =
-            normalize_pip_id(&entry.name).context("Invalid distribution name in Pip metadata")?;
-        ensure!(
-            names.insert(name.clone()),
-            "Duplicate normalized distribution in Pip metadata"
-        );
-        ensure!(
-            !entry.version.is_empty()
-                && entry.version.len() <= 128
-                && !entry.version.chars().any(char::is_control),
-            "Invalid distribution version in Pip metadata"
-        );
-        if let Some(path) = &entry.editable_project_location {
-            ensure!(
-                !path.is_empty() && !path.contains('\0'),
-                "Invalid editable distribution metadata"
-            );
-        }
-        entry.name = name;
-    }
-    Ok(entries)
-}
-fn listed(text: &str, requested: &str) -> Result<bool> {
-    let entries = distributions(text)?;
-    for entry in &entries {
-        ensure!(
-            entry.name != requested || entry.editable_project_location.is_none(),
-            "Requested Pip distribution is editable in a project; no installation or project change was attempted"
-        );
-    }
-    Ok(entries.iter().any(|entry| entry.name == requested))
-}
 fn list_invocation(prepared: &Prepared) -> Invocation {
     Invocation {
         program: prepared.layout.program.clone(),
@@ -333,25 +288,6 @@ pub(crate) fn inventory(
     let packages = inventory_packages(&output.stdout)?;
     verify(&prepared, runner, cancel)?;
     Ok(packages)
-}
-fn inventory_packages(text: &str) -> Result<Vec<crate::backup::Package>> {
-    distributions(text)?
-        .into_iter()
-        .map(|entry| {
-            ensure!(
-                entry.editable_project_location.is_none(),
-                "Editable project distributions cannot be captured as restorable package identities"
-            );
-            ensure!(
-                crate::backup::valid_version(&entry.version),
-                "Unsupported distribution version"
-            );
-            Ok(crate::backup::Package {
-                name: entry.name,
-                version: entry.version,
-            })
-        })
-        .collect()
 }
 pub(crate) fn detect(
     prepared: &Prepared,

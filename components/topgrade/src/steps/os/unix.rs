@@ -389,46 +389,64 @@ pub fn run_brew_formula(ctx: &ExecutionContext, variant: BrewVariant) -> Result<
     print_separator(brew.step_title());
 
     brew.execute(ctx)?.arg("update").status_checked()?;
-    // TODO: this had:
-    //  `.current_dir("/tmp") // brew needs a writable current directory`
-    //  but that only applied when sudo -Hu was used. Is it really needed?
+    crate::error::run_package_batch(
+        || {
+            brew.execute(ctx)?
+                .args(["upgrade", "--formula"])
+                .arg_if(ctx.config().yes(Step::BrewFormula), "-y")
+                .arg_if(ctx.config().brew_fetch_head(), "--fetch-HEAD")
+                .status_checked()?;
+            Ok(())
+        },
+        || {
+            if ctx.config().cleanup() {
+                brew.execute(ctx)?.arg("cleanup").status_checked()?;
+            }
+            if ctx.config().brew_autoremove() {
+                crate::ctrlc::check()?;
+                brew.execute(ctx)?.arg("autoremove").status_checked()?;
+            }
+            Ok(())
+        },
+    )
+}
 
-    brew.execute(ctx)?
-        .args(["upgrade", "--formula"])
-        .arg_if(ctx.config().yes(Step::BrewFormula), "-y")
-        .arg_if(ctx.config().brew_fetch_head(), "--fetch-HEAD")
-        .status_checked()?;
-
-    if ctx.config().cleanup() {
-        brew.execute(ctx)?.arg("cleanup").status_checked()?;
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+#[test]
+fn cask_inventory_cannot_inject_options_or_wildcards() {
+    assert_eq!(cask_tokens("krita\nnormal@beta\n").unwrap(), ["krita", "normal@beta"]);
+    for invalid in ["--greedy", "kri*", "tap/cask/krita", "two names", "x[yz]"] {
+        assert!(cask_tokens(invalid).is_err());
     }
-
-    if ctx.config().brew_autoremove() {
-        brew.execute(ctx)?.arg("autoremove").status_checked()?;
-    }
-
-    Ok(())
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn brew_cask_batch(update: impl FnOnce() -> Result<()>, cleanup: impl FnOnce() -> Result<()>) -> Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        // A Cask upgrade can move or remove an application before failing. In
-        // particular, a missing installed artifact is not a transient download
-        // error. Never replay the batch or force-reinstall an app automatically.
-        crate::error::run_package_batch(update, cleanup)
-    }
-    #[cfg(target_os = "linux")]
-    {
-        update()?;
-        cleanup()
-    }
+fn cask_tokens(output: &str) -> Result<Vec<&str>> {
+    output
+        .lines()
+        .filter(|s| !s.is_empty())
+        .map(|id| {
+            // Named arguments also support options, globs and tap paths. Only accept
+            // plain cask tokens from list -1 / outdated --quiet.
+            if !id.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+                || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b"@+._-".contains(&b))
+            {
+                bail!("Unrecognized Homebrew cask token; refusing an unfiltered upgrade");
+            }
+            Ok(id)
+        })
+        .collect()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn run_brew_cask(ctx: &ExecutionContext, variant: BrewVariant) -> Result<()> {
-    let brew = Brew::new(variant)?;
+    run_casks(ctx, Brew::new(variant)?)
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn run_casks(ctx: &ExecutionContext, brew: Brew) -> Result<()> {
+    #[cfg(target_os = "macos")]
+    let variant = brew.variant;
 
     #[cfg(target_os = "macos")]
     if variant.is_path() && !brew.is_macos_custom() {
@@ -501,6 +519,40 @@ pub fn run_brew_cask(ctx: &ExecutionContext, variant: BrewVariant) -> Result<()>
     }
 
     let mut upgrade = brew.execute(ctx)?;
+    if !ctx.config().krita_updates() {
+        let installed = brew
+            .execute(ctx)?
+            .always()
+            .args(["list", "--cask", "-1"])
+            .output_checked_utf8()?;
+        let tokens = cask_tokens(&installed.stdout)?;
+        if tokens.iter().any(|id| crate::krita_policy::package(id)) {
+            // cu filters its own pins. Native brew can upgrade additional auto-updating
+            // casks if explicitly named, so preserve the original greedy selection.
+            let outdated;
+            let mut targets = if cask_upgrade_exists {
+                tokens
+            } else {
+                outdated = brew
+                    .execute(ctx)?
+                    .always()
+                    .args(["outdated", "--cask", "--quiet"])
+                    .args(brew_args.iter().filter(|arg| arg.starts_with("--greedy")))
+                    .output_checked_utf8()?;
+                cask_tokens(&outdated.stdout)?
+            };
+            targets.retain(|id| !crate::krita_policy::package(id));
+            println!("{}", crate::krita_policy::FROZEN);
+            if targets.is_empty() {
+                return Err(SkipStep("No other eligible casks".to_owned()).into());
+            }
+            upgrade.args(&brew_args).args(targets);
+        } else {
+            upgrade.args(&brew_args);
+        }
+    } else {
+        upgrade.args(&brew_args);
+    }
     #[cfg(target_os = "macos")]
     if matches!(variant, BrewVariant::MacArm)
         && ctx
@@ -511,8 +563,8 @@ pub fn run_brew_cask(ctx: &ExecutionContext, variant: BrewVariant) -> Result<()>
     {
         upgrade.env("HOMEBREW_NO_AUTO_UPDATE", "1");
     }
-    brew_cask_batch(
-        || upgrade.args(&brew_args).status_checked(),
+    crate::error::run_package_batch(
+        || upgrade.status_checked(),
         || {
             if ctx.config().cleanup() {
                 brew.execute(ctx)?.arg("cleanup").status_checked()?;
@@ -1228,12 +1280,70 @@ pub fn run_install_release(ctx: &ExecutionContext) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn frozen_krita_keeps_cask_pins_and_never_starts_an_empty_batch() -> Result<()> {
+        use crate::config::{CommandLineArgs, Config};
+        use crate::execution_context::RunType;
+        use clap::Parser;
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir()?;
+        let bin = dir.path().join("brew");
+        let config = dir.path().join("topgrade.toml");
+        let trace = dir.path().join("args");
+        fs::write(
+            &bin,
+            r#"#!/bin/sh
+set -eu
+cd "$(dirname "$0")"
+case "$1" in
+    --repository) echo "$PWD/cu-tap" ;;
+    list) cat installed ;;
+    outdated) cat pending ;;
+    cu|upgrade) printf '%s\n' "$@" > args ;;
+    *) exit 91 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o700))?;
+        let run = |enabled: bool| -> Result<()> {
+            fs::write(&config, format!("[misc]\nkrita_updates = {enabled}\n"))?;
+            let cfg = Config::load(CommandLineArgs::parse_from([
+                "topgrade",
+                "--config",
+                config.to_str().unwrap(),
+            ]))?;
+            let ctx = ExecutionContext::new(RunType::Wet, None, &cfg);
+            run_casks(
+                &ctx,
+                Brew {
+                    variant: BrewVariant::Path,
+                    path: bin.clone(),
+                    sudo: None,
+                },
+            )
+        };
+        fs::write(dir.path().join("installed"), "krita\nneighbour\ncurrent\n")?;
+        fs::write(dir.path().join("pending"), "krita\n")?;
+        assert!(run(false).unwrap_err().downcast_ref::<SkipStep>().is_some());
+        assert!(!trace.exists());
+        fs::write(dir.path().join("pending"), "krita\nneighbour\n")?;
+        run(false)?;
+        assert_eq!(fs::read_to_string(&trace)?, "upgrade\n--cask\nneighbour\n");
+        fs::create_dir(dir.path().join("cu-tap"))?;
+        run(false)?;
+        assert_eq!(fs::read_to_string(&trace)?, "cu\n-y\nneighbour\ncurrent\n");
+        run(true)?;
+        assert_eq!(fs::read_to_string(&trace)?, "cu\n-y\n");
+        Ok(())
+    }
     use std::process::{Command, Stdio};
 
     #[cfg(target_os = "macos")]
     #[test]
     fn cask_missing_application_does_not_retry_mutating_batch_or_run_cleanup() {
-        let failure = brew_cask_batch(
+        let failure = crate::error::run_package_batch(
             || {
                 Err(eyre!(
                     "It seems the App source '/Applications/Example.app' is not there."
@@ -1249,7 +1359,7 @@ mod tests {
     #[cfg(target_os = "macos")]
     #[test]
     fn cask_cleanup_failure_does_not_replay_successful_installation() {
-        let failure = brew_cask_batch(|| Ok(()), || Err(eyre!("cleanup failed"))).unwrap_err();
+        let failure = crate::error::run_package_batch(|| Ok(()), || Err(eyre!("cleanup failed"))).unwrap_err();
         assert!(failure.downcast_ref::<crate::error::NoAutomaticRetry>().is_some());
         assert!(format!("{failure:#}").contains("cleanup failed"));
     }

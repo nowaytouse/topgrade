@@ -11,6 +11,181 @@ use std::cell::{Cell, RefCell};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::SyncSender as Sender;
 use std::time::{Duration, Instant};
+use studio_core::winget::{self, Source};
+use studio_deployment::backup::scoop::{Inventory as ScoopInventory, parse_export};
+
+// There is no reliable "did nothing" signal on a failed install.
+// Probe once before it and require a positive inspection afterwards.
+fn ensure_winget_package(
+    id: &str,
+    source: Source,
+    mut run: impl FnMut(&[&str], u64) -> CommandResult,
+) -> anyhow::Result<bool> {
+    use anyhow::{Context, ensure};
+    fn exit(result: &CommandResult) -> anyhow::Result<u32> {
+        ensure!(
+            result.state == CommandState::Exited,
+            "WinGet did not complete ({:?})",
+            result.state
+        );
+        Ok(result.exit_code.context("Missing WinGet exit code")? as u32)
+    }
+    let inspect =
+        |result: CommandResult| winget::listed(source, id, exit(&result)?, &result.output, "");
+    let query = source.exact(id, false);
+    if inspect(run(&query, 90))?.is_some() {
+        return Ok(false);
+    }
+    let code = exit(&run(&source.exact(id, true), 1_200))?;
+    ensure!(
+        code == 0 || winget::already_installed(code),
+        "WinGet install failed (0x{code:08x})"
+    );
+    ensure!(
+        inspect(run(&query, 90))?.is_some(),
+        "WinGet could not confirm the installed package"
+    );
+    Ok(true)
+}
+
+// A successful write consumes the old inventory. A failed write may
+// have partially installed a package. Stop this provider without replay.
+fn install_missing(
+    packages: &[String],
+    mut inventory: impl FnMut() -> anyhow::Result<String>,
+    listed: impl Fn(&str, &str) -> anyhow::Result<bool>,
+    mut install: impl FnMut(&str) -> anyhow::Result<()>,
+    mut confirmed: impl FnMut(usize, &str, bool) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    if packages.is_empty() {
+        return Ok(());
+    }
+    let mut current = inventory()?;
+    let mut last_write = None;
+    for (index, name) in packages.iter().enumerate() {
+        let missing = !listed(name, &current)?;
+        if missing {
+            install(name)?;
+            current = inventory()?;
+            anyhow::ensure!(
+                listed(name, &current)?,
+                "Installed package {name} was not found after the command"
+            );
+            last_write = Some(index);
+        }
+        confirmed(index, name, missing)?;
+    }
+    if let Some(last) = last_write {
+        for prior in &packages[..last] {
+            anyhow::ensure!(
+                listed(prior, &current)?,
+                "Earlier package {prior} disappeared during installation"
+            );
+        }
+    }
+    Ok(())
+}
+
+const BUCKETS: [&str; 3] = ["main", "extras", "versions"];
+
+fn ensure_buckets(
+    mut read: impl FnMut() -> anyhow::Result<ScoopInventory>,
+    mut add: impl FnMut(&str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    use anyhow::ensure;
+    let mut state = read()?;
+    for name in BUCKETS {
+        state.official_bucket(name)?;
+    }
+    for name in BUCKETS {
+        if !state.official_bucket(name)? {
+            add(name)?;
+            state = read()?;
+            ensure!(
+                state.official_bucket(name)?,
+                "Scoop did not register the official {name} bucket"
+            );
+        }
+    }
+    for name in BUCKETS {
+        ensure!(
+            state.official_bucket(name)?,
+            "Scoop bucket {name} changed while adding another bucket"
+        );
+    }
+    Ok(())
+}
+
+// A bare profile ID is only installable from a unique local official
+// manifest. Never rely on Scoop's search order for custom buckets.
+fn scoop_selection(state: &ScoopInventory, root: &Path, app: &str) -> anyhow::Result<String> {
+    use anyhow::{Context, ensure};
+    use studio_core::input::{absolute_directory_path, open_regular, regular_directory_if_present};
+    ensure!(!app.contains('/'), "Expected a bare Scoop app");
+    if let Some(existing) = state.selected(app, None)? {
+        return Ok(existing.name.clone());
+    }
+    absolute_directory_path(root)?;
+    regular_directory_if_present(root)?;
+    let mut selected = None;
+    for name in BUCKETS {
+        if !state.official_bucket(name)? {
+            continue;
+        }
+        let mut dir = root.to_owned();
+        for component in ["buckets", name, "bucket"] {
+            dir.push(component);
+            regular_directory_if_present(&dir)?;
+        }
+        match open_regular(&dir.join(format!("{app}.json"))) {
+            Ok(_) => {
+                ensure!(
+                    selected.replace(format!("{name}/{app}")).is_none(),
+                    "Multiple official Scoop manifests match {app}"
+                );
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+        }
+    }
+    selected.with_context(|| format!("No unique standard official Scoop manifest for {app}"))
+}
+
+fn scoop_installed(root: &Path) -> anyhow::Result<bool> {
+    use studio_core::input::regular_directory_if_present;
+    if studio_deployment::scoop_tools::installed_script(root)?.is_some() {
+        return Ok(true);
+    }
+    regular_directory_if_present(&root.join("shims"))?;
+    for path in [
+        "apps/scoop/current",
+        "shims/scoop.cmd",
+        "shims/scoop.ps1",
+        "shims/scoop.exe",
+    ] {
+        match root.join(path).symlink_metadata() {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err.into()),
+            Ok(_) => anyhow::bail!("An incomplete Scoop installation requires review"),
+        }
+    }
+    Ok(false)
+}
+
+// Extension deployment can add a selected model. Unlike maintenance the
+// complete set of installed models is not expected to remain unchanged.
+fn model_installed(request: &str, result: &CommandResult) -> bool {
+    fn normalized(name: &str) -> (&str, &str) {
+        let name = name.strip_prefix("library/").unwrap_or(name);
+        name.split_once(':').unwrap_or((name, "latest"))
+    }
+    result.succeeded()
+        && studio_core::ollama::parse_list(&result.output).is_ok_and(|names| {
+            names
+                .iter()
+                .any(|name| normalized(name) == normalized(request))
+        })
+}
 
 const MANAGED_START: &str = "# >>> LTSC Tools managed >>>";
 const MANAGED_END: &str = "# <<< LTSC Tools managed <<<";
@@ -583,14 +758,44 @@ impl SetupEngine {
         ManagerAvailability { winget, scoop }
     }
 
+    #[cfg(not(windows))]
     fn ensure_winget(&self) -> bool {
-        let current = self.command("winget.exe", &["--version"], 30);
-        if current.succeeded() {
-            self.log(
-                LogLevel::Ok,
-                format!("WinGet 已就绪：{}", current.output.trim()),
-            );
-            return true;
+        false
+    }
+
+    #[cfg(windows)]
+    fn ensure_winget(&self) -> bool {
+        match studio_platform::WinGetAlias::inspect() {
+            Ok(None) => {}
+            Ok(Some(alias)) => {
+                // The launcher obtains its own guard through CreateProcess.
+                drop(alias);
+                let current = self.command("winget.exe", &["--version"], 30);
+                if current.succeeded() && !current.output.trim().is_empty() {
+                    self.log(
+                        LogLevel::Ok,
+                        format!("WinGet 已就绪：{}", current.output.trim()),
+                    );
+                    return true;
+                }
+                if !self.stopped() {
+                    self.log(
+                        LogLevel::Error,
+                        format!(
+                            "WinGet 版本检查失败，已停止自动安装。{}",
+                            current.diagnostic()
+                        ),
+                    );
+                }
+                return false;
+            }
+            Err(error) => {
+                self.log(
+                    LogLevel::Error,
+                    format!("无法验证 WinGet 应用执行别名，已停止自动安装。{error:#}"),
+                );
+                return false;
+            }
         }
         if self.stopped() {
             return false;
@@ -600,15 +805,20 @@ impl SetupEngine {
             LogLevel::Warn,
             "未发现 WinGet；下载官方安装包和依赖，为当前用户安装。",
         );
-        if let Err(error) = self.bootstrap_winget() {
-            if !self.stopped() {
-                self.log(LogLevel::Error, format!("WinGet 原生引导失败：{error:#}"));
+        let selected = match self.bootstrap_winget() {
+            Ok(selected) => selected,
+            Err(error) => {
+                if !self.stopped() {
+                    self.log(LogLevel::Error, format!("WinGet 原生引导失败：{error:#}"));
+                }
+                return false;
             }
+        };
+        if self.stopped() {
             return false;
         }
-
         let verified = self.command("winget.exe", &["--version"], 45);
-        if verified.succeeded() {
+        if crate::winget_bootstrap::verified_version(&selected, &verified) {
             self.log(
                 LogLevel::Ok,
                 format!("WinGet 已安装：{}", verified.output.trim()),
@@ -618,7 +828,7 @@ impl SetupEngine {
             self.log(
                 LogLevel::Error,
                 format!(
-                    "WinGet 已安装，但当前用户别名尚不可用：{}",
+                    "WinGet 部署后未能验证所选版本 {selected}：{}",
                     verified.diagnostic()
                 ),
             );
@@ -626,106 +836,40 @@ impl SetupEngine {
         }
     }
 
-    fn bootstrap_winget(&self) -> anyhow::Result<()> {
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)?
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!("ltsc-winget-{}-{stamp}", std::process::id()));
-        std::fs::create_dir(&root)?;
-        let result = (|| -> anyhow::Result<()> {
-            let release = self.command(
-                "curl.exe",
-                &[
-                    "--fail",
-                    "--location",
-                    "--silent",
-                    "--show-error",
-                    "--max-time",
-                    "60",
-                    "https://api.github.com/repos/microsoft/winget-cli/releases/latest",
-                ],
-                75,
-            );
-            if !release.succeeded() {
-                anyhow::bail!("无法读取 WinGet 最新稳定版：{}", release.diagnostic());
-            }
-            let metadata: serde_json::Value = serde_json::from_str(&release.output)?;
-            let tag = metadata["tag_name"]
-                .as_str()
-                .ok_or_else(|| anyhow::anyhow!("WinGet 发布信息缺少版本号"))?;
-            if !tag.starts_with('v')
-                || !tag
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || b".-_".contains(&byte))
-            {
-                anyhow::bail!("WinGet 发布版本号格式异常：{tag}");
-            }
-            let bundle = root.join("Microsoft.DesktopAppInstaller_8wekyb3d8bbwe.msixbundle");
-            let archive = root.join("DesktopAppInstaller_Dependencies.zip");
-            for (label, path) in [("WinGet 安装包", &bundle), ("WinGet 依赖", &archive)] {
-                self.log(LogLevel::Info, format!("正在下载{label}（可取消）"));
-                let name = path.file_name().unwrap().to_string_lossy();
-                let url = format!(
-                    "https://github.com/microsoft/winget-cli/releases/download/{tag}/{name}"
-                );
-                let destination = path.to_string_lossy();
-                let download = self.command(
-                    "curl.exe",
-                    &[
-                        "--fail",
-                        "--location",
-                        "--retry",
-                        "3",
-                        "--connect-timeout",
-                        "20",
-                        "--max-time",
-                        "600",
-                        "--output",
-                        &destination,
-                        &url,
-                    ],
-                    630,
-                );
-                if !download.succeeded() {
-                    anyhow::bail!("{label}下载失败：{}", download.diagnostic());
-                }
-                if std::fs::metadata(path)?.len() < 1024 {
-                    anyhow::bail!("{label}下载内容异常短");
-                }
-            }
+    #[cfg(any(windows, test))]
+    fn bootstrap_winget(&self) -> anyhow::Result<String> {
+        let mut staging = studio_core::output::Workspace::new("ltsc-winget-")?;
+        let root = staging.path();
+        let result = (|| -> anyhow::Result<String> {
+            let fetched =
+                crate::winget_bootstrap::fetch(&staging, &self.cancellation, |version, name| {
+                    self.log(
+                        LogLevel::Info,
+                        format!("正在下载 WinGet {version} · {name}（可取消）"),
+                    );
+                })?;
             self.log(LogLevel::Info, "正在展开 WinGet 依赖");
-            let archive_text = archive.to_string_lossy();
-            let root_text = root.to_string_lossy();
-            let extract = self.command("tar.exe", &["-xf", &archive_text, "-C", &root_text], 180);
-            if !extract.succeeded() {
-                anyhow::bail!("WinGet 依赖解包失败：{}", extract.diagnostic());
-            }
-            let mut dependencies = std::fs::read_dir(root.join("x64"))?
-                .map(|entry| entry.map(|entry| entry.path()))
-                .collect::<std::io::Result<Vec<_>>>()?;
-            dependencies.retain(|path| {
-                path.is_file()
-                    && path.extension().is_some_and(|extension| {
-                        let extension = extension.to_string_lossy();
-                        extension.eq_ignore_ascii_case("appx")
-                            || extension.eq_ignore_ascii_case("msix")
-                            || extension.eq_ignore_ascii_case("msixbundle")
-                    })
-            });
-            dependencies.sort();
-            if dependencies.is_empty() {
-                anyhow::bail!("官方依赖包中没有 x64 MSIX/AppX，停止安装");
-            }
+            staging.verify()?;
+            let packages = crate::winget_bootstrap::packages(
+                root,
+                &fetched.bundle,
+                &fetched.archive,
+                &self.cancellation,
+            )?;
             self.log(
                 LogLevel::Info,
                 format!(
                     "通过 Windows 部署接口安装 WinGet 和 {} 个依赖",
-                    dependencies.len()
+                    packages.paths.len()
                 ),
             );
-            crate::winget_bootstrap::install(&bundle, &dependencies, &self.cancellation)
+            staging.verify()?;
+            anyhow::ensure!(!self.stopped(), "WinGet installation cancelled");
+            crate::winget_bootstrap::install(&fetched.bundle, &packages.paths, &self.cancellation)?;
+            Ok(fetched.tag)
         })();
-        if let Err(error) = std::fs::remove_dir_all(&root) {
+        let root = root.to_owned();
+        if let Err(error) = staging.cleanup() {
             self.log(
                 LogLevel::Warn,
                 format!("WinGet 临时下载目录未能清理（{}）：{error}", root.display()),
@@ -735,8 +879,32 @@ impl SetupEngine {
     }
 
     fn ensure_scoop(&self, may_install_git: bool) -> bool {
-        let current = self.command("scoop.cmd", &["--version"], 30);
-        if current.succeeded() {
+        let scoop_root = match crate::platform::scoop_root() {
+            Ok(path) => path,
+            Err(error) => {
+                self.log(LogLevel::Error, format!("Scoop 根目录不可用：{error}"));
+                return false;
+            }
+        };
+        if let Err(error) = crate::utils::reject_links(&scoop_root) {
+            self.log(LogLevel::Error, format!("Scoop 根目录包含链接：{error}"));
+            return false;
+        }
+        let present = match scoop_installed(&scoop_root) {
+            Ok(value) => value,
+            Err(error) => {
+                self.log(LogLevel::Error, format!("Scoop 安装状态无法核实：{error}"));
+                return false;
+            }
+        };
+        if present {
+            let current = self.command("scoop.cmd", &["--version"], 30);
+            if !current.succeeded() {
+                if !self.stopped() {
+                    self.log(LogLevel::Error, "已安装 Scoop 的版本检查失败，保留原安装。");
+                }
+                return false;
+            }
             if !self.configure_scoop_buckets() {
                 return false;
             }
@@ -811,59 +979,29 @@ impl SetupEngine {
             }
         }
 
-        let scoop_root = match crate::platform::scoop_root() {
+        if let Err(error) = studio_deployment::scoop_tools::prepare_repository(
+            &scoop_root,
+            self.cancellation.shared(),
+        ) {
+            if !self.stopped() {
+                self.log(LogLevel::Error, format!("Scoop 固定版本核验失败：{error}"));
+            }
+            return false;
+        }
+        if self.stopped() {
+            return false;
+        }
+        let shims = match studio_core::output::user_directories(
+            &scoop_root,
+            Path::new("shims"),
+            studio_core::output::Directories::Create,
+        ) {
             Ok(path) => path,
             Err(error) => {
-                self.log(LogLevel::Error, format!("Scoop 根目录不可用：{error}"));
+                self.log(LogLevel::Error, format!("无法创建 Scoop shims：{error}"));
                 return false;
             }
         };
-        if let Err(error) = crate::utils::reject_links(&scoop_root) {
-            self.log(LogLevel::Error, format!("Scoop 根目录包含链接：{error}"));
-            return false;
-        }
-        let current_dir = scoop_root.join("apps").join("scoop").join("current");
-        let scoop_script = current_dir.join("bin").join("scoop.ps1");
-
-        if !scoop_script.exists() {
-            if current_dir.exists() {
-                self.log(
-                    LogLevel::Error,
-                    format!(
-                        "Scoop 目录不完整，已保留现场而未覆盖：{}",
-                        current_dir.display()
-                    ),
-                );
-                return false;
-            }
-            if let Some(parent) = current_dir.parent()
-                && let Err(error) = std::fs::create_dir_all(parent)
-            {
-                self.log(LogLevel::Error, format!("无法创建 Scoop 目录：{error}"));
-                return false;
-            }
-            let current_text = current_dir.to_string_lossy().into_owned();
-            if !self.execute(
-                "下载 Scoop 官方仓库",
-                "git",
-                &[
-                    "clone",
-                    "--depth",
-                    "1",
-                    "https://github.com/ScoopInstaller/Scoop.git",
-                    &current_text,
-                ],
-                300,
-            ) {
-                return false;
-            }
-        }
-
-        let shims = scoop_root.join("shims");
-        if let Err(error) = std::fs::create_dir_all(&shims) {
-            self.log(LogLevel::Error, format!("无法创建 Scoop shims：{error}"));
-            return false;
-        }
         let shim = shims.join("scoop.cmd");
         let shim_content = r#"@echo off
 where pwsh.exe >nul 2>&1
@@ -873,7 +1011,7 @@ if %errorlevel%==0 (
   powershell.exe -NoLogo -NoProfile -File "%~dp0..\apps\scoop\current\bin\scoop.ps1" %*
 )
 "#;
-        if let Err(error) = crate::utils::write_preserving(&shim, shim_content.as_bytes()) {
+        if let Err(error) = studio_core::export_bytes(shim_content.as_bytes(), &shim) {
             self.log(
                 LogLevel::Error,
                 format!("无法写入 Scoop shim {}：{error}", shim.display()),
@@ -893,7 +1031,7 @@ if %errorlevel%==0 (
         if !verified.succeeded() {
             self.log(
                 LogLevel::Error,
-                format!("Scoop shim 验证失败：{}", verified.diagnostic()),
+                format!("Scoop 入口验证失败：{}", verified.diagnostic()),
             );
             return false;
         }
@@ -904,61 +1042,94 @@ if %errorlevel%==0 (
         true
     }
 
+    fn scoop_inventory(&self) -> anyhow::Result<String> {
+        use anyhow::Context;
+        let report =
+            crate::utils::inventory_command("scoop.cmd", &["export"], 90, &self.cancellation);
+        self.checked_list_output("Scoop", &report)
+            .context("Incomplete Scoop export")?;
+        Ok(report.output)
+    }
+
     fn configure_scoop_buckets(&self) -> bool {
-        let listed = self.command("scoop.cmd", &["bucket", "list"], 60);
-        let Some(output) = self.checked_list_output("Scoop buckets", &listed) else {
-            return false;
-        };
-        let mut ready = true;
-        for bucket in ["main", "extras", "versions"] {
-            if scoop_bucket_is_listed(output, bucket) {
-                continue;
-            }
-            let result = self.command("scoop.cmd", &["bucket", "add", bucket], 300);
-            if result.succeeded() {
-                self.log(LogLevel::Ok, format!("Scoop bucket：{bucket}"));
-            } else if !result.cancelled() {
-                ready = false;
-                self.log(
-                    LogLevel::Error,
-                    format!("Scoop bucket {bucket} 添加失败：{}", result.diagnostic()),
+        let result = ensure_buckets(
+            || parse_export(&self.scoop_inventory()?),
+            |bucket| {
+                let result = self.command("scoop.cmd", &["bucket", "add", bucket], 300);
+                anyhow::ensure!(
+                    result.succeeded(),
+                    "Could not register {bucket} ({:?}, {:?})",
+                    result.state,
+                    result.exit_code
                 );
+                Ok(())
+            },
+        );
+        if self.stopped() {
+            return false;
+        }
+        if let Err(error) = result {
+            self.log(LogLevel::Error, format!("Scoop bucket 核验失败：{error}"));
+            return false;
+        }
+        true
+    }
+
+    fn install_scoop_packages(&self, names: &[String], start: f32, end: f32) -> anyhow::Result<()> {
+        let root = crate::platform::scoop_root()?;
+        let first = self.scoop_inventory()?;
+        let state = parse_export(&first)?;
+        let selected = names
+            .iter()
+            .map(|app| scoop_selection(&state, &root, app))
+            .collect::<anyhow::Result<Vec<_>>>()?;
+        let mut initial = Some(first);
+        install_missing(
+            &selected,
+            || initial.take().map_or_else(|| self.scoop_inventory(), Ok),
+            |name, output| Ok(parse_export(output)?.selected(name, None)?.is_some()),
+            |name| {
+                self.log(LogLevel::Info, format!("Scoop 安装：{name}"));
+                let result =
+                    self.command("scoop.cmd", &["install", "--no-update-scoop", name], 900);
+                anyhow::ensure!(
+                    result.succeeded(),
+                    "Scoop install {name} failed ({:?}, {:?})",
+                    result.state,
+                    result.exit_code
+                );
+                Ok(())
+            },
+            |index, name, _| {
+                anyhow::ensure!(!self.stopped(), "Cancelled");
+                self.log(LogLevel::Ok, format!("Scoop 已核实安装：{name}"));
+                self.progress(item_progress(start, end, index, selected.len()));
+                Ok(())
+            },
+        )
+    }
+
+    fn settings_directories(&self) -> Option<(PathBuf, PathBuf)> {
+        match crate::settings_directories() {
+            Ok(roots) => Some(roots),
+            Err(error) => {
+                self.log(LogLevel::Error, format!("无法确认用户配置目录。{error}"));
+                None
             }
         }
-        ready && !self.stopped()
     }
 
     fn step_environment_mirrors(&self) {
         let mirrors = &self.config.profile.environment_mirrors;
         self.log(LogLevel::Start, "配置 Cargo、Pip 与 NPM 镜像");
-        let home = user_home();
+        let Some((home, appdata)) = self.settings_directories() else {
+            return;
+        };
 
         let cargo_file = home.join(".cargo").join("config.toml");
-        let cargo_body = format!(
-            "[source.crates-io]\nreplace-with = 'ltsc-tools-mirror'\n\n[source.ltsc-tools-mirror]\nregistry = {:?}",
-            mirrors.cargo_sparse_index
-        );
-        let existing = match crate::utils::read_config(&cargo_file) {
-            Ok(value) => value,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => {
-                self.log(LogLevel::Error, format!("读取 Cargo 配置失败：{error}"));
-                return;
-            }
-        };
-        if existing.contains("[source.crates-io]") && !existing.contains(MANAGED_START) {
-            self.log(
-                LogLevel::Error,
-                format!(
-                    "已保留现有 Cargo source 配置，避免产生重复 TOML 表：{}",
-                    cargo_file.display()
-                ),
-            );
-        } else {
-            self.write_managed(&cargo_file, &cargo_body, "Cargo 镜像");
-        }
+        let result = update_cargo_mirror(&cargo_file, &mirrors.cargo_sparse_index);
+        self.log_managed(&cargo_file, "Cargo 镜像", result);
 
-        let appdata = app_data(&home);
         let pip_file = appdata.join("pip").join("pip.ini");
         match upsert_ini_values(
             &pip_file,
@@ -1099,7 +1270,10 @@ if %errorlevel%==0 (
         let shell = &self.config.profile.powershell_profile;
         self.log(LogLevel::Start, "同步 Git 与 PowerShell 7 Profile");
 
-        let ignore_file = user_home().join(".config").join("git").join("ignore");
+        let Some((home, _)) = self.settings_directories() else {
+            return;
+        };
+        let ignore_file = home.join(".config").join("git").join("ignore");
         self.write_managed(
             &ignore_file,
             &git.global_gitignore_rules.join("\n"),
@@ -1107,25 +1281,28 @@ if %errorlevel%==0 (
         );
 
         if !git.user_name.is_empty() {
-            self.git_config("user.name", &git.user_name);
+            self.git_config(&home, "user.name", &git.user_name);
         }
         if !git.user_email.is_empty() {
-            self.git_config("user.email", &git.user_email);
+            self.git_config(&home, "user.email", &git.user_email);
         }
-        self.git_config("http.postBuffer", &git.post_buffer_bytes.to_string());
+        self.git_config(&home, "http.postBuffer", &git.post_buffer_bytes.to_string());
         if git.safe_directory.trim().is_empty() {
-            let config_path = user_home().join(".gitconfig");
+            let config_path = home.join(".gitconfig");
             if crate::utils::reject_links(&config_path).is_err() {
                 self.log(LogLevel::Error, "Git 配置路径包含链接");
                 return;
             }
-            let config_path = config_path.to_string_lossy();
+            let Some(config_path) = config_path.to_str() else {
+                self.log(LogLevel::Error, "Git 配置路径不是有效 Unicode");
+                return;
+            };
             let result = run_native_cmd(
                 "git",
                 &[
                     "config",
                     "--file",
-                    &config_path,
+                    config_path,
                     "--unset-all",
                     "safe.directory",
                     "^\\*$",
@@ -1145,9 +1322,10 @@ if %errorlevel%==0 (
                 return;
             }
         } else {
-            self.git_config("safe.directory", &git.safe_directory);
+            self.git_config(&home, "safe.directory", &git.safe_directory);
         }
         self.git_config(
+            &home,
             "core.longpaths",
             if git.enable_long_paths {
                 "true"
@@ -1156,11 +1334,12 @@ if %errorlevel%==0 (
             },
         );
         self.git_config(
+            &home,
             "core.autocrlf",
             if git.enable_autocrlf { "true" } else { "false" },
         );
-        self.git_config("core.excludesfile", "~/.config/git/ignore");
-        self.git_config("filter.lfs.required", "true");
+        self.git_config(&home, "core.excludesfile", "~/.config/git/ignore");
+        self.git_config(&home, "filter.lfs.required", "true");
 
         let mut body = String::new();
         if shell.enable_utf8_encoding {
@@ -1183,15 +1362,15 @@ if %errorlevel%==0 (
                 ps_escape(value)
             ));
         }
-        let profile = user_home()
+        let profile = home
             .join("Documents")
             .join("PowerShell")
             .join("Microsoft.PowerShell_profile.ps1");
         self.write_managed(&profile, &body, "PowerShell 7 Profile");
     }
 
-    fn git_config(&self, key: &str, value: &str) {
-        let path = user_home().join(".gitconfig");
+    fn git_config(&self, home: &Path, key: &str, value: &str) {
+        let path = home.join(".gitconfig");
         if let Err(error) = crate::utils::reject_links(&path) {
             self.log(LogLevel::Error, format!("Git 配置路径不可用：{error}"));
             return;
@@ -1221,7 +1400,9 @@ if %errorlevel%==0 (
     fn step_vscode_and_tools_config(&self, start: f32, end: f32) {
         let profile = &self.config.profile;
         self.log(LogLevel::Start, "合并 IDE 设置并同步扩展");
-        let home = user_home();
+        let Some((home, appdata)) = self.settings_directories() else {
+            return;
+        };
 
         if self.config.include_npmrc_config {
             let npmrc = home.join(".npmrc");
@@ -1235,7 +1416,6 @@ if %errorlevel%==0 (
             return;
         }
 
-        let appdata = app_data(&home);
         for (label, directory) in [
             ("VS Code", appdata.join("Code").join("User")),
             ("Cursor", appdata.join("Cursor").join("User")),
@@ -1273,7 +1453,15 @@ if %errorlevel%==0 (
                 if available && !self.stopped() {
                     let result =
                         self.command(command, &["--install-extension", extension, "--force"], 120);
-                    self.record_extension_result(label, extension, &result);
+                    let inventory = result.succeeded().then(|| {
+                        crate::utils::inventory_command(
+                            command,
+                            &["--list-extensions", "--show-versions"],
+                            90,
+                            &self.cancellation,
+                        )
+                    });
+                    self.record_extension_result(label, extension, &result, inventory.as_ref());
                 }
             }
             self.progress(item_progress(start, end, index, extensions.len()));
@@ -1300,16 +1488,45 @@ if %errorlevel%==0 (
             } else {
                 self.log(
                     LogLevel::Error,
-                    format!("{provider} 已安装清单读取失败：{}", result.diagnostic()),
+                    format!(
+                        "{provider} 已安装清单读取失败：{:?} {:?}",
+                        result.state, result.exit_code
+                    ),
                 );
             }
             None
         }
     }
 
-    fn record_extension_result(&self, editor: &str, extension: &str, result: &CommandResult) {
+    fn record_extension_result(
+        &self,
+        editor: &str,
+        extension: &str,
+        result: &CommandResult,
+        inventory: Option<&CommandResult>,
+    ) {
         if result.succeeded() {
-            self.log(LogLevel::Ok, format!("{editor} 扩展：{extension}"));
+            if self.stopped() {
+                return;
+            }
+            if inventory.is_some_and(|check| {
+                check.succeeded()
+                    && matches!(
+                        studio_deployment::backup::installed_developer(
+                            "vscode",
+                            extension,
+                            &check.output
+                        ),
+                        Ok(true)
+                    )
+            }) {
+                self.log(LogLevel::Ok, format!("{editor} 扩展：{extension}"));
+            } else {
+                self.log(
+                    LogLevel::Error,
+                    format!("{editor} 扩展未通过安装清单核验：{extension}"),
+                );
+            }
         } else if !result.cancelled() {
             self.log(
                 LogLevel::Error,
@@ -1373,169 +1590,182 @@ if %errorlevel%==0 (
         }
 
         if managers.scoop {
-            let result = self.command("scoop.cmd", &["list"], 90);
-            let Some(listed) = self.checked_list_output("Scoop", &result) else {
+            if let Err(error) =
+                self.install_scoop_packages(&packages.scoop_tools, winget_end, scoop_end)
+            {
+                if !self.stopped() {
+                    self.log(LogLevel::Error, format!("Scoop 安装或核验失败：{error}"));
+                }
                 return;
-            };
-            for (index, tool) in packages.scoop_tools.iter().enumerate() {
-                if self.stopped() {
-                    return;
-                }
-                if package_is_listed(listed, tool) {
-                    self.log(LogLevel::Ok, format!("Scoop：{tool} 已安装"));
-                } else {
-                    self.install_provider_package(
-                        "Scoop",
-                        "scoop.cmd",
-                        &["install", tool],
-                        tool,
-                        900,
-                    );
-                }
-                self.progress(item_progress(
-                    winget_end,
-                    scoop_end,
-                    index,
-                    packages.scoop_tools.len(),
-                ));
             }
         } else if !packages.scoop_tools.is_empty() {
             self.unavailable_provider("Scoop");
             self.progress(scoop_end);
         }
 
-        let cargo_available = !packages.cargo_packages.is_empty()
-            && self.command("cargo", &["--version"], 30).succeeded();
-        if cargo_available {
-            let result = self.command("cargo", &["install", "--list"], 90);
-            let Some(listed) = self.checked_list_output("Cargo", &result) else {
+        for (kind, names, left, right) in [
+            ("cargo", &packages.cargo_packages, scoop_end, cargo_end),
+            ("npm", &packages.npm_globals, cargo_end, npm_end),
+            ("pip", &packages.pip_packages, npm_end, pip_end),
+            ("uv", &packages.uv_tools, pip_end, end),
+        ] {
+            if self.stopped() {
                 return;
-            };
-            for (index, package) in packages.cargo_packages.iter().enumerate() {
-                if self.stopped() {
-                    return;
-                }
-                if package_is_listed(listed, package) {
-                    self.log(LogLevel::Ok, format!("Cargo：{package} 已安装"));
-                } else {
-                    self.install_provider_package(
-                        "Cargo",
-                        "cargo",
-                        &["install", package, "--locked"],
-                        package,
-                        1_800,
+            }
+            if !names.is_empty() {
+                if let Err(error) = self.install_developer_group(kind, names, left, right)
+                    && !self.stopped()
+                {
+                    self.log(
+                        LogLevel::Error,
+                        format!("{kind} 安装或清单核验失败：{error}"),
                     );
                 }
-                self.progress(item_progress(
-                    scoop_end,
-                    cargo_end,
-                    index,
-                    packages.cargo_packages.len(),
-                ));
+                self.progress(right);
             }
-        } else if !packages.cargo_packages.is_empty() {
-            self.log(
-                LogLevel::Error,
-                "cargo 不可用，已跳过 Rust CLI；请确认 Rustlang.Rustup 安装成功。",
-            );
-            self.progress(cargo_end);
         }
+    }
 
-        let npm_available = !packages.npm_globals.is_empty()
-            && self.command("npm.cmd", &["--version"], 30).succeeded();
-        if npm_available {
-            for (index, package) in packages.npm_globals.iter().enumerate() {
-                if self.stopped() {
-                    return;
-                }
-                let installed = self
-                    .command("npm.cmd", &["list", "-g", package, "--depth=0"], 60)
-                    .succeeded();
-                if installed {
-                    self.log(LogLevel::Ok, format!("NPM：{package} 已安装"));
-                } else {
-                    self.install_provider_package(
-                        "NPM",
-                        "npm.cmd",
-                        &["install", "-g", package, "--loglevel=error"],
-                        package,
-                        900,
-                    );
-                }
-                self.progress(item_progress(
-                    cargo_end,
-                    npm_end,
-                    index,
-                    packages.npm_globals.len(),
-                ));
+    fn install_developer_group(
+        &self,
+        kind: &str,
+        packages: &[String],
+        start: f32,
+        end: f32,
+    ) -> anyhow::Result<()> {
+        use anyhow::{Context, ensure};
+        use studio_deployment::{backup, python_tools};
+        let (program, timeout, query) = match kind {
+            "cargo" => ("cargo", 1_800, vec!["install".into(), "--list".into()]),
+            "npm" => (
+                "npm.cmd",
+                900,
+                [
+                    "ls",
+                    "--global",
+                    "--json",
+                    "--long",
+                    "--depth=0",
+                    "--offline",
+                    "--no-progress",
+                    "--color=false",
+                    "--no-update-notifier",
+                ]
+                .map(String::from)
+                .to_vec(),
+            ),
+            "pip" => {
+                #[cfg(windows)]
+                studio_deployment::check_python_environment()?;
+                (
+                    "python",
+                    1_200,
+                    [
+                        "-E",
+                        "-P",
+                        "-m",
+                        "pip",
+                        "--disable-pip-version-check",
+                        "--no-input",
+                        "list",
+                        "--format=json",
+                    ]
+                    .map(String::from)
+                    .to_vec(),
+                )
             }
-        } else if !packages.npm_globals.is_empty() {
-            self.log(LogLevel::Error, "npm 不可用，已跳过全局 NPM 工具。");
-            self.progress(npm_end);
-        }
-
-        let python_available = !packages.pip_packages.is_empty()
-            && self.command("python", &["--version"], 30).succeeded();
-        if python_available {
-            let result = self.command("python", &["-m", "pip", "list", "--format=freeze"], 90);
-            let Some(listed) = self.checked_list_output("Pip", &result) else {
-                return;
-            };
-            for (index, package) in packages.pip_packages.iter().enumerate() {
-                if self.stopped() {
-                    return;
-                }
-                if python_package_is_listed(listed, package) {
-                    self.log(LogLevel::Ok, format!("Pip：{package} 已安装"));
+            "uv" => ("uv", 900, python_tools::list_args()),
+            _ => anyhow::bail!("Unknown developer provider"),
+        };
+        let prefix = if kind == "npm" {
+            Some(
+                crate::utils::npm_prefix()?
+                    .to_str()
+                    .context("Expected a Unicode npm prefix")?
+                    .to_owned(),
+            )
+        } else {
+            None
+        };
+        let query = query.iter().map(String::as_str).collect::<Vec<_>>();
+        install_missing(
+            packages,
+            || {
+                let result =
+                    crate::utils::inventory_command(program, &query, 90, &self.cancellation);
+                ensure!(
+                    result.succeeded(),
+                    "Inventory failed ({:?}, {:?})",
+                    result.state,
+                    result.exit_code
+                );
+                Ok(result.output)
+            },
+            |name, text| {
+                if let Some(prefix) = &prefix {
+                    backup::installed_npm(name, text, prefix)
                 } else {
-                    self.install_provider_package(
-                        "Pip",
-                        "python",
-                        &["-m", "pip", "install", package, "--quiet"],
-                        package,
-                        1_200,
-                    );
+                    backup::installed_developer(kind, name, text)
                 }
-                self.progress(item_progress(
-                    npm_end,
-                    pip_end,
-                    index,
-                    packages.pip_packages.len(),
-                ));
-            }
-        } else if !packages.pip_packages.is_empty() {
-            self.log(LogLevel::Error, "python 不可用，已跳过 Pip 包。");
-            self.progress(pip_end);
-        }
-
-        let uv_available =
-            !packages.uv_tools.is_empty() && self.command("uv", &["--version"], 30).succeeded();
-        if uv_available {
-            let result = self.command("uv", &["tool", "list"], 60);
-            let Some(listed) = self.checked_list_output("uv", &result) else {
-                return;
-            };
-            for (index, tool) in packages.uv_tools.iter().enumerate() {
-                if self.stopped() {
-                    return;
-                }
-                if package_is_listed(listed, tool) {
-                    self.log(LogLevel::Ok, format!("UV：{tool} 已安装"));
+            },
+            |name| {
+                let uv;
+                let args = match kind {
+                    "cargo" => vec!["install", name, "--locked"],
+                    "npm" => vec![
+                        "install",
+                        "--global",
+                        "--ignore-scripts",
+                        "--no-audit",
+                        "--no-fund",
+                        "--no-update-notifier",
+                        "--loglevel=error",
+                        "--",
+                        name,
+                    ],
+                    "pip" => vec![
+                        "-E",
+                        "-P",
+                        "-m",
+                        "pip",
+                        "--disable-pip-version-check",
+                        "--no-input",
+                        "install",
+                        "--user",
+                        "--only-binary=:all:",
+                        "--quiet",
+                        "--",
+                        name,
+                    ],
+                    "uv" => {
+                        uv = python_tools::install_args(name, None);
+                        uv.iter().map(String::as_str).collect()
+                    }
+                    _ => unreachable!(),
+                };
+                self.log(LogLevel::Info, format!("{kind} 安装：{name}"));
+                let result = self.command(program, &args, timeout);
+                ensure!(
+                    result.succeeded(),
+                    "{name} failed ({:?}, {:?}): {}",
+                    result.state,
+                    result.exit_code,
+                    result.diagnostic()
+                );
+                Ok(())
+            },
+            |index, name, changed| {
+                ensure!(!self.stopped(), "Cancelled");
+                let status = if changed {
+                    "已核实安装结果"
                 } else {
-                    self.install_provider_package(
-                        "UV",
-                        "uv",
-                        &["tool", "install", tool],
-                        tool,
-                        900,
-                    );
-                }
-                self.progress(item_progress(pip_end, end, index, packages.uv_tools.len()));
-            }
-        } else if !packages.uv_tools.is_empty() {
-            self.unavailable_provider("uv");
-            self.progress(end);
-        }
+                    "已安装"
+                };
+                self.log(LogLevel::Ok, format!("{kind}：{name} {status}"));
+                self.progress(item_progress(start, end, index, packages.len()));
+                Ok(())
+            },
+        )
     }
 
     fn step_ollama_models(&self) {
@@ -1553,6 +1783,21 @@ if %errorlevel%==0 (
             );
             let result = self.command("ollama", &["pull", model], 1_800);
             if result.succeeded() {
+                if self.stopped() {
+                    return;
+                }
+                let inventory =
+                    crate::utils::inventory_command("ollama", &["list"], 30, &self.cancellation);
+                if inventory.cancelled() {
+                    return;
+                }
+                if !model_installed(model, &inventory) {
+                    self.log(
+                        LogLevel::Error,
+                        format!("Ollama 模型未通过本地清单复核：{model}"),
+                    );
+                    return;
+                }
                 self.log(LogLevel::Ok, format!("Ollama 模型：{model}"));
             } else if !result.cancelled() {
                 self.log(
@@ -1949,124 +2194,57 @@ if %errorlevel%==0 (
     }
 
     fn install_winget_app(&self, id: &str, name: &str) -> bool {
-        let listed = self.command(
-            "winget.exe",
-            &["list", "--id", id, "-e", "--disable-interactivity"],
-            90,
-        );
-        if listed.succeeded()
-            && listed
-                .output
-                .to_ascii_lowercase()
-                .contains(&id.to_ascii_lowercase())
-        {
-            self.log(LogLevel::Ok, format!("WinGet：{name} 已安装"));
-            return true;
-        }
-
-        self.install_provider_package(
-            "WinGet",
-            "winget.exe",
-            &[
-                "install",
-                "--id",
-                id,
-                "-e",
-                "--source",
-                "winget",
-                "--silent",
-                "--disable-interactivity",
-            ],
-            name,
-            1_200,
-        )
+        self.install_winget_package(id, name, Source::Community)
     }
 
-    fn install_store_app(&self, product_id: &str, name: &str) -> bool {
-        let listed = self.command(
-            "winget.exe",
-            &["list", "--id", product_id, "-e", "--disable-interactivity"],
-            90,
-        );
-        if listed.succeeded()
-            && listed
-                .output
-                .to_ascii_lowercase()
-                .contains(&product_id.to_ascii_lowercase())
-        {
-            self.log(LogLevel::Ok, format!("Microsoft Store：{name} 已安装"));
-            return true;
-        }
-
-        self.install_provider_package(
-            "Microsoft Store",
-            "winget.exe",
-            &[
-                "install",
-                "--id",
-                product_id,
-                "-e",
-                "--source",
-                "msstore",
-                "--silent",
-                "--disable-interactivity",
-            ],
-            name,
-            1_200,
-        )
+    fn install_store_app(&self, id: &str, name: &str) -> bool {
+        self.install_winget_package(id, name, Source::Store)
     }
 
-    fn install_provider_package(
-        &self,
-        provider: &str,
-        program: &str,
-        args: &[&str],
-        name: &str,
-        timeout_secs: u64,
-    ) -> bool {
-        self.log(LogLevel::Info, format!("{provider} 安装：{name}"));
-        let first = self.command(program, args, timeout_secs);
-        if first.succeeded() {
-            self.log(LogLevel::Ok, format!("{provider}：{name}"));
-            return true;
-        }
-        if first.cancelled() {
-            self.stopped();
-            return false;
-        }
-        if first.state != CommandState::Exited {
-            self.log(
-                LogLevel::Error,
-                format!("{provider} 安装 {name} 未正常退出：{}", first.diagnostic()),
-            );
-            return false;
-        }
-
-        self.log(
-            LogLevel::Warn,
-            format!(
-                "{provider} 首次安装 {name} 失败，自动重试一次：{}",
-                first.diagnostic()
-            ),
-        );
-        let second = self.command(program, args, timeout_secs);
-        if second.succeeded() {
-            self.log(LogLevel::Ok, format!("{provider}：{name}（重试成功）"));
-            true
-        } else if second.cancelled() {
-            self.stopped();
-            false
-        } else {
-            self.log(
-                LogLevel::Error,
-                format!("{provider} 安装 {name} 失败：{}", second.diagnostic()),
-            );
-            false
+    fn install_winget_package(&self, id: &str, name: &str, source: Source) -> bool {
+        let provider = match source {
+            Source::Community => "WinGet",
+            Source::Store => "Microsoft Store",
+        };
+        let result = ensure_winget_package(id, source, |args, secs| {
+            if args[0] == "list" {
+                crate::utils::inventory_command("winget.exe", args, secs, &self.cancellation)
+            } else {
+                self.log(LogLevel::Info, format!("{provider} 安装：{name}"));
+                self.command("winget.exe", args, secs)
+            }
+        });
+        match result {
+            Ok(changed) => {
+                let state = if changed {
+                    "已核实安装结果"
+                } else {
+                    "已安装"
+                };
+                self.log(LogLevel::Ok, format!("{provider}：{name} {state}"));
+                true
+            }
+            Err(_) if self.stopped() => false,
+            Err(error) => {
+                self.log(
+                    LogLevel::Error,
+                    format!("{provider} 安装或核验 {name} 失败：{error}"),
+                );
+                false
+            }
         }
     }
 
     fn write_managed(&self, path: &Path, body: &str, label: &str) {
-        match update_managed_block(path, MANAGED_START, MANAGED_END, body) {
+        self.log_managed(
+            path,
+            label,
+            update_managed_block(path, MANAGED_START, MANAGED_END, body),
+        );
+    }
+
+    fn log_managed(&self, path: &Path, label: &str, result: std::io::Result<bool>) {
+        match result {
             Ok(true) => self.log(LogLevel::Ok, format!("{label} 已更新：{}", path.display())),
             Ok(false) => self.log(
                 LogLevel::Ok,
@@ -2080,17 +2258,24 @@ if %errorlevel%==0 (
     }
 }
 
-fn user_home() -> PathBuf {
-    std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-}
-
-fn app_data(home: &Path) -> PathBuf {
-    std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| home.join("AppData").join("Roaming"))
+// Parse exactly the candidate that will be published. A second review of a
+// different file or a substring search cannot exclude conflicting tables.
+fn update_cargo_mirror(path: &Path, registry: &str) -> std::io::Result<bool> {
+    let body = format!(
+        "[source.crates-io]\nreplace-with = 'ltsc-tools-mirror'\n\n[source.ltsc-tools-mirror]\nregistry = {registry:?}"
+    );
+    crate::utils::checked_managed_block(path, MANAGED_START, MANAGED_END, &body, |text| {
+        let invalid = || std::io::Error::other("Cannot safely merge Cargo source configuration");
+        let table = text.parse::<toml::Table>().map_err(|_| invalid())?;
+        let source = table.get("source").ok_or_else(invalid)?;
+        let field = |name: &str, key: &str| source.get(name)?.get(key)?.as_str();
+        if field("crates-io", "replace-with") != Some("ltsc-tools-mirror")
+            || field("ltsc-tools-mirror", "registry") != Some(registry)
+        {
+            return Err(invalid());
+        }
+        Ok(())
+    })
 }
 
 fn item_progress(start: f32, end: f32, index: usize, total: usize) -> f32 {
@@ -2099,39 +2284,6 @@ fn item_progress(start: f32, end: f32, index: usize, total: usize) -> f32 {
     } else {
         start + (end - start) * ((index + 1) as f32 / total as f32)
     }
-}
-
-fn scoop_bucket_is_listed(output: &str, bucket: &str) -> bool {
-    output
-        .lines()
-        .filter_map(|line| line.split_whitespace().next())
-        .any(|name| name.eq_ignore_ascii_case(bucket))
-}
-
-fn package_is_listed(output: &str, name: &str) -> bool {
-    let needle = name.to_ascii_lowercase();
-    output.lines().any(|line| {
-        let normalized = line
-            .trim()
-            .trim_start_matches(['├', '└', '─', '│', '+', '*', ' '])
-            .to_ascii_lowercase();
-        normalized.strip_prefix(&needle).is_some_and(|rest| {
-            rest.is_empty()
-                || rest
-                    .chars()
-                    .next()
-                    .is_some_and(|character| character.is_whitespace() || "@:v".contains(character))
-        })
-    })
-}
-
-fn python_package_is_listed(output: &str, name: &str) -> bool {
-    let normalized_name = name.replace('_', "-").to_ascii_lowercase();
-    output.lines().any(|line| {
-        line.split_once("==")
-            .map(|(package, _)| package.replace('_', "-").to_ascii_lowercase())
-            .is_some_and(|package| package == normalized_name)
-    })
 }
 
 fn ps_escape(value: &str) -> String {
@@ -2198,23 +2350,25 @@ fn parse_trim_states(text: &str) -> Option<[(&'static str, u32); 2]> {
 }
 
 fn merge_json_file(path: &Path, managed: &serde_json::Value) -> anyhow::Result<()> {
-    let mut existing = match crate::utils::read_config(path) {
-        Ok(content) if content.trim().is_empty() => serde_json::json!({}),
-        Ok(content) => serde_json::from_str(&content).map_err(|error| {
-            anyhow::anyhow!(
-                "{} 不是严格 JSON（可能含 JSONC 注释）；为避免破坏用户配置，已跳过：{}",
-                path.display(),
-                error
-            )
-        })?,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(error) => return Err(error.into()),
+    let previous = crate::utils::prior_config(path)?;
+    let mut existing = match previous.as_deref().filter(|s| !s.trim().is_empty()) {
+        Some(content) => {
+            studio_core::json::parse::<{ usize::MAX }>(content.as_bytes()).map_err(|error| {
+                anyhow::anyhow!(
+                    "{} 不是严格 JSON（可能含 JSONC 注释）；为避免破坏用户配置，已跳过：{}",
+                    path.display(),
+                    error
+                )
+            })?
+        }
+        None => serde_json::json!({}),
     };
     merge_json_value(&mut existing, managed);
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    crate::utils::write_preserving(path, serde_json::to_string_pretty(&existing)?.as_bytes())?;
+    crate::utils::write_reviewed(
+        path,
+        &serde_json::to_vec_pretty(&existing)?,
+        previous.as_deref().map(str::as_bytes),
+    )?;
     Ok(())
 }
 
@@ -2233,11 +2387,181 @@ fn merge_json_value(target: &mut serde_json::Value, managed: &serde_json::Value)
 mod tests {
     use super::{
         ScoopGitAction, SetupEvent, SetupOutcome, extract_guid, item_progress, merge_json_value,
-        package_is_listed, parse_disable_delete_notify, python_package_is_listed, run_setup_worker,
-        scoop_bucket_is_listed, scoop_git_action,
+        parse_disable_delete_notify, run_setup_worker, scoop_git_action,
     };
     use crate::config::SetupConfig;
     use crate::utils::CancellationToken;
+
+    #[test]
+    fn exact_installs_require_an_unambiguous_before_and_after_without_a_blind_retry() {
+        use super::{CommandResult, CommandState, Source, ensure_winget_package, winget};
+        for (source, id, origin) in [
+            (Source::Community, "Git.Git", "winget"),
+            (Source::Store, "9TEST0000001", "msstore"),
+        ] {
+            let check = |responses: Vec<CommandResult>, expected_writes: usize| {
+                let mut outputs = responses.into_iter();
+                let mut writes = 0;
+                let result = ensure_winget_package(id, source, |args, secs| {
+                    let install = args[0] == "install";
+                    assert_eq!(args, source.exact(id, install));
+                    assert_eq!(secs, if install { 1_200 } else { 90 });
+                    writes += usize::from(install);
+                    outputs.next().expect("unexpected command")
+                });
+                assert!(outputs.next().is_none());
+                assert_eq!(writes, expected_writes);
+                result
+            };
+            let response = |code: u32, out: &str| CommandResult {
+                state: CommandState::Exited,
+                exit_code: Some(code as i32),
+                output: out.into(),
+            };
+            let missing = || response(winget::NO_APPLICATIONS_FOUND, "没有软件包");
+            let row = |name: &str| {
+                response(
+                    0,
+                    &format!(
+                        "Name ID Version Source\n------------------------\n工具 {name} 1.5 {origin}\n"
+                    ),
+                )
+            };
+            let found = || row(id);
+            let unrelated = || row(&format!("{id}-LFS"));
+            let ambiguous = || row(&format!("{id} 7zip.7zip"));
+            assert!(check(vec![ambiguous()], 0).is_err());
+            assert!(check(vec![missing(), response(0, ""), ambiguous()], 1).is_err());
+            assert!(!check(vec![found()], 0).unwrap());
+            for code in [0, 0x8a15_0061, 0x8a15_010d, winget::UPDATE_NOT_APPLICABLE] {
+                assert!(check(vec![missing(), response(code, ""), found()], 1).unwrap());
+                for after in [missing(), unrelated(), response(5, "error")] {
+                    assert!(check(vec![missing(), response(code, ""), after], 1).is_err());
+                }
+            }
+            for bad in [
+                response(5, "failed"),
+                response(3010, "reboot"),
+                response(0, ""),
+                unrelated(),
+            ] {
+                assert!(check(vec![bad], 0).is_err());
+            }
+            for code in [5, 3010] {
+                assert!(check(vec![missing(), response(code, "")], 1).is_err());
+            }
+            for state in [
+                CommandState::Cancelled,
+                CommandState::TimedOut,
+                CommandState::OutputFailed,
+                CommandState::SpawnFailed,
+                CommandState::WaitFailed,
+            ] {
+                let bad = CommandResult { state, ..missing() };
+                assert!(check(vec![bad.clone()], 0).is_err());
+                assert!(check(vec![missing(), bad], 1).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn developer_packages_use_fresh_inventories_and_never_retry_writes() {
+        use super::install_missing;
+        use studio_deployment::backup::installed_developer;
+        let both = "ruff v1.0.0\n- ruff\nsecond v2.0.0\n- second\n";
+        let ruff = "ruff v1.0.0\n- ruff\n";
+        let second = "second v2.0.0\n- second\n";
+        let run = |slices: Vec<&str>, fail: bool, expected_writes: &[&str]| {
+            let mut snapshots = slices.into_iter();
+            let mut writes = Vec::new();
+            let mut confirmed = Vec::new();
+            let result = install_missing(
+                &["ruff".into(), "second".into()],
+                || Ok(snapshots.next().expect("unexpected inventory").to_owned()),
+                |name, text| installed_developer("uv", name, text),
+                |name| {
+                    writes.push(name.to_string());
+                    anyhow::ensure!(!fail, "partial install");
+                    Ok(())
+                },
+                |_, name, changed| {
+                    confirmed.push((name.to_owned(), changed));
+                    Ok(())
+                },
+            );
+            assert!(snapshots.next().is_none());
+            assert_eq!(writes, expected_writes);
+            if result.is_ok() {
+                assert_eq!(confirmed.len(), 2);
+            }
+            result
+        };
+        assert!(run(vec![both], false, &[]).is_ok());
+        assert!(run(vec!["", ruff, both], false, &["ruff", "second"]).is_ok());
+        assert!(run(vec![ruff, both], false, &["second"]).is_ok());
+        assert!(run(vec!["missing version"], false, &[]).is_err());
+        assert!(run(vec![ruff], true, &["second"]).is_err());
+        assert!(run(vec![ruff, ruff], false, &["second"]).is_err());
+        assert!(run(vec![ruff, second], false, &["second"]).is_err());
+        assert!(run(vec!["", "truncated"], false, &["ruff"]).is_err());
+    }
+
+    #[test]
+    fn cargo_mirror_merge_requires_a_valid_unambiguous_result() {
+        let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "legacy-cargo-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("config.toml");
+        let registry = "sparse+https://mirror.example.invalid/";
+        for input in [
+            "[source . 'crates-io']\nreplace-with='custom'\n",
+            "[source.ltsc-tools-mirror]\nregistry='custom'\n",
+            "[source]\ncrates-io={ replace-with='custom' }\n",
+            "unrelated = \"\"\"\n# >>> LTSC Tools managed >>>\n# <<< LTSC Tools managed <<<\n\"\"\"",
+        ] {
+            std::fs::write(&path, input).unwrap();
+            assert!(super::update_cargo_mirror(&path, registry).is_err());
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), input);
+        }
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        std::fs::write(&path, "[build]\njobs=2\n").unwrap();
+        assert!(super::update_cargo_mirror(&path, registry).unwrap());
+        assert!(!super::update_cargo_mirror(&path, registry).unwrap());
+        assert!(std::fs::read_to_string(&path).unwrap().contains("jobs=2"));
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[test]
+    fn ambiguous_settings_are_never_merged_or_backed_up_as_a_valid_change() {
+        let directory = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "legacy-editor-{}-{}",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        let before = br#"{"editor":{"x":true,"\u0078":false}}"#;
+        std::fs::write(&path, before).unwrap();
+        let wanted = serde_json::json!({"editor.fontSize":14});
+        assert!(super::merge_json_file(&path, &wanted).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), before);
+        assert_eq!(std::fs::read_dir(&directory).unwrap().count(), 1);
+        let good = "{\r\n \"editor\": {\"text\":\"合成\"}\r\n}\r\n";
+        std::fs::write(&path, good).unwrap();
+        super::merge_json_file(&path, &wanted).unwrap();
+        let content = std::fs::read_to_string(&path).unwrap();
+        assert!(content.contains("合成") && content.contains("editor.fontSize"));
+        let backup = std::fs::read_dir(&directory)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .find(|p| p != &path)
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(backup).unwrap(), good);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
 
     #[test]
     fn only_requested_providers_need_managers_and_failed_lists_never_prove_installed() {
@@ -2305,11 +2629,23 @@ mod tests {
             output: "install refused".into(),
             ..success.clone()
         };
-        engine.record_extension_result("VS Code", "publisher.extension", &success);
-        engine.record_extension_result("Cursor", "publisher.extension", &failure);
+        let installed = crate::utils::CommandResult {
+            output: "publisher.extension@1.2.3\n".into(),
+            ..success.clone()
+        };
+        engine.record_extension_result(
+            "VS Code",
+            "publisher.extension",
+            &success,
+            Some(&installed),
+        );
+        engine.record_extension_result("Cursor", "publisher.extension", &failure, None);
         assert_eq!(engine.errors.get(), 1);
         let events: Vec<_> = receiver.try_iter().collect();
         assert!(events.iter().any(|event| matches!(event, SetupEvent::Log(log) if log.level == crate::utils::LogLevel::Error && log.message.contains("Cursor") && log.message.contains("install refused"))));
+        engine.record_extension_result("Cursor", "publisher.extension", &success, Some(&success));
+        engine.record_extension_result("VS Code", "publisher.other", &success, Some(&installed));
+        assert_eq!(engine.errors.get(), 3);
         assert!(super::git_unset_succeeded(&success));
         assert!(!super::git_unset_succeeded(&failure));
         let missing = crate::utils::CommandResult {
@@ -2325,21 +2661,108 @@ mod tests {
     }
 
     #[test]
-    fn package_list_match_is_exact_across_provider_formats() {
-        let output = "git-filter-repo 2.47\ngit 2.53\nkimi-cli v1.49:\n├── @scope/tool@2.0";
-        assert!(package_is_listed(output, "git"));
-        assert!(package_is_listed(output, "kimi-cli"));
-        assert!(package_is_listed(output, "@scope/tool"));
-        assert!(!package_is_listed(output, "kimi"));
+    fn package_list_match_is_exact_across_provider_formats() -> anyhow::Result<()> {
+        use studio_deployment::backup::{installed_developer, installed_npm};
+        let state = super::parse_export(
+            r#"{"buckets":[{"Name":"main","Source":"https://github.com/ScoopInstaller/Main"}],"apps":[{"Name":"gitview","Version":"2.47","Source":"main"},{"Name":"git-filter-repo","Version":"2.53","Source":"main"}]}"#,
+        )?;
+        assert!(state.selected("gitview", None)?.is_some());
+        assert!(state.selected("git", None)?.is_none());
+        let cargo = "kimi-cli v1.49.0:\n    kimi.exe\n";
+        assert!(installed_developer("cargo", "kimi-cli", cargo)?);
+        assert!(!installed_developer("cargo", "kimi", cargo)?);
+        assert!(!installed_developer(
+            "cargo",
+            "git",
+            "gitview v1.0.0:\n   git.exe\n"
+        )?);
+        assert!(installed_developer("cargo", "kimi-cli", "kimi-cli v1.49.0:\n").is_err());
+        let npm = r#"{"path":"/npm","dependencies":{"@scope/tool":{"name":"@scope/tool","path":"/npm/node_modules/@scope/tool","version":"2.0.0"}}}"#;
+        assert!(installed_npm("@scope/tool", npm, "/npm")?);
+        assert!(!installed_npm("@scope/too", npm, "/npm")?);
+        assert!(installed_npm("@scope/tool", npm, "/elsewhere").is_err());
+        assert!(installed_npm("@scope/tool", "├── @scope/tool@2.0", "/npm").is_err());
+        Ok(())
     }
 
     #[test]
-    fn scoop_requires_main_bucket_on_fresh_install() {
-        assert!(!scoop_bucket_is_listed("Name Source\n---- ------", "main"));
-        assert!(scoop_bucket_is_listed(
-            "Name Source\nmain https://github.com/ScoopInstaller/Main",
-            "main"
-        ));
+    fn scoop_requires_main_bucket_on_fresh_install() -> anyhow::Result<()> {
+        use super::{ensure_buckets, parse_export};
+        let export = |count: usize| {
+            let buckets=super::BUCKETS[..count].iter().map(|name|serde_json::json!({"Name":name,"Source":format!("https://github.com/ScoopInstaller/{name}")})).collect::<Vec<_>>();
+            serde_json::json!({"apps":[],"buckets":buckets}).to_string()
+        };
+        let mut input = [0, 1, 2, 3].into_iter();
+        let mut adds = Vec::new();
+        ensure_buckets(
+            || parse_export(&export(input.next().unwrap())),
+            |name| {
+                adds.push(name.to_owned());
+                Ok(())
+            },
+        )?;
+        assert_eq!(adds, super::BUCKETS);
+        assert!(input.next().is_none());
+        let mut attempts = 0;
+        assert!(
+            ensure_buckets(
+                || parse_export(&export(0)),
+                |name| {
+                    assert_eq!(name, "main");
+                    attempts += 1;
+                    Ok(())
+                }
+            )
+            .is_err()
+        );
+        assert_eq!(attempts, 1);
+        let foreign = export(3).replace("github.com", "foreign.invalid");
+        assert!(
+            ensure_buckets(
+                || parse_export(&foreign),
+                |_| panic!("Never overwrite a foreign source")
+            )
+            .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn scoop_setup_does_not_override_an_incomplete_install_or_unqualified_manifest()
+    -> anyhow::Result<()> {
+        use super::{parse_export, scoop_installed, scoop_selection};
+        use std::fs;
+        let dir = studio_core::output::Workspace::new("scoop-state-")?;
+        let root = dir.path();
+        assert!(!scoop_installed(root)?);
+        fs::create_dir(root.join("shims"))?;
+        fs::write(root.join("shims/scoop.cmd"), b"fixture")?;
+        assert!(scoop_installed(root).is_err());
+        fs::create_dir_all(root.join("apps/scoop/current/bin"))?;
+        fs::write(
+            root.join("apps/scoop/current/bin/scoop.ps1"),
+            b"not executed",
+        )?;
+        assert!(scoop_installed(root)?);
+        let trusted = r#"{"apps":[],"buckets":[{"Name":"main","Source":"https://github.com/ScoopInstaller/Main.git"},{"Name":"extras","Source":"https://github.com/ScoopInstaller/Extras"}]}"#;
+        let state = parse_export(trusted)?;
+        assert!(scoop_selection(&state, root, "tool").is_err());
+        assert!(scoop_selection(&state, root, "../tool").is_err());
+        let add = |name: &str| -> anyhow::Result<()> {
+            let path = root.join("buckets").join(name).join("bucket");
+            fs::create_dir_all(&path)?;
+            fs::write(path.join("tool.json"), b"{}")?;
+            Ok(())
+        };
+        add("unknown")?;
+        assert!(scoop_selection(&state, root, "tool").is_err());
+        add("main")?;
+        assert_eq!(scoop_selection(&state, root, "tool")?, "main/tool");
+        add("extras")?;
+        assert!(scoop_selection(&state, root, "tool").is_err());
+        let foreign = trusted.replace("github.com", "foreign.invalid");
+        assert!(scoop_selection(&parse_export(&foreign)?, root, "tool").is_err());
+        Ok(())
     }
 
     #[test]
@@ -2356,11 +2779,23 @@ mod tests {
     }
 
     #[test]
-    fn pip_names_compare_with_normalized_separators() {
-        let output = "opencv-python==4.12\nPyWavelets==1.8";
-        assert!(python_package_is_listed(output, "opencv_python"));
-        assert!(python_package_is_listed(output, "pywavelets"));
-        assert!(!python_package_is_listed(output, "opencv"));
+    fn pip_names_compare_with_normalized_separators() -> anyhow::Result<()> {
+        use studio_deployment::backup::installed_developer;
+        let output =
+            r#"[{"name":"opencv-python","version":"4.12"},{"name":"PyWavelets","version":"1.8"}]"#;
+        for name in [
+            "opencv_python",
+            "opencv...python",
+            "PyWavelets",
+            "pywavelets",
+        ] {
+            assert!(installed_developer("pip", name, output)?);
+        }
+        assert!(!installed_developer("pip", "opencv", output)?);
+        let editable =
+            r#"[{"name":"opencv-python","version":"4.12","editable_project_location":"local"}]"#;
+        assert!(installed_developer("pip", "opencv-python", editable).is_err());
+        Ok(())
     }
 
     #[test]
@@ -2389,6 +2824,24 @@ mod tests {
             parse_disable_delete_notify("ReFS DisableDeleteNotify = 1"),
             Some(1)
         );
+    }
+
+    #[test]
+    fn model_success_requires_matching_inventory_and_a_successful_probe() {
+        let mut inventory = crate::utils::CommandResult {
+            state: crate::utils::CommandState::Exited,
+            exit_code: Some(0),
+            output: "NAME ID SIZE MODIFIED\nqwen2.5-coder:latest abcd12345678 2 GB now\n".into(),
+        };
+        assert!(super::model_installed("qwen2.5-coder", &inventory));
+        assert!(super::model_installed("library/qwen2.5-coder", &inventory));
+        assert!(!super::model_installed("qwen2.5-coder:beta", &inventory));
+        assert!(!super::model_installed("team/qwen2.5-coder", &inventory));
+        inventory.exit_code = Some(1);
+        assert!(!super::model_installed("qwen2.5-coder", &inventory));
+        inventory.exit_code = Some(0);
+        inventory.output.push_str("--unsafe\n");
+        assert!(!super::model_installed("qwen2.5-coder", &inventory));
     }
 
     #[test]

@@ -5,9 +5,9 @@ use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, DirBuilder, File, FileTimes, Metadata, OpenOptions, Permissions},
-    io::{self, Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs::{self, DirBuilder, File, Metadata},
+    io,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -46,30 +46,7 @@ fn unique_files<'de, D>(input: D) -> std::result::Result<BTreeMap<String, String
 where
     D: serde::Deserializer<'de>,
 {
-    struct Visitor;
-    impl<'de> serde::de::Visitor<'de> for Visitor {
-        type Value = BTreeMap<String, String>;
-
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("distinct installed profile paths")
-        }
-
-        fn visit_map<M: serde::de::MapAccess<'de>>(
-            self,
-            mut input: M,
-        ) -> std::result::Result<Self::Value, M::Error> {
-            let mut files = BTreeMap::new();
-            while let Some((path, hash)) = input.next_entry()? {
-                if files.len() == MAX_ASSETS || files.insert(path, hash).is_some() {
-                    return Err(serde::de::Error::custom(
-                        "duplicate or excessive installed paths",
-                    ));
-                }
-            }
-            Ok(files)
-        }
-    }
-    input.deserialize_map(Visitor)
+    studio_core::json::unique_map::<_, _, MAX_ASSETS>(input)
 }
 
 #[derive(Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
@@ -124,12 +101,7 @@ fn digest(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn hex(value: &str, length: usize) -> bool {
-    value.len() == length
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || matches!(byte, b'a'..=b'f'))
-}
+use studio_core::revision::valid_hex as hex;
 
 fn mapping(source: &str) -> Result<String> {
     let (category, name) = source.split_once('/').context("Invalid profile source")?;
@@ -297,10 +269,7 @@ fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
         "Unsafe profile file: {}",
         path.display()
     );
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let file = studio_core::input::open(path, LIMIT, studio_core::input::Access::Snapshot)?;
     let same = |other: &Metadata| {
         other.is_file()
             && other.dev() == info.dev()
@@ -318,8 +287,7 @@ fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
         "Profile file changed while opening: {}",
         path.display()
     );
-    let mut bytes = Vec::new();
-    (&mut file).take(LIMIT + 1).read_to_end(&mut bytes)?;
+    let bytes = studio_core::input::bounded(&file, LIMIT)?;
     ensure!(
         bytes.len() as u64 == info.len()
             && same(&file.metadata()?)
@@ -337,7 +305,8 @@ fn snapshot(path: &Path) -> Result<Option<Snapshot>> {
 pub(super) fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<Option<T>> {
     snapshot(path)?
         .map(|file| {
-            serde_json::from_slice(&file.bytes).with_context(|| format!("Read {}", path.display()))
+            studio_core::json::decode(&file.bytes)
+                .with_context(|| format!("Read {}", path.display()))
         })
         .transpose()
 }
@@ -387,27 +356,55 @@ fn pending(state: &Path) -> Result<()> {
     Ok(())
 }
 
+// Hash exactly the bytes that were decoded. The engine receipt and the
+// profile installer must use the same mapping and ownership checks.
+fn checked_manifest(path: &Path) -> Result<(Manifest, String)> {
+    let file = snapshot(path)?.context("Missing profile manifest")?;
+    let manifest: Manifest =
+        studio_core::json::decode(&file.bytes).context("Invalid profile manifest")?;
+    ensure!(
+        manifest.version == 1 && (1..=MAX_ASSETS).contains(&manifest.files.len()),
+        "Invalid profile manifest"
+    );
+    let mut seen = BTreeSet::new();
+    for asset in &manifest.files {
+        check_asset(asset, &mut seen)?;
+    }
+    Ok((manifest, digest(&file.bytes)))
+}
+
+pub(super) fn receipt_assets(
+    path: &Path,
+    required: &[&str],
+) -> Result<(u32, String, BTreeMap<String, String>)> {
+    let (manifest, hash) = checked_manifest(path)?;
+    let assets: BTreeMap<_, _> = manifest
+        .files
+        .into_iter()
+        .filter(|a| required.contains(&a.destination.as_str()))
+        .map(|a| (a.destination, a.sha256))
+        .collect();
+    ensure!(
+        assets.len() == required.len(),
+        "Missing or duplicate profile receipt assets"
+    );
+    Ok((manifest.version.into(), hash, assets))
+}
+
 fn plan(source: &Path, home: &Path) -> Result<Plan> {
     root(source)?;
     root(home)?;
     pending(&safe_path(home, STATE)?)?;
     let previous = installed(home)?;
-    let manifest = read_json::<Manifest>(&safe_path(source, "manifest.json")?)?
-        .context("Missing profile manifest")?;
-    ensure!(
-        manifest.version == 1 && (1..=MAX_ASSETS).contains(&manifest.files.len()),
-        "Invalid profile manifest"
-    );
+    let (manifest, _) = checked_manifest(&safe_path(source, "manifest.json")?)?;
     let mut plan = Plan {
         desired: BTreeMap::new(),
         previous,
         changes: Vec::new(),
         unchanged: 0,
     };
-    let mut seen = BTreeSet::new();
     let mut total = 0u64;
     for asset in manifest.files {
-        check_asset(&asset, &mut seen)?;
         let desired = snapshot(&safe_path(source, &asset.source)?)?
             .context("Missing source profile asset")?
             .bytes;
@@ -470,46 +467,50 @@ fn sync_dir(path: &Path) -> Result<()> {
 }
 
 fn ensure_dirs(root: &Path, path: &Path) -> Result<()> {
-    let mut current = root.to_path_buf();
-    for component in path.strip_prefix(root)?.components() {
-        current.push(component);
-        match DirBuilder::new().mode(0o700).create(&current) {
-            Ok(()) => sync_dir(current.parent().context("Missing directory parent")?)?,
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => (),
-            Err(error) => return Err(error.into()),
-        }
-        ensure!(
-            metadata(&current)?.is_some_and(|info| info.is_dir() && info.mode() & 0o022 == 0),
-            "Unsafe profile directory: {}",
-            current.display()
-        );
-    }
+    use studio_core::output::{Directories, user_directories};
+    // Existing profile checks use the effective account. Also require the
+    // real account to own the same tree before making any directories.
+    ensure!(metadata(root)?.is_some(), "Missing profile root");
+    user_directories(root, path.strip_prefix(root)?, Directories::Create)?;
     Ok(())
 }
 
 fn atomic(path: &Path, bytes: &[u8], mode: u32, timestamp: Option<i128>) -> Result<()> {
-    let parent = path.parent().context("Missing profile file parent")?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(".topgrade-profile.")
-        .tempfile_in(parent)?;
-    staged.write_all(bytes)?;
-    staged
-        .as_file()
-        .set_permissions(Permissions::from_mode(mode))?;
-    if let Some(timestamp) = timestamp {
-        let nanos = u64::try_from(timestamp.unsigned_abs())?;
-        let when = if timestamp < 0 {
-            UNIX_EPOCH - Duration::from_nanos(nanos)
-        } else {
-            UNIX_EPOCH + Duration::from_nanos(nanos)
-        };
-        staged
-            .as_file()
-            .set_times(FileTimes::new().set_accessed(when).set_modified(when))?;
-    }
-    staged.as_file().sync_all()?;
-    staged.persist(path)?;
-    sync_dir(parent)
+    publish_snapshot(path, bytes, mode, timestamp, snapshot(path)?.as_ref())
+}
+
+fn publish_snapshot(
+    path: &Path,
+    bytes: &[u8],
+    mode: u32,
+    timestamp: Option<i128>,
+    expected: Option<&Snapshot>,
+) -> Result<()> {
+    use studio_core::output::{Policy, publish_unix};
+    let when = if let Some(timestamp) = timestamp {
+        let duration = Duration::from_nanos(u64::try_from(timestamp.unsigned_abs())?);
+        Some(
+            if timestamp < 0 {
+                UNIX_EPOCH.checked_sub(duration)
+            } else {
+                UNIX_EPOCH.checked_add(duration)
+            }
+            .context("Unsupported profile time")?,
+        )
+    } else {
+        None
+    };
+    let policy = Policy::Reviewed(expected.map(|old| old.bytes.as_slice()));
+    publish_unix(path, bytes, policy, mode, when, |_| {
+        let latest = snapshot(path).map_err(io::Error::other)?;
+        if latest.as_ref() != expected {
+            return Err(io::Error::other(
+                "Profile destination changed while staging",
+            ));
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
 fn write_json(path: &Path, data: &impl Serialize) -> Result<()> {
@@ -532,23 +533,12 @@ pub(super) fn lock(home: &Path) -> Result<(PathBuf, ProfileLock)> {
     let state = safe_path(home, STATE)?;
     ensure_dirs(home, &state)?;
     let lock_path = safe_path(&state, "lock")?;
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(lock_path)?;
-    let info = file.metadata()?;
+    let file = studio_core::locking::lock_private_state(&lock_path)
+        .context("Cannot acquire the profile installer lock")?;
     ensure!(
-        info.is_file()
-            && info.nlink() == 1
-            && info.mode() & 0o077 == 0
-            && info.uid() == unsafe { libc::geteuid() },
-        "Unsafe profile lock"
+        file.metadata()?.uid() == unsafe { libc::geteuid() },
+        "Unsafe profile lock owner"
     );
-    file.try_lock().context("Profile installer is busy")?;
     Ok((state, ProfileLock(file)))
 }
 
@@ -568,7 +558,7 @@ fn prepare(state: &Path, id: &str, plan: &Plan) -> Result<(PathBuf, Journal)> {
     for (index, change) in plan.changes.iter().enumerate() {
         let name = index.to_string();
         if let Some(before) = &change.before {
-            atomic(&backup.join(&name), &before.bytes, 0o600, None)?;
+            publish_snapshot(&backup.join(&name), &before.bytes, 0o600, None, None)?;
         }
         journal.files.push(Row {
             asset: change.asset.clone(),
@@ -614,7 +604,13 @@ fn apply(source: &Path, home: &Path) -> Result<Value> {
                 change.asset.destination
             );
             ensure_dirs(home, target.parent().context("Missing target parent")?)?;
-            atomic(&target, &change.desired, change.asset.mode, None)?;
+            publish_snapshot(
+                &target,
+                &change.desired,
+                change.asset.mode,
+                None,
+                change.before.as_ref(),
+            )?;
         }
         for (destination, (hash, mode)) in &plan.desired {
             let target = safe_path(home, destination)?;
@@ -760,7 +756,13 @@ fn rollback(home: &Path, state: &Path, id: &str) -> Result<Value> {
             "Profile destination changed during rollback"
         );
         if let Some(before) = before {
-            atomic(&target, &before.bytes, before.mode, Some(before.mtime_ns))?;
+            publish_snapshot(
+                &target,
+                &before.bytes,
+                before.mode,
+                Some(before.mtime_ns),
+                current.as_ref(),
+            )?;
             ensure!(
                 snapshot(&target)? == Some(before),
                 "Profile rollback readback failed"

@@ -22,9 +22,11 @@ pub mod network;
 pub mod npm_tools;
 #[cfg(any(windows, test))]
 mod pip;
-#[cfg(any(windows, target_os = "macos", test))]
 mod process;
 pub mod python_tools;
+#[cfg(all(test, any(windows, target_os = "macos", target_os = "linux")))]
+mod runtime_tests;
+mod scoop_bootstrap;
 pub mod scoop_tools;
 mod storage;
 pub mod toolchains;
@@ -36,6 +38,8 @@ mod windows;
 
 pub use developer_ids::normalize_pip_id;
 pub use history::{HistoryEvidence, HistoryRecord, HistoryTask, history};
+#[cfg(windows)]
+pub use pip::check_environment as check_python_environment;
 pub use storage::{NotificationState, StorageStatus};
 
 pub const MAX_SESSION_TASKS: usize = 128;

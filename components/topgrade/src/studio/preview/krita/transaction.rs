@@ -1,13 +1,9 @@
 use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::CString,
     fs::{self, File, OpenOptions, Permissions},
-    io::{Read, Seek, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
-    },
+    io::Read,
+    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Path, PathBuf},
 };
 
@@ -63,43 +59,22 @@ pub(super) fn read_private(path: &Path, limit: u64) -> Result<Option<Vec<u8>>> {
     if !super::super::super::exists(path)? {
         return Ok(None);
     }
-    let file = super::super::super::open_file(path, true, limit)?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "Krita state exceeds its limit");
-    Ok(Some(bytes))
+    Ok(Some(crate::studio::read_owned(path, true, limit)?))
 }
 
 pub(super) fn state_digest(bytes: &[u8]) -> Result<String> {
-    let mut file = tempfile::tempfile()?;
-    file.write_all(bytes)?;
-    file.rewind()?;
-    super::super::super::sha256(file)
-}
-
-fn private_temp(path: &Path, bytes: &[u8]) -> Result<tempfile::NamedTempFile> {
-    let parent = path.parent().context("Missing Krita state directory")?;
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(bytes)?;
-    file.as_file().sync_all()?;
-    Ok(file)
+    Ok(studio_core::input::sha256(bytes, bytes.len() as u64)?)
 }
 
 pub(super) fn create_journal(path: &Path, bytes: &[u8], stage: tempfile::TempDir) -> Result<()> {
-    private_temp(path, bytes)?.persist_noclobber(path)?;
-    // Once the journal is visible, recovery owns this stage, even if directory sync fails.
-    let _journal_owned_stage = stage.keep();
-    sync_parent(path)
+    studio_core::output::create_journal(path, bytes, || {
+        let _journal_owned_stage = stage.keep();
+    })?;
+    Ok(())
 }
 
 pub(super) fn write_private(path: &Path, bytes: &[u8], replace: bool) -> Result<()> {
-    let file = private_temp(path, bytes)?;
-    if replace {
-        file.persist(path)?;
-    } else {
-        file.persist_noclobber(path)?;
-    }
-    sync_parent(path)
+    crate::maintenance::state::publish(path, bytes, replace)
 }
 
 fn sync_parent(path: &Path) -> Result<()> {
@@ -108,15 +83,7 @@ fn sync_parent(path: &Path) -> Result<()> {
 }
 
 pub(super) fn swap(left: &Path, right: &Path) -> Result<()> {
-    let left_name = CString::new(left.as_os_str().as_bytes())?;
-    let right_name = CString::new(right.as_os_str().as_bytes())?;
-    // APFS exchanges both names atomically; neither application is removed.
-    let result = unsafe { nix::libc::renamex_np(left_name.as_ptr(), right_name.as_ptr(), nix::libc::RENAME_SWAP) };
-    ensure!(
-        result == 0,
-        "Could not exchange Krita bundles: {}",
-        std::io::Error::last_os_error()
-    );
+    crate::maintenance::state::move_directory(left, right, true).wrap_err("Could not exchange Krita bundles")?;
     sync_app_dirs(left, right)
 }
 
@@ -174,13 +141,18 @@ fn retire_stage(root: &Path, staged: &Path, identity: &Cleanup, inactive: &Finge
         let finder = root.join(".DS_Store");
         match fs::symlink_metadata(&finder) {
             Ok(meta) if meta.is_file() && meta.uid() == nix::unistd::getuid().as_raw() && meta.nlink() == 1 => {
-                let file = OpenOptions::new()
-                    .read(true)
-                    .custom_flags(nix::libc::O_NOFOLLOW)
-                    .open(&finder)?;
+                let file = studio_core::input::open_regular(&finder)?;
+                ensure!(
+                    studio_core::input::unchanged(&meta, &file.metadata()?)?,
+                    "Finder metadata changed"
+                );
                 let mut header = Vec::new();
                 file.take(8).read_to_end(&mut header)?;
                 if header == b"\0\0\0\x01Bud1" {
+                    ensure!(
+                        studio_core::input::unchanged(&meta, &finder.symlink_metadata()?)?,
+                        "Finder metadata changed"
+                    );
                     fs::remove_file(&finder)?;
                 }
             }
@@ -212,7 +184,7 @@ fn recover_with_probe(
     let Some(mut bytes) = read_private(journal_path, 64 * 1024)? else {
         return Ok(());
     };
-    let mut journal: Journal = serde_json::from_slice(&bytes)?;
+    let mut journal: Journal = crate::strict_json::decode(&bytes)?;
     let root = journal.staged.parent().context("Invalid Krita stage in journal")?;
     ensure!(
         root.parent() == app.parent()
@@ -246,8 +218,13 @@ fn recover_with_probe(
             read_private(journal_path, 64 * 1024)?.as_deref() == Some(&bytes),
             "Krita journal changed"
         );
-        bytes = serde_json::to_vec(&journal)?;
-        write_private(journal_path, &bytes, true)?;
+        let next = serde_json::to_vec(&journal)?;
+        crate::maintenance::state::publish_with(
+            journal_path,
+            &next,
+            studio_core::output::Policy::Reviewed(Some(&bytes)),
+        )?;
+        bytes = next;
     }
     let inactive = if current == journal.next && digest == journal.next_state {
         &journal.before

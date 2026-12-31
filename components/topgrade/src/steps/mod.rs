@@ -5,6 +5,7 @@ pub mod git;
 pub mod go;
 pub mod kakoune;
 pub mod node;
+pub mod ollama;
 pub mod os;
 pub mod powershell;
 pub mod remote;

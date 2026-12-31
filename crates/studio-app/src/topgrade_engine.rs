@@ -8,9 +8,7 @@ mod upstream;
 mod mac {
     use super::{profile, upstream};
     use anyhow::{Context, Result, bail, ensure};
-    use serde::{Deserialize, Serialize};
     use std::{
-        collections::BTreeMap,
         fs,
         io::{self, ErrorKind, Read, Seek},
         os::fd::AsRawFd,
@@ -19,59 +17,26 @@ mod mac {
         process::{Command, Output},
         sync::atomic::{AtomicBool, Ordering},
     };
+    use studio_core::revision::valid_hex as hexadecimal;
     use studio_deployment::maintenance::{
         account_home, acquire_engine_activation_lock, acquire_mutation_lock, sha256_file,
     };
 
     const PROFILE: &str = "profiles/macos";
+    const NATIVE_TARGET: &str = "aarch64-apple-darwin";
     const LAST_STUDIO_COMMIT: &str = "83e12253e6d29317e95c02edb056ff48943d6825";
     const LAST_STUDIO_COMPONENT: &str = "1fd1b474e181a2ad14f0c7afd8222d89e0d04859";
     const FORK_HANDOVER: &str = "7c911563fbd7f27fd223d077c8406208ac3823a9";
-    const RECEIPT_XATTR: &std::ffi::CStr = c"org.devenv-studio.topgrade-engine";
-    const ASSETS: [&str; 5] = [
-        ".config/topgrade.toml",
-        ".config/topgrade.d/90-brew-headsync.toml",
-        ".config/topgrade.d/90-skills-coverage.toml",
-        ".config/topgrade.d/90-xcode-beta-select.toml",
-        ".config/topgrade.d/95-skills-unattended.toml",
-    ];
+    use studio_deployment::maintenance::{
+        ENGINE_ASSETS as ASSETS, ENGINE_RECEIPT_LIMIT, ENGINE_RECEIPT_XATTR as RECEIPT_XATTR,
+        EngineReceipt as Receipt,
+    };
     static INTERRUPTED: AtomicBool = AtomicBool::new(false);
-
-    #[derive(Deserialize)]
-    struct Manifest {
-        version: u32,
-        files: Vec<Asset>,
-    }
-
-    #[derive(Deserialize)]
-    struct Asset {
-        destination: String,
-        sha256: String,
-    }
-
-    #[derive(Debug, Eq, PartialEq, Serialize, Deserialize)]
-    #[serde(deny_unknown_fields)]
-    struct Receipt {
-        schema_version: u32,
-        studio_commit: String,
-        component_tree: String,
-        binary_sha256: String,
-        profile_sha256: String,
-        profile_version: u32,
-        assets: BTreeMap<String, String>,
-    }
 
     struct Prepared {
         binary: PathBuf,
         receipt: Receipt,
         profile: Option<PathBuf>,
-    }
-
-    fn hexadecimal(value: &str, size: usize) -> bool {
-        value.len() == size
-            && value
-                .bytes()
-                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
     }
 
     extern "C" fn signal(_: libc::c_int) {
@@ -293,10 +258,7 @@ mod mac {
     }
 
     fn binary_file(path: &Path, uid: u32) -> Result<fs::File> {
-        let file = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let file = studio_core::input::open_regular(path)?;
         let meta = file.metadata()?;
         ensure!(
             meta.is_file()
@@ -311,7 +273,7 @@ mod mac {
     }
 
     fn read_receipt(file: &fs::File) -> Result<Option<Receipt>> {
-        let mut bytes = vec![0u8; 64 * 1024];
+        let mut bytes = vec![0u8; ENGINE_RECEIPT_LIMIT];
         // SAFETY: The open descriptor and the writable buffer stay live for the syscall.
         let size = unsafe {
             libc::fgetxattr(
@@ -332,11 +294,12 @@ mod mac {
         }
         bytes.truncate(usize::try_from(size)?);
         Ok(Some(
-            serde_json::from_slice(&bytes).context("Invalid Topgrade executable receipt")?,
+            Receipt::decode(&bytes).context("Invalid Topgrade executable receipt")?,
         ))
     }
 
     fn write_receipt(file: &fs::File, receipt: &Receipt) -> Result<()> {
+        receipt.validate()?;
         let bytes = serde_json::to_vec(receipt)?;
         // SAFETY: The open descriptor and the immutable byte buffer stay live for the syscall.
         let result = unsafe {
@@ -361,32 +324,18 @@ mod mac {
     }
 
     fn receipt(binary: &Path, revision: &str, tree: &str, manifest: &Path) -> Result<Receipt> {
-        let data: Manifest = serde_json::from_slice(&fs::read(manifest)?)?;
+        let (profile_version, profile_sha256, assets) = profile::receipt_assets(manifest, &ASSETS)?;
         ensure!(
-            data.version == 1,
-            "Invalid Topgrade profile manifest version"
+            sha256_file(manifest)? == profile_sha256,
+            "Profile manifest changed after receipt inspection"
         );
-        let assets = ASSETS
-            .iter()
-            .map(|asset| {
-                let mut matches = data.files.iter().filter(|row| row.destination == *asset);
-                let row = matches
-                    .next()
-                    .with_context(|| format!("Missing profile asset {asset}"))?;
-                ensure!(
-                    matches.next().is_none() && hexadecimal(&row.sha256, 64),
-                    "Invalid profile asset {asset}"
-                );
-                Ok(((*asset).to_owned(), row.sha256.clone()))
-            })
-            .collect::<Result<_>>()?;
         Ok(Receipt {
             schema_version: 1,
             studio_commit: revision.to_owned(),
             component_tree: tree.to_owned(),
             binary_sha256: sha256_file(binary)?,
-            profile_sha256: sha256_file(manifest)?,
-            profile_version: data.version,
+            profile_sha256,
+            profile_version,
             assets,
         })
     }
@@ -413,18 +362,44 @@ mod mac {
         Ok(source)
     }
 
+    // A configured Cargo target changes the layout even on a native build.
+    // The private stage must contain a single release binary for this host.
+    fn native_cli_output(target: &Path) -> Result<PathBuf> {
+        const OUTPUT: &str = "topgrade-release/topgrade";
+        let native = target.join(NATIVE_TARGET);
+        let compiled = native.join(OUTPUT);
+        ensure!(
+            entry(&compiled)?.is_some_and(|meta| meta.is_file()),
+            "Missing {NATIVE_TARGET} Topgrade output"
+        );
+        ensure!(
+            entry(&target.join(OUTPUT))?.is_none(),
+            "Unexpected host copy of Topgrade"
+        );
+        for dir in fs::read_dir(target)? {
+            let dir = dir?;
+            if dir.path() != native && dir.file_type()?.is_dir() {
+                ensure!(
+                    entry(&dir.path().join(OUTPUT))?.is_none(),
+                    "Unexpected second target for Topgrade"
+                );
+            }
+        }
+        Ok(compiled)
+    }
+
     // Cargo may hard-link its final binary to the artifact directory. The installable
     // copy must have its own inode so its receipt can never modify a build artifact.
     fn stage_compiler_output(compiled: &Path, binary: &Path) -> Result<()> {
-        use sha2::{Digest, Sha256};
         ensure!(
             compiled.canonicalize()? == compiled,
             "Unexpected compiler output path"
         );
-        let mut input = fs::OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(compiled)?;
+        let mut input = studio_core::input::open(
+            compiled,
+            studio_deployment::maintenance::MAX_ENGINE_BYTES,
+            studio_core::input::Access::Snapshot,
+        )?;
         let before = input.metadata()?;
         ensure!(
             before.is_file()
@@ -442,15 +417,30 @@ mod mac {
             &mut dest,
         )?;
         input.rewind()?;
-        let mut hash = Sha256::new();
-        let hashed = io::copy(&mut input.take(before.len() + 1), &mut hash)?;
+        let hash = studio_core::input::sha256(input, before.len())?;
         ensure!(
             copied == before.len()
-                && hashed == copied
                 && same_entry(Some(&before), entry(compiled)?.as_ref())
-                && format!("{:x}", hash.finalize()) == sha256_file(binary)?,
+                && hash == sha256_file(binary)?,
             "Staged Topgrade executable differs from the compiler output"
         );
+        Ok(())
+    }
+
+    // Keep the activation lock throughout. The integration binaries take the
+    // account-wide maintenance lock themselves, even with a disposable HOME.
+    fn test_cli(
+        maintenance: &mut fs::File,
+        tests: impl FnOnce() -> Result<()>,
+        reacquire: impl FnOnce() -> Result<fs::File>,
+    ) -> Result<()> {
+        maintenance
+            .unlock()
+            .context("Yield maintenance lock to CLI tests")?;
+        tests()?;
+        // Re-open and validate the current lock file and pending journals.
+        // Contention or an interrupted run must prevent activation.
+        *maintenance = reacquire().context("Recheck maintenance state after CLI tests")?;
         Ok(())
     }
 
@@ -460,11 +450,28 @@ mod mac {
         tree: &str,
         stage: &Path,
         home: &Path,
+        maintenance: &mut fs::File,
     ) -> Result<Prepared> {
         let source = export_tracked_source(checkout, revision, stage)?;
+        // Tests run as the installer user, but must not load their live profile.
+        let sandbox = stage.join("test-home");
+        fs::create_dir(&sandbox)?;
+        let isolate = |cmd: &mut Command| {
+            cmd.env("HOME", &sandbox)
+                .env("XDG_CONFIG_HOME", sandbox.join(".config"))
+                .env("XDG_CACHE_HOME", sandbox.join(".cache"))
+                .env("XDG_DATA_HOME", sandbox.join(".local/share"))
+                .env("XDG_STATE_HOME", sandbox.join(".local/state"));
+            for (key, default) in [("RUSTUP_HOME", ".rustup"), ("CARGO_HOME", ".cargo")] {
+                if std::env::var_os(key).is_none() {
+                    cmd.env(key, home.join(default));
+                }
+            }
+        };
+        let mut brew = Command::new("/opt/homebrew/bin/brew");
+        isolate(&mut brew);
         status(
-            Command::new("/opt/homebrew/bin/brew")
-                .current_dir(&source)
+            brew.current_dir(&source)
                 .args(["ruby", "scripts/test_jpeg_xl_transaction.rb"])
                 .env("HOMEBREW_NO_AUTO_UPDATE", "1")
                 .env("HOMEBREW_NO_INSTALL_FROM_API", "1"),
@@ -473,11 +480,14 @@ mod mac {
         let component = source.join("components/topgrade");
         let target = stage.join("target");
         let run_cargo = |args: &[&str], action| -> Result<()> {
+            let mut cargo = Command::new(home.join(".cargo/bin/cargo"));
+            isolate(&mut cargo);
             status(
-                Command::new(home.join(".cargo/bin/cargo"))
+                cargo
                     .current_dir(&source)
                     .arg("+nightly")
                     .args(args)
+                    .args(["--target", NATIVE_TARGET])
                     .args(["--locked", "--package", "topgrade", "--target-dir"])
                     .arg(&target)
                     .env("CARGO_BUILD_BUILD_DIR", &target)
@@ -485,7 +495,12 @@ mod mac {
                 action,
             )
         };
-        run_cargo(&["test"], "Test the tracked Topgrade component")?;
+        run_cargo(&["test", "--no-run"], "Compile the tracked Topgrade tests")?;
+        test_cli(
+            maintenance,
+            || run_cargo(&["test"], "Test the tracked Topgrade component"),
+            acquire_mutation_lock,
+        )?;
         run_cargo(
             &[
                 "build",
@@ -496,7 +511,7 @@ mod mac {
             ],
             "Build Topgrade with Rustup Nightly",
         )?;
-        let compiled = target.join("topgrade-release/topgrade");
+        let compiled = native_cli_output(&target)?;
         let binary = stage.join("topgrade");
         stage_compiler_output(&compiled, &binary)?;
         let profile = component.join(PROFILE);
@@ -549,7 +564,7 @@ mod mac {
         let receipt = read_receipt(&file)?;
         if let Some(saved) = &receipt {
             ensure!(
-                saved.schema_version == 1 && sha256_file(launcher)? == saved.binary_sha256,
+                sha256_file(launcher)? == saved.binary_sha256,
                 "Installed Topgrade does not match its recorded identity"
             );
         }
@@ -573,10 +588,17 @@ mod mac {
         Ok(&receipt.studio_commit)
     }
 
+    #[derive(Clone, Copy)]
+    enum ProfileAction<'a> {
+        Apply(&'a str),
+        Preserve(&'a Receipt),
+    }
+
     fn install_rolling(
         home: &Path,
         revision: &str,
         tree: &str,
+        profile: ProfileAction<'_>,
         build: impl FnOnce(&Path) -> Result<Prepared>,
     ) -> Result<bool> {
         let launcher = checked_launcher(home)?;
@@ -588,9 +610,20 @@ mod mac {
                 .is_none_or(|meta| meta.uid() == uid && (meta.is_file() || meta.is_symlink())),
             "Unsafe installed Topgrade entry"
         );
-        if active_receipt(&launcher, uid)?
-            .is_some_and(|r| r.studio_commit == revision && r.component_tree == tree)
-        {
+        let active = active_receipt(&launcher, uid)?;
+        let expected = match profile {
+            ProfileAction::Apply(digest) => digest,
+            ProfileAction::Preserve(saved) => {
+                ensure!(
+                    active.as_ref() == Some(saved) && saved.validate().is_ok(),
+                    "CLI-only update requires an intact managed predecessor"
+                );
+                &saved.profile_sha256
+            }
+        };
+        if active.is_some_and(|r| {
+            r.studio_commit == revision && r.component_tree == tree && r.profile_sha256 == expected
+        }) {
             fs::File::open(launcher.parent().context("Missing launcher parent")?)?.sync_all()?;
             return Ok(false);
         }
@@ -599,8 +632,18 @@ mod mac {
         let stage = tempfile::Builder::new()
             .prefix(".studio-topgrade-")
             .tempdir_in(parent)?;
-        let prepared = build(stage.path())?;
+        let mut prepared = build(stage.path())?;
         interrupted()?;
+        if let ProfileAction::Preserve(saved) = profile {
+            // Keep the old proof as-is. Only a full update can attest new settings.
+            prepared
+                .receipt
+                .profile_sha256
+                .clone_from(&saved.profile_sha256);
+            prepared.receipt.profile_version = saved.profile_version;
+            prepared.receipt.assets.clone_from(&saved.assets);
+            prepared.profile = None;
+        }
         let binary = &prepared.binary;
         ensure!(
             binary.starts_with(stage.path()) && binary.canonicalize()? == *binary,
@@ -611,6 +654,7 @@ mod mac {
             prepared.receipt.schema_version == 1
                 && prepared.receipt.studio_commit == revision
                 && prepared.receipt.component_tree == tree
+                && prepared.receipt.profile_sha256 == expected
                 && sha256_file(binary)? == prepared.receipt.binary_sha256,
             "Staged Topgrade executable failed integrity verification"
         );
@@ -681,9 +725,14 @@ mod mac {
     }
 
     pub(super) fn execute(args: &[String]) -> Result<()> {
+        if let Some((mode, snapshot)) = args.split_first()
+            && mode == "record-upstream-snapshot"
+        {
+            return upstream::record_snapshot(snapshot);
+        }
         let [mode, checkout] = args else {
             bail!(
-                "Usage: devenv-studio topgrade-engine <plan|update|verify-current|check-upstream|record-upstream|export-upstream-agent> <absolute checkout>"
+                "Usage: devenv-studio topgrade-engine <plan|update|verify-current|update-cli|verify-cli|check-upstream|record-upstream|export-upstream-agent> <absolute checkout>"
             );
         };
         let checkout = Path::new(checkout);
@@ -694,7 +743,10 @@ mod mac {
             return upstream::execute(mode, checkout);
         }
         ensure!(
-            matches!(mode.as_str(), "plan" | "update" | "verify-current"),
+            matches!(
+                mode.as_str(),
+                "plan" | "update" | "verify-current" | "update-cli" | "verify-cli"
+            ),
             "Unknown engine maintenance action"
         );
         let home = account_home()?;
@@ -706,10 +758,36 @@ mod mac {
             );
             return Ok(());
         }
-        if mode == "verify-current" {
+        let profile_hash = || {
+            sha256_file(
+                &checkout
+                    .join("components/topgrade")
+                    .join(PROFILE)
+                    .join("manifest.json"),
+            )
+        };
+        if mode == "verify-current" || mode == "verify-cli" {
             let (revision, tree) = tracked(checkout, false)?;
             let launcher = home.join(".local/bin/topgrade");
+            if mode == "verify-cli" {
+                let _lock = acquire_engine_activation_lock()?;
+                let receipt = active_receipt(&launcher, home.metadata()?.uid())?
+                    .context("No managed Topgrade CLI")?;
+                ensure!(
+                    receipt.studio_commit == revision && receipt.component_tree == tree,
+                    "Installed CLI does not match the tracked Topgrade commit"
+                );
+                println!(
+                    "Verified CLI at {revision}, tree {tree}, SHA-256 {}. Profile not inspected.",
+                    receipt.binary_sha256
+                );
+                return Ok(());
+            }
             let identity = studio_deployment::maintenance::verified_engine(&home, &launcher)?;
+            ensure!(
+                identity.profile_sha256 == profile_hash()?,
+                "Profile differs from the tracked manifest. Run a full update to apply it."
+            );
             ensure!(
                 identity.studio_commit == revision && identity.component_tree == tree,
                 "Installed Topgrade differs from the tracked Studio commit"
@@ -722,7 +800,7 @@ mod mac {
             return Ok(());
         }
         handle_signals()?;
-        let _lock = acquire_mutation_lock()?;
+        let mut maintenance = acquire_mutation_lock()?;
         let _activation = acquire_engine_activation_lock()?;
         let pending = home.join(".local/share/topgrade-rustup-head/studio-activation.pending.json");
         ensure!(
@@ -732,27 +810,46 @@ mod mac {
         );
         let (revision, tree) = tracked(checkout, true)?;
         let launcher = checked_launcher(&home)?;
-        if let Some(active) = active_receipt(&launcher, home.metadata()?.uid())? {
+        let active = active_receipt(&launcher, home.metadata()?.uid())?;
+        if let Some(active) = &active {
             output(
                 git_command(checkout).args([
                     "merge-base",
                     "--is-ancestor",
-                    required_ancestor(&active)?,
+                    required_ancestor(active)?,
                     &revision,
                 ]),
                 "Require the tracked Studio commit to descend from the installed engine",
             )?;
         }
-        if install_rolling(&home, &revision, &tree, |stage| {
-            prepare(checkout, &revision, &tree, stage, &home)
+        let digest;
+        let profile = if mode == "update-cli" {
+            ProfileAction::Preserve(
+                active
+                    .as_ref()
+                    .context("CLI-only update requires an existing managed installation")?,
+            )
+        } else {
+            digest = profile_hash()?;
+            ProfileAction::Apply(&digest)
+        };
+        if install_rolling(&home, &revision, &tree, profile, |stage| {
+            prepare(checkout, &revision, &tree, stage, &home, &mut maintenance)
         })? {
             println!(
                 "Activated {} from Studio {revision}",
                 home.join(".local/bin/topgrade").display()
             );
+        } else if mode == "update-cli" {
+            println!("Topgrade CLI is current at {revision}");
         } else {
             profile::verify_installed(&checkout.join("components/topgrade").join(PROFILE), &home)?;
             println!("Topgrade and its profile are current at Studio {revision}");
+        }
+        if mode == "update-cli" {
+            println!(
+                "Existing profile receipt preserved. Profile files were not inspected or changed."
+            );
         }
         Ok(())
     }

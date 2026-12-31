@@ -1,200 +1,102 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, DirBuilder, File},
-    io::{Read, Write},
-    os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt},
+    io::Write,
+    os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
 };
 
 use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
-use walkdir::{DirEntry, WalkDir};
 
 use super::process;
+use crate::project_cache::CacheBoundary;
 
-const MAX_DEPENDENCY_BYTES: u64 = 32 * 1024 * 1024;
-const SKIP_DIRS: &[&str] = &[
-    ".git",
-    ".hg",
-    ".svn",
-    "node_modules",
-    "target",
-    ".venv",
-    "venv",
-    "__pycache__",
-    ".tox",
-    ".nox",
-    ".pytest_cache",
-    ".mypy_cache",
-    "dist",
-    "build",
-    ".gradle",
-    ".idea",
-    ".vscode",
-    "DerivedData",
-    ".next",
-    ".turbo",
-    ".cache",
-    ".dart_tool",
-    "Pods",
-];
-const NAMES: &[&str] = &[
-    ".topgrade-dependencies.json",
-    "Cargo.toml",
-    "Cargo.lock",
-    "rust-toolchain",
-    "rust-toolchain.toml",
-    "pyproject.toml",
-    "uv.lock",
-    "poetry.lock",
-    "pdm.lock",
-    "Pipfile",
-    "Pipfile.lock",
-    "pixi.toml",
-    "pixi.lock",
-    "environment.yml",
-    "environment.yaml",
-    "package.json",
-    "package-lock.json",
-    "npm-shrinkwrap.json",
-    "pnpm-lock.yaml",
-    "pnpm-workspace.yaml",
-    "yarn.lock",
-    "bun.lock",
-    "bun.lockb",
-    "deno.json",
-    "deno.jsonc",
-    "deno.lock",
-    "go.mod",
-    "go.sum",
-    "build.zig",
-    "build.zig.zon",
-    "Package.swift",
-    "Package.resolved",
-    "Podfile",
-    "Podfile.lock",
-    "pom.xml",
-    "settings.gradle",
-    "settings.gradle.kts",
-    "build.gradle",
-    "build.gradle.kts",
-    "libs.versions.toml",
-    "Directory.Packages.props",
-    "packages.lock.json",
-    "composer.json",
-    "composer.lock",
-    "Gemfile",
-    "Gemfile.lock",
-    "conanfile.py",
-    "conanfile.txt",
-    "conan.lock",
-    "vcpkg.json",
-    "vcpkg-configuration.json",
-    "mix.exs",
-    "mix.lock",
-    "rebar.config",
-    "rebar.lock",
-    "stack.yaml",
-    "cabal.project",
-    "cabal.project.freeze",
-    "Project.toml",
-    "Manifest.toml",
-    "renv.lock",
-    "deps.edn",
-    "project.clj",
-    "build.sbt",
-    "flake.nix",
-    "flake.lock",
-    "gradle.properties",
-    "gradle-wrapper.properties",
-    "action.yml",
-    "action.yaml",
-    ".pre-commit-config.yaml",
-    ".pre-commit-config.yml",
-    ".gitmodules",
-    ".terraform.lock.hcl",
-    "mise.toml",
-    ".tool-versions",
-];
-const SUFFIXES: &[&str] = &["csproj", "fsproj", "vbproj", "sln", "cabal", "opam", "rockspec", "tf"];
+use crate::maintenance::dependencies::{GIT_HEAD, GIT_INSPECT, GIT_STATUS, watched};
+pub(super) use crate::maintenance::dependencies::{dockerfile, gradle_source, name};
+use crate::project_cache::{MAX_DEPENDENCY_BYTES, git_records, new_git_path, skip_directory};
 
-fn scan_entry(entry: &DirEntry) -> bool {
-    entry.depth() == 0
-        || !entry.file_type().is_dir()
-        || !entry.file_name().to_str().is_some_and(|name| SKIP_DIRS.contains(&name))
+impl CacheBoundary {
+    // Test the directory before opening it. Both Git discovery and
+    // before/after snapshots must use the same boundary.
+    fn scan(&self, root: &Path, mode: Inventory) -> Result<Vec<PathBuf>> {
+        let mut pending = vec![(root.to_owned(), 0)];
+        let mut found = Vec::new();
+        while let Some((dir, depth)) = pending.pop() {
+            if self.excludes(&dir)? {
+                continue;
+            }
+            if let Inventory::Repositories(max_depth) = mode {
+                let marker = dir.join(".git");
+                match fs::symlink_metadata(&marker) {
+                    Ok(meta) => {
+                        ensure!(
+                            meta.is_file() || meta.is_dir(),
+                            "Invalid Git marker: {}",
+                            marker.display()
+                        );
+                        found.push(dir);
+                        continue;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(e) => return Err(e.into()),
+                }
+                if depth == max_depth {
+                    continue;
+                }
+            }
+            for entry in fs::read_dir(&dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_dir() {
+                    if !skip_directory(&entry.file_name(), false) {
+                        pending.push((entry.path(), depth + 1));
+                    }
+                } else if matches!(mode, Inventory::Files) {
+                    found.push(entry.path());
+                }
+            }
+        }
+        found.sort_unstable();
+        Ok(found)
+    }
+}
+
+enum Inventory {
+    Repositories(usize),
+    Files,
 }
 
 pub(super) fn discover(root: &Path, max_depth: usize) -> Result<Vec<PathBuf>> {
     ensure!(root.is_dir(), "Dependency root is not a directory: {}", root.display());
-    let mut walker = WalkDir::new(root)
-        .max_depth(max_depth)
-        .into_iter()
-        .filter_entry(scan_entry);
-    let mut repos = Vec::new();
-    while let Some(entry) = walker.next() {
-        let entry = entry?;
-        if entry.file_type().is_dir() {
-            let marker = entry.path().join(".git");
-            match fs::symlink_metadata(&marker) {
-                Ok(meta) => {
-                    ensure!(
-                        meta.is_file() || meta.is_dir(),
-                        "Invalid Git marker: {}",
-                        marker.display()
-                    );
-                    repos.push(entry.into_path());
-                    walker.skip_current_dir();
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => return Err(error.into()),
-            }
-        }
-    }
-    Ok(repos)
+    CacheBoundary::configured(root)?.scan(root, Inventory::Repositories(max_depth))
 }
 
 pub(super) fn walk(repo: &Path) -> Result<Vec<PathBuf>> {
-    let mut paths = Vec::new();
-    for entry in WalkDir::new(repo).into_iter().filter_entry(scan_entry) {
-        let entry = entry?;
-        if !entry.file_type().is_dir() {
-            paths.push(entry.into_path());
-        }
-    }
-    paths.sort_unstable();
-    Ok(paths)
+    CacheBoundary::configured(repo)?.scan(repo, Inventory::Files)
 }
 
 pub(super) fn tracked(root: &Path) -> Result<Vec<PathBuf>> {
+    let cache = CacheBoundary::configured(root)?;
+    if cache.excludes(root)? {
+        return Ok(Vec::new());
+    }
     let listing = git(
         root,
         &["ls-files", "--cached", "--deduplicate", "-z"],
         "tracked dependency inputs",
     )?;
-    if listing.is_empty() {
-        return Ok(Vec::new());
-    }
-    let listing = listing
-        .strip_suffix('\0')
-        .context("Incomplete Git dependency inventory")?;
+    let mut parents = BTreeMap::new();
     let mut paths = Vec::new();
-    for relative in listing.split('\0') {
+    let mut seen = BTreeSet::new();
+    for relative in git_records(&listing)? {
         let path = Path::new(relative);
         ensure!(
-            !relative.is_empty()
-                && !relative.contains('\u{fffd}')
-                && path
-                    .components()
-                    .all(|part| matches!(part, std::path::Component::Normal(_))),
+            new_git_path(relative, &mut seen),
             "Invalid path in Git dependency inventory for {}",
             root.display()
         );
-        if path.parent().is_some_and(|parent| {
-            parent
-                .components()
-                .any(|part| part.as_os_str().to_str().is_some_and(|name| SKIP_DIRS.contains(&name)))
-        }) {
+        if !cache.includes_tracked(root, path, &mut parents)? {
             continue;
         }
         let path = root.join(path);
@@ -206,41 +108,6 @@ pub(super) fn tracked(root: &Path) -> Result<Vec<PathBuf>> {
         }
     }
     Ok(paths)
-}
-
-pub(super) fn name(path: &Path) -> &str {
-    path.file_name().and_then(|name| name.to_str()).unwrap_or_default()
-}
-
-pub(super) fn dockerfile(path: &Path) -> bool {
-    let name = name(path);
-    name == "Dockerfile" || name.starts_with("Dockerfile.")
-}
-
-pub(super) fn actions(relative: &Path) -> bool {
-    relative.starts_with(".github/workflows")
-        && matches!(
-            relative.extension().and_then(|value| value.to_str()),
-            Some("yml" | "yaml")
-        )
-}
-
-fn watched(path: &Path) -> bool {
-    NAMES.contains(&name(path))
-        || path
-            .extension()
-            .and_then(|value| value.to_str())
-            .is_some_and(|extension| SUFFIXES.contains(&extension))
-        || dockerfile(path)
-        || actions(path)
-        || gradle_source(path)
-}
-
-pub(super) fn gradle_source(path: &Path) -> bool {
-    let name = name(path);
-    name.ends_with(".gradle")
-        || name.ends_with(".gradle.kts")
-        || matches!(name, "gradle.properties" | "libs.versions.toml")
 }
 
 #[derive(Debug, PartialEq, Eq, Serialize)]
@@ -289,28 +156,8 @@ impl Content {
 }
 
 pub(super) fn read(path: &Path, limit: u64) -> Result<Content> {
-    let mut file = super::super::open_file(path, false, limit)?;
-    let before = file.metadata()?;
-    let mut bytes = Vec::new();
-    (&mut file).take(limit + 1).read_to_end(&mut bytes)?;
-    let after = file.metadata()?;
-    let current = fs::symlink_metadata(path)?;
-    ensure!(
-        bytes.len() as u64 == before.len()
-            && (before.dev(), before.ino()) == (current.dev(), current.ino())
-            && (before.mtime(), before.mtime_nsec(), before.ctime(), before.ctime_nsec())
-                == (after.mtime(), after.mtime_nsec(), after.ctime(), after.ctime_nsec())
-            && (after.mtime(), after.mtime_nsec(), after.ctime(), after.ctime_nsec())
-                == (
-                    current.mtime(),
-                    current.mtime_nsec(),
-                    current.ctime(),
-                    current.ctime_nsec()
-                )
-            && path.canonicalize()? == path,
-        "Dependency changed while reading: {}",
-        path.display()
-    );
+    let (bytes, before) = crate::studio::owned_snapshot(path, false, limit)
+        .wrap_err_with(|| format!("Dependency changed while reading: {}", path.display()))?;
     Ok(Content {
         bytes,
         mode: before.mode() & 0o7777,
@@ -333,7 +180,7 @@ pub(super) fn repository_edge(repo: &Path, edge: bool) -> Result<bool> {
         return Ok(edge);
     }
     let content = read(&path, 1024)?;
-    let policy: Policy = serde_json::from_slice(&content.bytes)
+    let policy: Policy = crate::strict_json::decode(&content.bytes)
         .wrap_err_with(|| format!("Invalid repository dependency policy at {}", path.display()))?;
     ensure!(
         !policy.allow_incompatible,
@@ -376,20 +223,24 @@ pub(super) fn rewrite(path: &Path, original: &Content, bytes: &[u8]) -> Result<(
         "Refusing to rewrite dependency with special file mode: {}",
         path.display()
     );
-    let parent = path.parent().context("Dependency has no parent directory")?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(bytes)?;
-    staged
-        .as_file()
-        .set_permissions(fs::Permissions::from_mode(original.mode))?;
-    staged.as_file().sync_all()?;
-    ensure!(
-        read(path, MAX_DEPENDENCY_BYTES)?.stamp() == original.stamp(),
-        "Dependency changed before replacement: {}",
-        path.display()
-    );
-    staged.persist(path)?;
-    File::open(parent)?.sync_all()?;
+    use studio_core::output::{Policy, publish_unix};
+    publish_unix(
+        path,
+        bytes,
+        Policy::Reviewed(Some(&original.bytes)),
+        original.mode,
+        None,
+        |_| {
+            let current = read(path, MAX_DEPENDENCY_BYTES).map_err(|e| std::io::Error::other(e.to_string()))?;
+            if current.stamp() != original.stamp() {
+                return Err(std::io::Error::other(format!(
+                    "Dependency changed before replacement: {}",
+                    path.display()
+                )));
+            }
+            Ok(())
+        },
+    )?;
     let installed = read(path, MAX_DEPENDENCY_BYTES)?;
     ensure!(
         installed.bytes == bytes && installed.mode == original.mode,
@@ -487,8 +338,7 @@ fn git(repo: &Path, args: &[&str], operation: &str) -> Result<String> {
         bail!("Missing Git executable for dependency verification");
     };
     let mut git = process::command(&git, repo);
-    git.args(["--no-optional-locks", "-c", "core.fsmonitor=false"])
-        .args(args);
+    git.args(GIT_INSPECT).args(args);
     let output = process::capture(git, process::QUERY_TIMEOUT)?;
     ensure!(
         output.status.success(),
@@ -499,24 +349,14 @@ fn git(repo: &Path, args: &[&str], operation: &str) -> Result<String> {
 }
 
 pub(super) fn git_status(repo: &Path, when: &str) -> Result<String> {
-    git(
-        repo,
-        &[
-            "status",
-            "--porcelain=v1",
-            "-z",
-            "--untracked-files=all",
-            "--no-renames",
-        ],
-        &format!("{when} Git status"),
-    )
+    git(repo, GIT_STATUS, &format!("{when} Git status"))
 }
 
 pub(super) fn git_head(repo: &Path) -> Result<String> {
-    let output = git(repo, &["rev-parse", "--verify", "HEAD^{commit}"], "Git baseline")?;
+    let output = git(repo, GIT_HEAD, "Git baseline")?;
     let head = output.trim();
     ensure!(
-        matches!(head.len(), 40 | 64) && head.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        crate::revision::Revision::full(head).is_ok(),
         "Invalid Git baseline for {}",
         repo.display()
     );
@@ -526,6 +366,139 @@ pub(super) fn git_head(repo: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cache_boundaries_precede_git_markers_and_keep_real_worktrees() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path().canonicalize()?;
+        let data = root.join("some tool").join("sdists-v11");
+        let checkout = root.join("uv-cache");
+        for p in [&data, &checkout] {
+            fs::create_dir_all(p)?;
+            fs::write(p.join(".git"), "gitdir: ../control/worktrees/test")?;
+        }
+        fs::write(data.join(".git"), "")?;
+        let mark = "Signature: 8a477f597d28d172789f06886806bc55\n# Cache Directory Tag\n";
+        fs::write(root.join("some tool/CACHEDIR.TAG"), mark)?;
+        fs::write(checkout.join("CACHEDIR.TAG"), "Signature: not a cache")?;
+        assert_eq!(discover(&root, 4)?, std::slice::from_ref(&checkout));
+        let generated = checkout.join("objects");
+        fs::create_dir(&generated)?;
+        fs::write(generated.join("CACHEDIR.TAG"), mark)?;
+        fs::write(generated.join("Cargo.lock"), "not a project")?;
+        let before = snapshot(&checkout)?;
+        assert!(before.is_empty());
+        fs::write(checkout.join("uv.lock"), "new dependency")?;
+        assert_eq!(changed(&before, &snapshot(&checkout)?), [PathBuf::from("uv.lock")]);
+        fs::remove_file(generated.join("CACHEDIR.TAG"))?;
+        std::os::unix::fs::symlink(root.join("some tool/CACHEDIR.TAG"), generated.join("CACHEDIR.TAG"))?;
+        assert!(snapshot(&checkout)?.contains_key(Path::new("objects/Cargo.lock")));
+        fs::remove_file(generated.join("Cargo.lock"))?;
+        std::os::unix::fs::symlink("absent", generated.join("Cargo.lock"))?;
+        assert!(snapshot(&checkout).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn configured_cache_is_a_directory_boundary_not_a_name_pattern() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let cache = root.join("odd name");
+        let sibling = root.join("odd name project");
+        for dir in [&cache, &sibling] {
+            fs::create_dir_all(dir.join("sdists-v11"))?;
+            fs::write(dir.join("sdists-v11/.git"), "")?;
+            fs::write(dir.join("sdists-v11/uv.lock"), "fixture")?;
+        }
+        let filter = CacheBoundary::new(&root, Some("odd name".into()), &root)?;
+        assert!(filter.excludes(&cache)?);
+        assert!(CacheBoundary::new(&root, Some(cache.clone()), &root)?.excludes(&cache)?);
+        assert!(filter.scan(&cache, Inventory::Files)?.is_empty());
+        assert!(filter.scan(&root, Inventory::Repositories(1))?.is_empty());
+        assert_eq!(
+            filter.scan(&root, Inventory::Repositories(2))?,
+            [sibling.join("sdists-v11")]
+        );
+        let paths = filter.scan(&root, Inventory::Files)?;
+        assert!(!paths.iter().any(|p| p.starts_with(cache.as_path())));
+        assert!(paths.contains(&sibling.join("sdists-v11/uv.lock")));
+        Ok(())
+    }
+
+    #[test]
+    fn temporary_workspace_below_a_root_is_not_a_project_or_a_dependency_input() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let root = temporary.path().canonicalize()?;
+        let scratch = root.join("build scratch");
+        let project = root.join("tmp");
+        for path in [&scratch, &project] {
+            fs::create_dir(path)?;
+            fs::write(path.join(".git"), "gitdir: ../other/worktrees/project")?;
+            fs::write(path.join("Cargo.lock"), "fixture")?;
+        }
+        let filter = CacheBoundary::new(&root, None, &scratch)?;
+        assert_eq!(
+            filter.scan(&root, Inventory::Repositories(1))?,
+            std::slice::from_ref(&project)
+        );
+        let files = filter.scan(&root, Inventory::Files)?;
+        assert!(files.contains(&project.join("Cargo.lock")));
+        assert!(!files.contains(&scratch.join("Cargo.lock")));
+        let explicit = CacheBoundary::new(&scratch, None, &scratch)?;
+        assert_eq!(explicit.scan(&scratch, Inventory::Repositories(0))?, [scratch]);
+        Ok(())
+    }
+
+    #[test]
+    fn gitfile_inventory_prunes_nested_cache_but_exposes_corrupt_git() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let repo = root.join("source");
+        let linked = root.join("linked");
+        fs::create_dir_all(repo.join("vendor/staged"))?;
+        fs::write(repo.join("pyproject.toml"), "[project]")?;
+        fs::write(repo.join("vendor/staged/package.json"), "{}")?;
+        fs::write(
+            repo.join("vendor/CACHEDIR.TAG"),
+            "Signature: 8a477f597d28d172789f06886806bc55",
+        )?;
+        for args in [
+            &["init", "--template=", "--quiet"][..],
+            &["add", "pyproject.toml", "vendor"],
+            &[
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=test@example.invalid",
+                "-c",
+                "commit.gpgsign=false",
+                "commit",
+                "-qm",
+                "fixture",
+            ],
+            &["worktree", "add", "-q", "--detach", "../linked"],
+        ] {
+            use crate::command::CommandExt as _;
+            crate::execution_context::RunType::Wet
+                .execute("git")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .current_dir(&repo)
+                .args(args)
+                .status_checked()?;
+        }
+        assert!(linked.join(".git").is_file());
+        assert_eq!(discover(&root, 2)?, [linked.clone(), repo]);
+        assert_eq!(tracked(&linked)?, [linked.join("pyproject.toml")]);
+        fs::remove_file(linked.join("vendor/CACHEDIR.TAG"))?;
+        assert!(tracked(&linked)?.contains(&linked.join("vendor/staged/package.json")));
+        let broken = root.join("broken");
+        fs::create_dir(&broken)?;
+        fs::write(broken.join(".git"), "")?;
+        assert!(discover(&root, 2)?.contains(&broken));
+        assert!(tracked(&broken).is_err());
+        Ok(())
+    }
 
     #[test]
     fn policy_cannot_escalate_edge_or_hide_invalid_entries() -> Result<()> {

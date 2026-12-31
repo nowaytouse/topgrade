@@ -3,6 +3,8 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
 
 const OLD: &str = "1111111111111111111111111111111111111111";
 const NEW: &str = "2222222222222222222222222222222222222222";
+const FULL: ProfileAction<'static> =
+    ProfileAction::Apply("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
 const CONFIG: &[u8] = b"# keep local topgrade settings\n";
 
 fn test_home() -> Result<tempfile::TempDir> {
@@ -64,6 +66,31 @@ fn assert_clean_install(home: &Path) -> Result<()> {
 }
 
 #[test]
+fn only_one_native_release_can_be_staged() -> Result<()> {
+    let temp = tempfile::tempdir()?;
+    let target = temp.path().canonicalize()?;
+    let native = target.join("aarch64-apple-darwin/topgrade-release/topgrade");
+    let host = target.join("topgrade-release/topgrade");
+    let other = target.join("x86_64-apple-darwin/topgrade-release/topgrade");
+    for path in [&native, &host, &other] {
+        fs::create_dir_all(path.parent().unwrap())?;
+    }
+    assert!(native_cli_output(&target).is_err());
+    fs::write(&native, b"native")?;
+    assert_eq!(native_cli_output(&target)?, native);
+    for extra in [&host, &other] {
+        fs::write(extra, b"unexpected")?;
+        assert!(native_cli_output(&target).is_err());
+        fs::remove_file(extra)?;
+    }
+    fs::rename(&native, &other)?;
+    assert!(native_cli_output(&target).is_err());
+    symlink(&other, &native)?;
+    assert!(native_cli_output(&target).is_err());
+    Ok(())
+}
+
+#[test]
 fn cargo_hard_links_are_copied_into_an_independent_verified_binary() -> Result<()> {
     let fixture = test_home()?;
     let dir = fixture.path().canonicalize()?;
@@ -109,7 +136,9 @@ fn only_the_verified_last_studio_build_crosses_the_history_handover() -> Result<
 fn a_damaged_receipted_installation_cannot_be_adopted_as_unmanaged() -> Result<()> {
     let fixture = test_home()?;
     let home = fixture.path().canonicalize()?;
-    install_rolling(&home, OLD, OLD, |stage| candidate(stage, &home, OLD, true))?;
+    install_rolling(&home, OLD, OLD, FULL, |stage| {
+        candidate(stage, &home, OLD, true)
+    })?;
     let binary = home.join(".local/bin/topgrade");
     fs::write(&binary, b"damaged")?;
     assert!(active_receipt(&binary, home.metadata()?.uid()).is_err());
@@ -123,7 +152,7 @@ fn first_install_and_repeat_keep_one_regular_topgrade() -> Result<()> {
     let executable = home.join(".local/bin/topgrade");
     assert!(!executable.exists());
 
-    assert!(install_rolling(&home, OLD, OLD, |stage| candidate(
+    assert!(install_rolling(&home, OLD, OLD, FULL, |stage| candidate(
         stage, &home, OLD, true
     ))?);
     let identity = studio_deployment::maintenance::verified_engine(&home, &executable)?;
@@ -131,7 +160,7 @@ fn first_install_and_repeat_keep_one_regular_topgrade() -> Result<()> {
     assert_eq!(identity.studio_commit, OLD);
     assert_eq!(identity.component_tree, OLD);
     let original = fs::metadata(&executable)?;
-    assert!(!install_rolling(&home, OLD, OLD, |_| panic!(
+    assert!(!install_rolling(&home, OLD, OLD, FULL, |_| panic!(
         "current executable must not be rebuilt"
     ))?);
     assert_eq!(fs::metadata(&executable)?.ino(), original.ino());
@@ -154,7 +183,7 @@ fn rolling_replacement_accepts_existing_regular_file_and_symlink() -> Result<()>
             fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
         }
 
-        assert!(install_rolling(&home, NEW, NEW, |stage| candidate(
+        assert!(install_rolling(&home, NEW, NEW, FULL, |stage| candidate(
             stage, &home, NEW, true
         ))?);
         assert!(fs::read_to_string(&executable)?.contains(NEW));
@@ -171,24 +200,26 @@ fn build_validation_and_interruption_leave_current_binary_and_config_untouched()
     let fixture = test_home()?;
     let home = fixture.path().canonicalize()?;
     let executable = home.join(".local/bin/topgrade");
-    assert!(install_rolling(&home, OLD, OLD, |stage| candidate(
+    assert!(install_rolling(&home, OLD, OLD, FULL, |stage| candidate(
         stage, &home, OLD, true
     ))?);
     let expected = fs::read(&executable)?;
     let inode = fs::metadata(&executable)?.ino();
 
-    let build = install_rolling(&home, NEW, NEW, |stage| {
+    let build = install_rolling(&home, NEW, NEW, FULL, |stage| {
         fs::write(stage.join("incomplete"), b"partial build")?;
         bail!("synthetic build failure");
     });
     assert!(format!("{:#}", build.unwrap_err()).contains("synthetic build failure"));
     assert_clean_install(&home)?;
 
-    let validation = install_rolling(&home, NEW, NEW, |stage| candidate(stage, &home, NEW, false));
+    let validation = install_rolling(&home, NEW, NEW, FULL, |stage| {
+        candidate(stage, &home, NEW, false)
+    });
     assert!(validation.is_err());
     assert_clean_install(&home)?;
 
-    let interrupted = install_rolling(&home, NEW, NEW, |stage| {
+    let interrupted = install_rolling(&home, NEW, NEW, FULL, |stage| {
         candidate(stage, &home, NEW, true)?;
         Err(std::io::Error::from(std::io::ErrorKind::Interrupted).into())
     });
@@ -209,11 +240,11 @@ fn rolling_update_refuses_to_overwrite_a_concurrent_launcher_change() -> Result<
     let fixture = test_home()?;
     let home = fixture.path().canonicalize()?;
     let executable = home.join(".local/bin/topgrade");
-    assert!(install_rolling(&home, OLD, OLD, |stage| candidate(
+    assert!(install_rolling(&home, OLD, OLD, FULL, |stage| candidate(
         stage, &home, OLD, true
     ))?);
 
-    let result = install_rolling(&home, NEW, NEW, |stage| {
+    let result = install_rolling(&home, NEW, NEW, FULL, |stage| {
         let prepared = candidate(stage, &home, NEW, true)?;
         fs::write(&executable, b"independent change during build")?;
         Ok(prepared)
@@ -302,5 +333,108 @@ fn fetch_and_fast_forward_preserve_dirty_or_diverged_checkouts() -> Result<()> {
         fs::read_to_string(checkout.join("components/topgrade/fixture"))?,
         "local branch"
     );
+    Ok(())
+}
+
+#[test]
+fn cli_only_keeps_the_previous_profile_proof_without_opening_the_profile() -> Result<()> {
+    let fixture = test_home()?;
+    let home = fixture.path().canonicalize()?;
+    let uid = home.metadata()?.uid();
+    let exe = home.join(".local/bin/topgrade");
+    let other = test_home()?;
+    let other_home = other.path().canonicalize()?;
+    let next = |stage: &Path| -> Result<Prepared> {
+        let mut replacement = candidate(stage, &other_home, NEW, true)?;
+        replacement.receipt.profile_sha256 = "b".repeat(64);
+        replacement
+            .receipt
+            .assets
+            .values_mut()
+            .for_each(|hash| *hash = "c".repeat(64));
+        replacement.profile = Some(stage.join("must-not-open"));
+        Ok(replacement)
+    };
+    install_rolling(&home, OLD, OLD, FULL, |stage| {
+        candidate(stage, &home, OLD, true)
+    })?;
+    let saved = active_receipt(&exe, uid)?.unwrap();
+    // Remove the synthetic settings. Reading or applying a profile here would fail.
+    fs::rename(home.join(".config"), home.join("offline"))?;
+    assert!(install_rolling(
+        &home,
+        NEW,
+        NEW,
+        ProfileAction::Preserve(&saved),
+        next
+    )?);
+    let current = active_receipt(&exe, uid)?.unwrap();
+    assert_eq!(current.studio_commit, NEW);
+    assert_ne!(current.binary_sha256, saved.binary_sha256);
+    assert_eq!(current.profile_sha256, saved.profile_sha256);
+    assert_eq!(current.assets, saved.assets);
+    assert!(!home.join(".config").exists());
+    assert!(studio_deployment::maintenance::verified_engine(&home, &exe).is_err());
+    assert!(!install_rolling(
+        &home,
+        NEW,
+        NEW,
+        ProfileAction::Preserve(&current),
+        |_| panic!("already current")
+    )?);
+    assert!(
+        install_rolling(
+            &home,
+            NEW,
+            NEW,
+            ProfileAction::Preserve(&saved),
+            |_| panic!("stale predecessor")
+        )
+        .is_err()
+    );
+    // Updating the CLI cannot make a later full update skip a different manifest.
+    let attempt = install_rolling(&home, NEW, NEW, ProfileAction::Apply(&"b".repeat(64)), next);
+    assert!(attempt.is_err());
+    assert_eq!(active_receipt(&exe, uid)?.unwrap(), current);
+    Ok(())
+}
+
+#[test]
+fn cli_can_take_maintenance_lock_but_activation_requires_fresh_admission() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("maintenance.lock");
+    let mut maintenance = fs::File::create(&path)?;
+    maintenance.try_lock()?;
+    let acquire = || -> Result<fs::File> {
+        let file = fs::File::open(&path)?;
+        file.try_lock()?;
+        Ok(file)
+    };
+    assert!(acquire().is_err());
+    test_cli(
+        &mut maintenance,
+        || {
+            acquire()?.unlock()?;
+            Ok(())
+        },
+        acquire,
+    )?;
+    assert!(acquire().is_err());
+
+    let mut other = None;
+    let result = test_cli(
+        &mut maintenance,
+        || {
+            other = Some(acquire()?);
+            Ok(())
+        },
+        acquire,
+    );
+    assert!(result.is_err());
+    other.unwrap().unlock()?;
+    maintenance = acquire()?;
+    assert!(test_cli(&mut maintenance, || Ok(()), || bail!("pending journal")).is_err());
+    maintenance = acquire()?;
+    assert!(test_cli(&mut maintenance, || bail!("test failure"), acquire).is_err());
     Ok(())
 }

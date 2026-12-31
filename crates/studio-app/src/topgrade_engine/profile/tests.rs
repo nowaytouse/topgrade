@@ -179,3 +179,19 @@ fn complete_reviewed_profile_applies_and_rolls_back_in_a_fresh_home() -> Result<
     assert_eq!(execute(&source, &fixture.home, &[])?["changed"], count);
     Ok(())
 }
+
+#[test]
+fn staged_profile_installations_preserve_new_files_or_mode_drift() -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new()?;
+    let original = fixture.original()?;
+    let path = fixture.target();
+    assert!(publish_snapshot(&path, b"candidate", 0o755, None, None).is_err());
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+    assert!(publish_snapshot(&path, b"candidate", 0o755, None, Some(&original)).is_err());
+    let after = snapshot(&path)?.unwrap();
+    assert_eq!(after.mode, 0o600);
+    assert_eq!(after.bytes, original.bytes);
+    assert_eq!(after.mtime_ns, original.mtime_ns);
+    Ok(())
+}

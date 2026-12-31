@@ -2,7 +2,7 @@
 use crate::{ExecutionTarget, NetworkMode, Options, SetupProfile};
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeSet, fs::OpenOptions, io::Read, path::Path};
+use std::{collections::BTreeSet, path::Path};
 
 const MAX_BYTES: usize = studio_core::MAX_INPUT_BYTES as usize;
 
@@ -94,13 +94,13 @@ fn entries(profile: &SetupProfile) -> Vec<Entry> {
     entries
 }
 
-fn parse_profile(profile_json: &str) -> Result<SetupProfile> {
+pub fn parse_profile(profile_json: &str) -> Result<SetupProfile> {
     ensure!(
         profile_json.len() <= MAX_BYTES,
         "Deployment profile exceeds 1 MiB"
     );
-    let profile: SetupProfile =
-        serde_json::from_str(profile_json).context("Invalid deployment profile JSON")?;
+    let profile: SetupProfile = studio_core::json::decode(profile_json.as_bytes())
+        .context("Invalid deployment profile JSON")?;
     profile.validate()?;
     Ok(profile)
 }
@@ -204,65 +204,22 @@ pub fn load(path: &Path) -> Result<Request> {
         before.is_file() && before.len() <= MAX_BYTES as u64,
         "Request must be a regular file of at most 1 MiB"
     );
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x100); // O_NOFOLLOW
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(linux_nofollow_flag(std::env::consts::ARCH)?);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options
-        .open(path)
+    studio_core::input::verify_evidence_abi()?;
+    let bytes = studio_core::input::read_regular(path, MAX_BYTES as u64)
         .with_context(|| format!("Open request {}", path.display()))?;
-    let opened = file.metadata()?;
-    ensure!(opened.is_file(), "Opened request is not a regular file");
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(
-            opened.file_attributes() & 0x400 == 0,
-            "Opened request is a reparse point"
-        );
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            before.dev() == opened.dev() && before.ino() == opened.ino(),
-            "Request changed while opening"
-        );
-    }
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES as u64 + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() <= MAX_BYTES, "Deployment request exceeds 1 MiB");
     crate::utils::reject_links(path)?;
+    ensure!(
+        studio_core::input::unchanged(&before, &path.symlink_metadata()?)?,
+        "Request changed while reading"
+    );
     let request: Request =
-        serde_json::from_slice(&bytes).context("Invalid deployment request JSON")?;
+        studio_core::json::decode(&bytes).context("Invalid deployment request JSON")?;
     validate(&request)?;
     Ok(request)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-fn linux_nofollow_flag(architecture: &str) -> Result<i32> {
-    // Linux/AOSP fcntl.h assigns different O_NOFOLLOW bits to ARM and x86.
-    match architecture {
-        "x86" | "x86_64" => Ok(0x20000),
-        "arm" | "aarch64" => Ok(0x8000),
-        _ => anyhow::bail!(
-            "No verified O_NOFOLLOW flag for Linux/Android architecture {architecture}"
-        ),
-    }
-}
+#[cfg(test)]
+use studio_core::input::linux_nofollow_flag;
 
 /// Publishes a complete draft without replacing any existing file, including dangling links.
 pub fn save(request: &Request, path: &Path) -> Result<()> {
@@ -304,6 +261,19 @@ mod tests {
                 Err(error) => panic!("create temporary request directory: {error}"),
             }
         }
+    }
+
+    #[test]
+    fn profile_editor_and_review_reject_ambiguous_nested_settings() {
+        let mut profile = draft().profile;
+        profile.metadata = serde_json::json!({"account":"demo"});
+        let valid = serde_json::to_string(&profile).unwrap();
+        assert!(parse_profile(&valid).is_ok());
+        let duplicate = valid.replacen(r#""account":"#, r#""acc\u006funt":"other","account":"#, 1);
+        assert_ne!(valid, duplicate);
+        assert!(parse_profile(&duplicate).is_err());
+        assert!(candidates(&duplicate).is_err());
+        assert!(selected_profile(&duplicate, &BTreeSet::new()).is_err());
     }
 
     #[test]

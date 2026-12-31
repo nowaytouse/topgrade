@@ -4,8 +4,7 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    fs::{self, File},
     path::{Path, PathBuf},
 };
 
@@ -32,9 +31,7 @@ fn encode(sequence: usize, previous: &str, event: &Event, key: &[u8; 32]) -> Res
         payload: event.clone(),
         mac: mac(sequence, previous, event, key)?.to_hex().to_string(),
     };
-    let mut bytes = serde_json::to_vec(&signed)?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    Ok(studio_core::json::line(&signed)?)
 }
 pub(super) struct Loaded {
     pub header: Header,
@@ -42,15 +39,14 @@ pub(super) struct Loaded {
     pub status: String,
     pub count: usize,
     pub valid_len: u64,
+    reviewed: Vec<u8>,
     last_mac: String,
 }
 fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Loaded> {
     ensure!(bytes.len() <= MAX_BYTES, "Power recovery exceeds 512 KiB");
-    let valid_len = bytes
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map(|i| i + 1)
-        .context("Incomplete power recovery header")?;
+    let (complete, _) = studio_core::json::complete_lines(bytes);
+    let valid_len = complete.len();
+    ensure!(valid_len > 0, "Incomplete power recovery header");
     let mut header: Option<Header> = None;
     let mut intended = BTreeSet::new();
     let mut applied = BTreeSet::new();
@@ -61,13 +57,13 @@ fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Loaded> {
     let mut status = "interrupted".to_owned();
     let mut count = 0;
     let mut previous = String::new();
-    for line in bytes[..valid_len].split(|&b| b == b'\n') {
+    for line in complete.split(|&b| b == b'\n') {
         if line.is_empty() {
             continue;
         }
         ensure!(count < MAX_EVENTS, "Power recovery event limit exceeded");
         let envelope: Envelope =
-            serde_json::from_slice(line).context("Invalid power recovery event")?;
+            studio_core::json::decode(line).context("Invalid power recovery event")?;
         ensure!(
             envelope.sequence == count && envelope.previous == previous,
             "Power recovery sequence or hash chain mismatch"
@@ -167,23 +163,16 @@ fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Loaded> {
         status,
         count,
         valid_len: valid_len as u64,
+        reviewed: bytes.to_vec(),
         last_mac: previous,
     })
 }
 fn regular(path: &Path) -> Result<()> {
     let metadata = fs::symlink_metadata(path)?;
     ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "Power recovery file must be a regular file"
+        metadata.is_file() && !studio_core::input::is_link(&metadata),
+        "Power recovery requires a regular file without links or reparse points"
     );
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        ensure!(
-            metadata.file_attributes() & 0x400 == 0,
-            "Power recovery file cannot be a reparse point"
-        );
-    }
     Ok(())
 }
 pub(super) fn ensure_directory(path: &Path, create: bool) -> Result<()> {
@@ -192,17 +181,9 @@ pub(super) fn ensure_directory(path: &Path, create: bool) -> Result<()> {
         match fs::symlink_metadata(part) {
             Ok(metadata) => {
                 ensure!(
-                    metadata.is_dir() && !metadata.file_type().is_symlink(),
-                    "Power data directory cannot contain symbolic links"
+                    metadata.is_dir() && !studio_core::input::is_link(&metadata),
+                    "Power data directory cannot contain links or reparse points"
                 );
-                #[cfg(windows)]
-                {
-                    use std::os::windows::fs::MetadataExt;
-                    ensure!(
-                        metadata.file_attributes() & 0x400 == 0,
-                        "Power data directory cannot contain reparse points"
-                    );
-                }
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound && create => {}
             Err(e) => return Err(e).context("Inspect power data directory"),
@@ -211,28 +192,17 @@ pub(super) fn ensure_directory(path: &Path, create: bool) -> Result<()> {
     if create {
         fs::create_dir_all(path).context("Create power recovery directory")?;
     }
+    let metadata = fs::symlink_metadata(path)?;
     ensure!(
-        fs::symlink_metadata(path)?.is_dir(),
+        metadata.is_dir() && !studio_core::input::is_link(&metadata),
         "Power data directory unavailable"
     );
     Ok(())
 }
 pub(super) fn mutation_lock(directory: &Path) -> Result<File> {
     ensure_directory(directory, true)?;
-    let path = directory.join("mutation.lock");
-    if path.try_exists()? {
-        regular(&path)?;
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&path)?;
-    regular(&path)?;
-    file.try_lock()
-        .context("Another Topgrade mutation is running")?;
-    Ok(file)
+    studio_core::locking::lock_empty(&directory.join("mutation.lock"))
+        .context("Cannot acquire the Topgrade power recovery lock")
 }
 pub(super) fn validate_key_path(directory: &Path) -> Result<()> {
     let path = directory.join("recovery.key");
@@ -266,10 +236,8 @@ pub(super) fn paths(directory: &Path) -> Result<Vec<PathBuf>> {
 }
 pub(super) fn load(path: &Path, key: &[u8; 32]) -> Result<Loaded> {
     regular(path)?;
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = studio_core::input::read_log(path, MAX_BYTES as u64)
+        .context("Read bounded power recovery journal")?;
     decode(&bytes, key)
 }
 pub(super) struct FileJournal {
@@ -300,11 +268,8 @@ impl FileJournal {
     }
     pub fn resume(path: PathBuf, key: [u8; 32], loaded: &Loaded) -> Result<Self> {
         regular(&path)?;
-        // Windows append-only handles cannot truncate an incomplete journal tail.
-        let mut file = OpenOptions::new().write(true).truncate(false).open(&path)?;
-        file.set_len(loaded.valid_len)?;
-        file.sync_all()?;
-        file.seek(SeekFrom::Start(loaded.valid_len))?;
+        let file = studio_core::output::resume_log(&path, &loaded.reviewed, loaded.valid_len)
+            .context("Resume inspected recovery journal")?;
         Ok(Self {
             file: Some(file),
             path,
@@ -328,22 +293,14 @@ impl Journal for FileJournal {
             "Power recovery byte limit reached"
         );
         if self.file.is_none() {
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::OpenOptionsExt;
-                options.mode(0o600);
-            }
-            self.file = Some(options.open(&self.path)?);
+            self.file = Some(studio_core::output::create_log(&self.path)?);
         }
         let file = self
             .file
             .as_mut()
             .context("Power recovery file unavailable")?;
-        file.write_all(&bytes)?;
-        file.sync_all()
-            .context("Durably flush power recovery journal")?;
+        studio_core::json::append_line(file, &bytes, MAX_BYTES as u64)
+            .context("Durably append power recovery journal")?;
         #[cfg(unix)]
         if self.sequence == 0 {
             File::open(
@@ -369,6 +326,7 @@ impl Journal for FileJournal {
 mod tests {
     use super::super::{build_plan, engine::Record};
     use super::*;
+    use std::{fs::OpenOptions, io::Write};
     fn header() -> Header {
         let plan = build_plan(
             studio_core::Target::Win11Ltsc2024,
@@ -484,6 +442,13 @@ mod tests {
             .unwrap();
         let loaded = load(&path, &key).unwrap();
         assert_eq!(paths(&root).unwrap(), vec![path.clone()]);
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() = b'X';
+        fs::write(&path, &changed).unwrap();
+        assert!(FileJournal::resume(path.clone(), key, &loaded).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::write(&path, &original).unwrap();
         let mut journal = FileJournal::resume(path.clone(), key, &loaded).unwrap();
         journal.append(&Event::RestoreIntent { index: 0 }).unwrap();
         journal.append(&Event::Restored { index: 0 }).unwrap();

@@ -45,7 +45,7 @@ impl UiState {
     pub(super) fn draft_request(&self) -> anyhow::Result<Request> {
         let request = Request {
             schema_version: 1,
-            profile: serde_json::from_str(&self.profile_json)?,
+            profile: request::parse_profile(&self.profile_json)?,
             target: self.target,
             network_mode: self.mode,
             options: self.options.clone(),
@@ -691,6 +691,30 @@ mod tests {
         assert!(allowed_target(ExecutionTarget::DevToolsOnly));
         assert!(!allowed_target(ExecutionTarget::AgentSkillsOnly));
         assert!(!allowed_target(ExecutionTarget::RollbackLatest));
+    }
+
+    #[test]
+    fn ambiguous_nested_settings_cannot_be_promoted_to_a_validated_draft() {
+        let mut state = UiState::default();
+        let entry = request::candidates(&state.profile_json)
+            .unwrap()
+            .into_iter()
+            .find(|e| e.group == Group::WingetDev)
+            .unwrap();
+        state.select(&entry.key, true);
+        state.options.dev_tools = true;
+        assert!(state.draft_request().is_ok());
+        let mut profile: studio_legacy::SetupProfile =
+            request::parse_profile(&state.profile_json).unwrap();
+        profile.metadata = serde_json::json!({"item":1});
+        state.profile_json = serde_json::to_string(&profile).unwrap().replacen(
+            r#""item":"#,
+            r#""it\u0065m":2,"item":"#,
+            1,
+        );
+        assert!(state.draft_request().is_err());
+        assert!(state.effective_profile().is_err());
+        assert!(!state.confirmed);
     }
 
     #[test]

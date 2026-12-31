@@ -1,16 +1,14 @@
 use std::fs;
-use std::io::Write;
 use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use color_eyre::eyre::{Context, Result, bail, eyre};
+use color_eyre::eyre::{Context, Result, bail};
 use serde_json::{Value, json};
-use windows::Win32::System::Com::CoTaskMemFree;
-use windows::Win32::UI::Shell::{FOLDERID_Desktop, KNOWN_FOLDER_FLAG, SHGetKnownFolderPath};
 
 use crate::execution_context::ExecutionContext;
 use crate::executor::Executor;
+use crate::maintenance::{state, tool_updates::ToolUpdate};
 use crate::terminal::print_separator;
 use inventory::{validate_inventory, validate_manifest};
 
@@ -24,10 +22,7 @@ const MANIFEST: &str = r"D:\DevTools\DotnetDaily\dotnetup-manifest.json";
 const REPARSE_POINT: u32 = 0x400;
 
 fn manager() -> Result<PathBuf> {
-    Ok(
-        PathBuf::from(std::env::var_os("USERPROFILE").ok_or_else(|| eyre!("USERPROFILE is not set"))?)
-            .join(r".local\bin\dotnetup.exe"),
-    )
+    Ok(studio_core::input::env_directory("USERPROFILE")?.join(r".local\bin\dotnetup.exe"))
 }
 
 fn command(ctx: &ExecutionContext, program: &Path) -> Executor {
@@ -45,8 +40,8 @@ fn checked(output: Output) -> Result<String> {
         bail!(
             "dotnetup failed ({}): {}{}",
             output.status,
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
+            studio_core::diagnostics::text(&String::from_utf8_lossy(&output.stdout)),
+            studio_core::diagnostics::text(&String::from_utf8_lossy(&output.stderr))
         );
     }
     if !output.stderr.is_empty() {
@@ -69,31 +64,17 @@ fn safe_path(path: &Path, directory: bool) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn desktop() -> Result<PathBuf> {
-    // The shell allocates this path with CoTaskMemAlloc.
-    unsafe {
-        let path = SHGetKnownFolderPath(&FOLDERID_Desktop, KNOWN_FOLDER_FLAG(0), None)?;
-        let value = path.to_string();
-        CoTaskMemFree(Some(path.0.cast()));
-        Ok(PathBuf::from(value?))
-    }
-}
-
-fn write_report(report: &Value) -> Result<()> {
-    let dir = desktop()?.join(r"设备维护与记录\软件更新日志");
-    fs::create_dir_all(&dir).wrap_err("Cannot create daily SDK report directory")?;
-    let mut temp = tempfile::NamedTempFile::new_in(&dir).wrap_err("Cannot create daily SDK report")?;
-    serde_json::to_writer_pretty(&mut temp, report)?;
-    temp.write_all(b"\n")?;
-    temp.flush()?;
-    temp.persist(dir.join("DotnetDaily-latest.json"))
-        .map_err(|e| e.error)
-        .wrap_err("Cannot replace daily SDK report")?;
-    Ok(())
-}
-
 pub(crate) fn daily(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
     print_separator(".NET SDK (daily)");
+    if check_only {
+        return daily_selected(ctx, true);
+    }
+    ToolUpdate::DotnetDaily
+        .run_if_enabled(ctx.config().skip_tool_updates(), || daily_selected(ctx, false))?
+        .ok_or_else(|| crate::error::SkipStep("Configured tool update exclusion".into()).into())
+}
+
+fn daily_selected(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
     if ctx.run_type().dry() {
         println!(
             "Would {} the isolated daily SDK",
@@ -101,6 +82,8 @@ pub(crate) fn daily(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
         );
         return Ok(());
     }
+    let path = state::reports(&ctx.maintenance_lock()?.dir)?.join("DotnetDaily-latest.json");
+    let previous = state::review_report(&path).wrap_err("Cannot prepare daily SDK report")?;
     let install = Path::new(INSTALL);
     let manifest = Path::new(MANIFEST);
     let mut report = json!({"Started": chrono::Local::now().to_rfc3339(), "Success": false, "CheckOnly": check_only, "Owner": "Official dotnetup", "InstallRoot": INSTALL, "Manifest": MANIFEST, "UpdateFeedChecked": false});
@@ -115,7 +98,7 @@ pub(crate) fn daily(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
         }
         signature::verify_microsoft(&manager).wrap_err("Installed dotnetup manager signature verification failed")?;
         if check_only {
-            let bytes = fs::read(manifest).wrap_err("Cannot read dotnetup manifest")?;
+            let bytes = inventory::read_manifest(manifest).wrap_err("Cannot read dotnetup manifest")?;
             validate_manifest(&bytes, install)?;
         } else {
             let output = recovery::update(&manager, Some((install, manifest)), || {
@@ -130,7 +113,7 @@ pub(crate) fn daily(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
             })?;
             let update = checked(output)?;
             print!("{update}");
-            report["UpdateOutput"] = json!(update.lines().collect::<Vec<_>>());
+            report["UpdateOutput"] = json!(studio_core::diagnostics::text(&update).lines().collect::<Vec<_>>());
             report["UpdateFeedChecked"] = json!(true);
             signature::verify_microsoft(&manager)
                 .wrap_err("dotnetup manager signature verification failed after update")?;
@@ -142,45 +125,50 @@ pub(crate) fn daily(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
                 .arg("--manifest-path")
                 .arg(manifest)
                 .args(["--format", "Json"])
-                .output()?
+                .limited_output(std::time::Duration::from_secs(60), 32 * 1024 * 1024, None)?
                 .unwrap_wet(),
         )?;
-        let inventory: Value = serde_json::from_str(&inventory).wrap_err("Invalid dotnetup inventory JSON")?;
+        let inventory: Value =
+            crate::strict_json::parse(inventory.as_bytes()).wrap_err("Invalid dotnetup inventory JSON")?;
         safe_path(&install.join("dotnet.exe"), false)?;
         let version = checked(
             command(ctx, &install.join("dotnet.exe"))
                 .current_dir(install)
                 .arg("--version")
-                .output()?
+                .bounded_output(std::time::Duration::from_secs(60))?
                 .unwrap_wet(),
         )?;
         let version = version.strip_suffix('\n').unwrap_or(&version);
         let version = version.strip_suffix('\r').unwrap_or(version);
         validate_inventory(&inventory, install, version)?;
-        let manager_version = checked(command(ctx, &manager).arg("--version").output()?.unwrap_wet())?;
+        let manager_version = checked(
+            command(ctx, &manager)
+                .arg("--version")
+                .bounded_output(std::time::Duration::from_secs(60))?
+                .unwrap_wet(),
+        )?;
         if manager_version.trim().is_empty() {
             bail!("Verified dotnetup returned an empty version");
         }
         report["SDKVersion"] = json!(version);
-        report["ManagerVersion"] = json!(manager_version.trim_end_matches(['\r', '\n']));
+        report["ManagerVersion"] = json!(studio_core::diagnostics::text(
+            manager_version.trim_end_matches(['\r', '\n'])
+        ));
         report["ManagerSignature"] = json!("Valid");
         report["SDKHostSignature"] = json!(signature::signature_status(&install.join("dotnet.exe")));
         report["Verification"] = json!(
             "Official dotnetup verifies SHA512 for unsigned daily builds; no Windows policy or certificate checks were disabled."
         );
-        report["Status"] = json!(if check_only {
-            "HealthyInstalled; latest feed not checked"
-        } else {
-            "Updated rolling daily requirement"
-        });
+        report["Status"] = json!(inventory::daily_status(check_only));
         report["Success"] = json!(true);
         Ok(())
     })();
     if let Err(error) = &result {
-        report["Error"] = json!(format!("{error:#}"));
+        report["Error"] = json!(crate::maintenance::profile::failure(error));
     }
     report["Completed"] = json!(chrono::Local::now().to_rfc3339());
-    let report_result = write_report(&report);
+    let report_result =
+        state::save_report(&path, &report, previous.as_deref()).wrap_err("Cannot publish daily SDK report");
     println!("{}", serde_json::to_string_pretty(&report)?);
     match (result, report_result) {
         (Err(error), Err(report_error)) => {
@@ -193,6 +181,12 @@ pub(crate) fn daily(ctx: &ExecutionContext, check_only: bool) -> Result<()> {
 
 pub(crate) fn preview(ctx: &ExecutionContext) -> Result<()> {
     print_separator("dotnetup (preview)");
+    ToolUpdate::DotnetupPreview
+        .run_if_enabled(ctx.config().skip_tool_updates(), || preview_selected(ctx))?
+        .ok_or_else(|| crate::error::SkipStep("Configured tool update exclusion".into()).into())
+}
+
+fn preview_selected(ctx: &ExecutionContext) -> Result<()> {
     if ctx.run_type().dry() {
         println!("Would update and verify dotnetup preview");
         return Ok(());
@@ -210,8 +204,13 @@ pub(crate) fn preview(ctx: &ExecutionContext) -> Result<()> {
     })?;
     print!("{}", checked(output)?);
     signature::verify_microsoft(&manager).wrap_err("Updated dotnetup manager signature verification failed")?;
-    let version = checked(command(ctx, &manager).arg("--version").output()?.unwrap_wet())
-        .wrap_err("Updated dotnetup verification failed")?;
+    let version = checked(
+        command(ctx, &manager)
+            .arg("--version")
+            .bounded_output(std::time::Duration::from_secs(60))?
+            .unwrap_wet(),
+    )
+    .wrap_err("Updated dotnetup verification failed")?;
     if version.trim().is_empty() {
         bail!("Updated dotnetup returned an empty version");
     }

@@ -622,6 +622,23 @@ impl Studio {
                     ),
                 ],
             ),
+            Some(Page::Updates) if cfg!(target_os = "linux") => (
+                tx("核对 Linux 本机软件", "Review installed Linux software"),
+                [
+                    tx(
+                        "从标准安装位置读取 Homebrew 清单，只查询本机。",
+                        "Read the local Homebrew inventory from a standard Linux installation.",
+                    ),
+                    tx(
+                        "搜索已安装版本，查看当前链接和固定状态。",
+                        "Search installed packages, then inspect versions, links and pins.",
+                    ),
+                    tx(
+                        "更新任务在终端使用 Topgrade CLI 执行。",
+                        "Run updates in a terminal using the Topgrade CLI.",
+                    ),
+                ],
+            ),
             Some(Page::Updates) => (
                 tx("更新本机开发工具", "Update local developer tools"),
                 [
@@ -1006,7 +1023,7 @@ impl Studio {
         );
         ui.label(tx("当前为开发构建；改进先累计到 Unreleased，版本号在发布检查点确定。", "This is a development build. Changes accumulate in Unreleased; version numbers are chosen at release checkpoints."));
         property(ui, tx("许可证", "License"), env!("CARGO_PKG_LICENSE"));
-        ui.label(tx("面向 macOS 与 Windows 的开发环境备份、配置、网络方案与重部署。Windows LTSC 系统配置是其中的独立区域；每项变更由用户选择。", "Development environment backup, configuration, networking and redeployment for macOS and Windows. Windows LTSC system configuration is a separate area; every change is chosen by the user."));
+        ui.label(tx("面向 macOS、Windows 与 Linux 的开发环境备份与配置，各平台支持范围不同。Windows LTSC 系统配置是其中的独立区域；每项变更由用户选择。", "Development environment backup and configuration for macOS, Windows and Linux. Available tools vary by platform. Windows LTSC system configuration is a separate area; every change is chosen by the user."));
         ui.hyperlink_to(
             tx("项目仓库", "Project repository"),
             env!("CARGO_PKG_REPOSITORY"),

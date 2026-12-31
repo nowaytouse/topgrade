@@ -1,11 +1,6 @@
 //! Narrow repair for split macOS framework flags in the installed zvbi pkg-config metadata.
 use color_eyre::eyre::{ContextCompat, Result, ensure};
-use std::{
-    fs,
-    io::{Read, Write},
-    os::unix::fs::MetadataExt,
-    path::Path,
-};
+use std::{fs, io::Write, os::unix::fs::MetadataExt, path::Path};
 
 use super::super::{check_dir, open_file};
 
@@ -86,14 +81,8 @@ pub(super) fn repair(prefix: &Path, state: &Path) -> Result<bool> {
         "Active zvbi points outside its cellar"
     );
     let path = keg.join("lib/pkgconfig/zvbi-0.2.pc");
-    let mut file = open_file(&path, false, MAX_PC)?;
-    let metadata = file.metadata()?;
-    let mut original = String::new();
-    (&mut file).take(MAX_PC + 1).read_to_string(&mut original)?;
-    ensure!(
-        original.len() as u64 <= MAX_PC,
-        "zvbi pkg-config metadata exceeded the size limit"
-    );
+    let (bytes, metadata) = crate::studio::owned_snapshot(&path, false, MAX_PC)?;
+    let original = String::from_utf8(bytes)?;
     let Some(fixed) = normalize(&original)? else {
         return Ok(false);
     };
@@ -106,28 +95,25 @@ pub(super) fn repair(prefix: &Path, state: &Path) -> Result<bool> {
     let (_, backup_path) = backup.keep()?;
     fs::File::open(state)?.sync_all()?;
 
-    let parent = path.parent().wrap_err("Missing pkg-config directory")?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(fixed.as_bytes())?;
-    staged.as_file().set_permissions(metadata.permissions())?;
-    staged.as_file().sync_all()?;
-    let mut current = open_file(&path, false, MAX_PC)?;
-    let current_metadata = current.metadata()?;
-    let mut current_bytes = Vec::new();
-    (&mut current).take(MAX_PC + 1).read_to_end(&mut current_bytes)?;
-    ensure!(
-        opt.canonicalize()? == keg
-            && metadata.dev() == current_metadata.dev()
-            && metadata.ino() == current_metadata.ino()
-            && current_bytes == original.as_bytes(),
-        "Active zvbi metadata changed before repair; original backup retained"
-    );
-    staged.persist(&path)?;
-    fs::File::open(parent)?.sync_all()?;
-    let mut readback = Vec::new();
-    open_file(&path, false, MAX_PC)?
-        .take(MAX_PC + 1)
-        .read_to_end(&mut readback)?;
+    use studio_core::output::{Policy, publish_unix};
+    publish_unix(
+        &path,
+        fixed.as_bytes(),
+        Policy::Reviewed(Some(original.as_bytes())),
+        metadata.mode() & 0o7777,
+        None,
+        |_| {
+            let current = open_file(&path, false, MAX_PC).map_err(|e| std::io::Error::other(e.to_string()))?;
+            let info = current.metadata()?;
+            if opt.canonicalize()? != keg || !studio_core::input::unchanged(&metadata, &info)? {
+                return Err(std::io::Error::other(
+                    "Active zvbi metadata changed before repair. Original backup retained",
+                ));
+            }
+            Ok(())
+        },
+    )?;
+    let readback = crate::studio::read_owned(&path, false, MAX_PC)?;
     ensure!(
         opt.canonicalize()? == keg && readback == fixed.as_bytes(),
         "zvbi metadata repair readback failed; backup: {}",

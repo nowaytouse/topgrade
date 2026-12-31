@@ -23,35 +23,25 @@ impl Filter {
 
 #[derive(Default)]
 pub(super) struct View {
-    inventory: Option<BrewInventory>,
+    inventory: Option<brew_inventory::Inventory>,
     filter: Filter,
-    query: String,
-    selected: Option<usize>,
+    list: presentation::InventoryList,
 }
 
 impl View {
     pub(super) fn accept(&mut self, inventory: BrewInventory) -> Notice {
-        let notice = match &inventory {
-            Ok(_) => Notice {
-                text: tx(
-                    "已读取 Homebrew 本机清单。",
-                    "Local Homebrew inventory loaded.",
-                )
-                .into(),
-                error: false,
-            },
-            Err(error) => Notice {
-                text: error.clone(),
-                error: true,
-            },
-        };
-        self.inventory = Some(inventory);
-        self.selected = None;
-        notice
+        self.list.accept(
+            &mut self.inventory,
+            inventory,
+            tx(
+                "已读取 Homebrew 本机清单。",
+                "Local Homebrew inventory loaded.",
+            ),
+        )
     }
 
     pub(super) fn has_inventory(&self) -> bool {
-        matches!(self.inventory, Some(Ok(_)))
+        self.inventory.is_some()
     }
 
     pub(super) fn show(&mut self, ui: &mut egui::Ui, busy: bool) -> bool {
@@ -66,15 +56,9 @@ impl View {
             self.has_inventory(),
             busy,
         );
-        let inventory = match &self.inventory {
-            None => return refresh,
-            Some(Err(error)) => {
-                ui.colored_label(palette().danger, error);
-                return refresh;
-            }
-            Some(Ok(inventory)) => inventory,
+        let Some(inventory) = self.list.current(ui, &self.inventory) else {
+            return refresh;
         };
-
         let formulae = inventory
             .packages
             .iter()
@@ -106,79 +90,37 @@ impl View {
                 lf!("已固定 {pinned}", "Pinned {pinned}"),
             );
         });
-        let filter_changed = presentation::inventory_search(
+        self.list.search(
             ui,
-            &mut self.query,
             tx("搜索已安装软件", "Search installed packages"),
-        ) || self.filter != previous_filter;
-        if filter_changed {
-            self.selected = None;
-        }
-        let query = self.query.trim().to_ascii_lowercase();
-        let visible: Vec<_> = inventory
-            .packages
-            .iter()
-            .enumerate()
-            .filter(|(_, row)| {
-                self.filter.includes(row) && row.name.to_ascii_lowercase().contains(&query)
-            })
-            .collect();
-        if visible.is_empty() {
-            ui.label(if inventory.packages.is_empty() {
-                tx(
-                    "没有已安装的 Formula 或 Cask。",
-                    "No installed formulae or casks.",
-                )
-            } else {
-                tx("没有符合条件的软件。", "No matching packages.")
-            });
-        } else {
-            let height = ui.spacing().interact_size.y.max(28.0);
-            let mut list = egui::ScrollArea::vertical()
-                .id_salt("update-homebrew-packages")
-                .max_height(280.0);
-            if filter_changed {
-                list = list.vertical_scroll_offset(0.0);
-            }
-            list.show_rows(ui, height, visible.len(), |ui, range| {
-                for &(index, row) in &visible[range] {
-                    let version = row
-                        .opt_version
-                        .as_deref()
-                        .or(row.linked_version.as_deref())
-                        .or(match row.versions.as_slice() {
-                            [version] => Some(version.as_str()),
-                            _ => None,
-                        });
-                    let kind = kind_label(&row.kind);
-                    let summary = match version {
-                        Some(version) => format!("{kind}  ·  {version}"),
-                        None => kind.to_owned(),
-                    };
-                    let selected = self.selected == Some(index);
-                    let colors = palette();
-                    let mut button = egui::Button::selectable(
-                        selected,
-                        RichText::new(&row.name).color(colors.ink),
-                    )
-                    .right_text(RichText::new(summary).color(colors.muted))
-                    .truncate();
-                    if selected {
-                        button = button.fill(colors.wash);
-                    }
-                    if ui
-                        .add_sized([ui.available_width(), height], button)
-                        .clicked()
-                    {
-                        self.selected = Some(index);
-                    }
-                }
-            });
-        }
-        if let Some(row) = self
-            .selected
-            .and_then(|index| inventory.packages.get(index))
-        {
+            self.filter != previous_filter,
+        );
+        if let Some(row) = self.list.show(
+            ui,
+            "update-homebrew-packages",
+            &inventory.packages,
+            tx(
+                "没有已安装的 Formula 或 Cask。",
+                "No installed formulae or casks.",
+            ),
+            |row, query| self.filter.includes(row) && row.name.to_ascii_lowercase().contains(query),
+            |row| {
+                let version = row
+                    .opt_version
+                    .as_deref()
+                    .or(row.linked_version.as_deref())
+                    .or(match row.versions.as_slice() {
+                        [version] => Some(version.as_str()),
+                        _ => None,
+                    });
+                let kind = kind_label(&row.kind);
+                let summary = match version {
+                    Some(version) => format!("{kind}  ·  {version}"),
+                    None => kind.to_owned(),
+                };
+                (&row.name, summary)
+            },
+        ) {
             ui.add_space(8.0);
             surface_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -188,7 +130,13 @@ impl View {
 
         egui::CollapsingHeader::new(tx("本次读取命令", "Inventory command")).show(ui, |ui| {
             ui.label(RichText::new(inventory.command).monospace());
-            if ui.button(tx("复制命令", "Copy command")).clicked() {
+            if ui
+                .add_enabled(
+                    !self.list.stale() && !busy,
+                    egui::Button::new(tx("复制命令", "Copy command")),
+                )
+                .clicked()
+            {
                 ui.ctx().copy_text(inventory.command.to_owned());
             }
         });

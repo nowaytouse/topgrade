@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
-    io::{ErrorKind, Write},
+    io::ErrorKind,
     os::unix::fs::{DirBuilderExt, MetadataExt},
     path::{Path, PathBuf},
     time::{SystemTime, UNIX_EPOCH},
@@ -14,7 +14,7 @@ use studio_deployment::maintenance::{account_home, topgrade_upstream::official_t
 
 const PIN_PATH: &str = "topgrade-upstream.json";
 const MANIFEST_PATH: &str = "components/topgrade/Cargo.toml";
-const AGENT_LABEL: &str = "org.devenv-studio.topgrade-upstream";
+const AGENT_LABEL: &str = "io.github.nowaytouse.topgrade.upstream";
 const STATE_DIR: &str = "Library/Application Support/DevEnv Studio Topgrade Upstream";
 
 #[derive(Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -45,29 +45,14 @@ struct Report {
 }
 
 fn sha(value: &str) -> bool {
-    value.len() == 40
-        && value
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    studio_core::revision::valid_hex(value, 40)
 }
 
-fn stable_version(tag: &str) -> Option<[u64; 3]> {
-    let mut parts = tag.strip_prefix('v')?.split('.');
-    let mut version = [0; 3];
-    for component in &mut version {
-        let part = parts.next()?;
-        if !part.bytes().all(|byte| byte.is_ascii_digit())
-            || (part.len() > 1 && part.starts_with('0'))
-        {
-            return None;
-        }
-        *component = part.parse().ok()?;
-    }
-    parts.next().is_none().then_some(version)
-}
+use studio_core::revision::{GitTag, stable_version, tag_refs};
 
 fn reviewed_pin(pin: &str, manifest: &str) -> Result<Release> {
-    let release: Release = serde_json::from_str(pin).context("Invalid Topgrade upstream pin")?;
+    let release: Release =
+        studio_core::json::decode(pin.as_bytes()).context("Invalid Topgrade upstream pin")?;
     ensure!(
         stable_version(&release.tag).is_some() && sha(&release.tag_object) && sha(&release.commit),
         "Topgrade pin requires a stable tag and full tag object and commit SHAs"
@@ -90,63 +75,33 @@ fn reviewed_pin(pin: &str, manifest: &str) -> Result<Release> {
     Ok(release)
 }
 
-#[derive(Default)]
-struct TagRefs<'a> {
-    object: Option<&'a str>,
-    peeled: Option<&'a str>,
-}
-
-impl TagRefs<'_> {
-    fn release(&self, tag: &str) -> Result<Release> {
-        Ok(Release {
-            tag: tag.to_owned(),
-            tag_object: self
-                .object
-                .context("Missing upstream tag object")?
-                .to_owned(),
-            commit: self
-                .peeled
-                .context("Missing peeled upstream tag commit")?
-                .to_owned(),
-        })
-    }
+fn release(tag: &str, entry: &GitTag<'_>) -> Result<Release> {
+    Ok(Release {
+        tag: tag.to_owned(),
+        tag_object: entry.object.to_owned(),
+        commit: entry
+            .peeled
+            .context("Missing peeled upstream tag commit")?
+            .to_owned(),
+    })
 }
 
 fn compare_refs(pinned: &Release, refs: &str) -> Result<(Release, Status)> {
-    let mut tags = BTreeMap::<[u64; 3], (&str, TagRefs<'_>)>::new();
-    for line in refs.lines() {
-        let (id, reference) = line
-            .split_once('\t')
-            .context("Malformed upstream Git ref")?;
-        let tag = reference
-            .strip_prefix("refs/tags/")
-            .context("Unexpected upstream Git ref")?;
-        let (tag, peeled) = tag
-            .strip_suffix("^{}")
-            .map_or((tag, false), |tag| (tag, true));
-        let Some(version) = stable_version(tag) else {
-            continue;
-        };
-        ensure!(sha(id), "Malformed upstream Git object ID");
-        let (_, entry) = tags
-            .entry(version)
-            .or_insert_with(|| (tag, TagRefs::default()));
-        let slot = if peeled {
-            &mut entry.peeled
-        } else {
-            &mut entry.object
-        };
-        ensure!(slot.replace(id).is_none(), "Duplicate upstream Git ref");
+    let mut tags = BTreeMap::new();
+    for (tag, entry) in tag_refs(refs)? {
+        if let Some(version) = stable_version(tag) {
+            tags.insert(version, (tag, entry));
+        }
     }
     let (tag, entry) = tags
         .values()
         .next_back()
         .context("No official stable Topgrade tags")?;
-    let latest = entry.release(tag)?;
+    let latest = release(tag, entry)?;
     let version = stable_version(&pinned.tag).context("Invalid pinned Topgrade release")?;
     let status = match tags.get(&version) {
         None => Status::PinMissing,
-        Some((tag, entry)) if entry.release(tag)? != *pinned => Status::PinChanged,
+        Some((tag, entry)) if release(tag, entry)? != *pinned => Status::PinChanged,
         Some(_) if latest != *pinned => Status::NewRelease,
         Some(_) => Status::Current,
     };
@@ -172,8 +127,7 @@ fn read_pin(checkout: &Path, revision: &str) -> Result<Release> {
     reviewed_pin(&pin, &manifest)
 }
 
-fn check(checkout: &Path, revision: &str) -> Result<Report> {
-    let pinned = read_pin(checkout, revision)?;
+fn check_pin(revision: &str, pinned: Release) -> Result<Report> {
     let (latest, status) = compare_refs(&pinned, &official_tag_refs()?)?;
     Ok(Report {
         schema_version: 1,
@@ -215,22 +169,48 @@ fn status_directory(home: &Path) -> Result<PathBuf> {
 fn record(report: &Report, home: &Path) -> Result<PathBuf> {
     let directory = status_directory(home)?;
     let target = directory.join("status-v1.json");
-    match target.symlink_metadata() {
-        Ok(metadata) => ensure!(
-            metadata.is_file()
-                && metadata.uid() == home.metadata()?.uid()
-                && metadata.mode() & 0o077 == 0,
-            "Expected a private account-owned upstream status file"
-        ),
-        Err(error) if error.kind() == ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Inspect existing upstream status file"),
-    }
-    let mut temporary = tempfile::NamedTempFile::new_in(&directory)?;
-    serde_json::to_writer_pretty(temporary.as_file_mut(), report)?;
-    temporary.write_all(b"\n")?;
-    temporary.as_file().sync_all()?;
-    temporary.persist(&target)?;
-    fs::File::open(directory)?.sync_all()?;
+    let inspect = || -> Result<Option<fs::Metadata>> {
+        match target.symlink_metadata() {
+            Ok(metadata) => {
+                ensure!(
+                    metadata.is_file()
+                        && metadata.uid() == home.metadata()?.uid()
+                        && metadata.mode() & 0o077 == 0
+                        && metadata.nlink() == 1,
+                    "Expected a private account-owned upstream status file"
+                );
+                Ok(Some(metadata))
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error).context("Inspect existing upstream status file"),
+        }
+    };
+    let original = inspect()?;
+    let previous = original
+        .as_ref()
+        .map(|_| studio_core::input::read_regular(&target, 64 * 1024))
+        .transpose()?;
+    let mut bytes = serde_json::to_vec_pretty(report)?;
+    bytes.push(b'\n');
+    use studio_core::output::{Policy, publish};
+    publish(
+        &target,
+        &bytes,
+        Policy::Reviewed(previous.as_deref()),
+        |_| {
+            status_directory(home).map_err(std::io::Error::other)?;
+            match (&original, inspect().map_err(std::io::Error::other)?) {
+                (Some(old), Some(now)) if studio_core::input::unchanged(old, &now)? => {}
+                (None, None) => {}
+                _ => {
+                    return Err(std::io::Error::other(
+                        "Upstream status file changed before publication",
+                    ));
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(target)
 }
 
@@ -246,9 +226,32 @@ fn xml_path(path: &Path) -> Result<String> {
         .replace('>', "&gt;"))
 }
 
-fn launch_agent(executable: &Path, checkout: &Path) -> Result<String> {
+// Only public reviewed release metadata is passed to the background job. It must
+// not open the interactive checkout (e.g. inside macOS Downloads or Documents).
+fn snapshot_pin(revision: &str, tag: &str, tag_object: &str, commit: &str) -> Result<Release> {
+    ensure!(
+        sha(revision) && stable_version(tag).is_some() && sha(tag_object) && sha(commit),
+        "Expected a Studio commit and reviewed stable release with full Git object IDs"
+    );
+    Ok(Release {
+        tag: tag.to_owned(),
+        tag_object: tag_object.to_owned(),
+        commit: commit.to_owned(),
+    })
+}
+
+fn launch_agent(executable: &Path, revision: &str, pin: &Release) -> Result<String> {
+    ensure!(
+        executable.is_absolute(),
+        "Expected an absolute Topgrade executable"
+    );
     let executable = xml_path(executable)?;
-    let checkout = xml_path(checkout)?;
+    let pin = snapshot_pin(revision, &pin.tag, &pin.tag_object, &pin.commit)?;
+    let Release {
+        tag,
+        tag_object,
+        commit,
+    } = pin;
     Ok(format!(
         r#"<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -260,8 +263,11 @@ fn launch_agent(executable: &Path, checkout: &Path) -> Result<String> {
     <array>
         <string>{executable}</string>
         <string>topgrade-engine</string>
-        <string>record-upstream</string>
-        <string>{checkout}</string>
+        <string>record-upstream-snapshot</string>
+        <string>{revision}</string>
+        <string>{tag}</string>
+        <string>{tag_object}</string>
+        <string>{commit}</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
@@ -275,15 +281,25 @@ fn launch_agent(executable: &Path, checkout: &Path) -> Result<String> {
     ))
 }
 
+pub(super) fn record_snapshot(args: &[String]) -> Result<()> {
+    let [revision, tag, tag_object, commit] = args else {
+        anyhow::bail!("Expected four reviewed snapshot arguments, not a checkout path");
+    };
+    let pin = snapshot_pin(revision, tag, tag_object, commit)?;
+    let report = check_pin(revision, pin)?;
+    println!("{}", record(&report, &account_home()?)?.display());
+    Ok(())
+}
+
 pub(super) fn execute(mode: &str, checkout: &Path) -> Result<()> {
     let revision = snapshot(checkout)?;
+    let pin = read_pin(checkout, &revision)?;
     if mode == "export-upstream-agent" {
-        read_pin(checkout, &revision)?;
         let executable = std::env::current_exe()?.canonicalize()?;
-        print!("{}", launch_agent(&executable, checkout)?);
+        print!("{}", launch_agent(&executable, &revision, &pin)?);
         return Ok(());
     }
-    let report = check(checkout, &revision)?;
+    let report = check_pin(&revision, pin)?;
     if mode == "record-upstream" {
         println!("{}", record(&report, &account_home()?)?.display());
     } else {

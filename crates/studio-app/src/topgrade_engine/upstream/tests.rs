@@ -63,10 +63,20 @@ fn pin_requires_full_ids_and_manifest_agreement() -> Result<()> {
 
 #[test]
 fn launch_agent_has_escaped_absolute_arguments_and_read_only_action() -> Result<()> {
-    let xml = launch_agent(Path::new("/path/Studio&Tools"), Path::new("/path/<Studio>"))?;
-    assert!(xml.contains("<string>/path/Studio&amp;Tools</string>"));
-    assert!(xml.contains("<string>/path/&lt;Studio&gt;</string>"));
-    assert!(xml.contains("<string>record-upstream</string>"));
+    let xml = launch_agent(Path::new("/path/Topgrade&Tools"), D, &pinned())?;
+    assert!(xml.contains("<string>/path/Topgrade&amp;Tools</string>"));
+    assert!(xml.contains("<string>io.github.nowaytouse.topgrade.upstream</string>"));
+    assert!(xml.contains("<string>record-upstream-snapshot</string>"));
+    for argument in [D, "v17.9.0", A, B] {
+        assert!(xml.contains(&format!("<string>{argument}</string>")));
+    }
+    assert!(!xml.contains("devenv-studio"));
+    assert!(!xml.contains("<string>record-upstream</string>"));
+    assert_eq!(snapshot_pin(D, "v17.9.0", A, B)?, pinned());
+    assert!(snapshot_pin("/Users/example/Downloads/repo", "v17.9.0", A, B).is_err());
+    assert!(snapshot_pin(D, "v17.9.0<", A, B).is_err());
+    assert!(snapshot_pin(D, "v17.9.0", "short", B).is_err());
+    assert!(launch_agent(Path::new("relative"), D, &pinned()).is_err());
     assert!(xml.contains("<integer>86400</integer>"));
     assert!(!xml.contains("prepare"));
     assert!(!xml.contains("StandardOutPath"));
@@ -94,6 +104,14 @@ fn recorded_status_is_replaced_in_private_directory_and_symlinks_are_rejected() 
     assert_eq!(written["checked_at_unix_seconds"], 2);
     assert_eq!(written["status"], "current");
     assert_eq!(path.symlink_metadata()?.mode() & 0o777, 0o600);
+    let extra = home.join("duplicate");
+    fs::hard_link(&path, &extra)?;
+    assert!(record(&report, &home).is_err());
+    assert_eq!(fs::read(&path)?, fs::read(&extra)?);
+    fs::remove_file(&extra)?;
+    fs::write(&path, vec![b' '; 64 * 1024 + 1])?;
+    assert!(record(&report, &home).is_err());
+    assert_eq!(fs::metadata(&path)?.len(), 64 * 1024 + 1);
     fs::remove_file(&path)?;
     let other = home.join("original");
     fs::write(&other, "original")?;

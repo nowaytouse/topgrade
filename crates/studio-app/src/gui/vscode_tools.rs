@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context;
 use studio_deployment::{vscode_settings::EditorSettingsTarget, vscode_tools as native};
 
 fn editor_settings_target_label(target: EditorSettingsTarget) -> &'static str {
@@ -132,60 +131,31 @@ impl Studio {
     }
 
     fn start_vscode_redeploy(&mut self) {
-        if !cfg!(target_os = "macos")
+        if !studio_deployment::environment::NATIVE_RUNTIMES
             || self.worker.is_some()
             || !self.backup.vscode_tools.confirmed
         {
             return;
         }
         let prepared = (|| -> anyhow::Result<_> {
-            let snapshot = self
-                .backup
-                .snapshot
-                .as_ref()
-                .context("Capture or load a Mac inventory first")?;
-            anyhow::ensure!(snapshot.platform == "macos", "A Mac inventory is required");
-            let provider = snapshot
-                .providers
-                .iter()
-                .find(|provider| provider.kind == "vscode")
-                .context("The saved Mac inventory has no VS Code source")?;
-            anyhow::ensure!(
-                provider.status == "complete",
-                "A complete VS Code inventory is required before deployment"
-            );
-            let path = self
-                .backup
-                .path
-                .as_ref()
-                .context("Save the Mac inventory before deployment")?;
-            anyhow::ensure!(
-                studio_deployment::backup::load(path)? == *snapshot,
-                "Saved Mac inventory changed; capture or load it again"
-            );
+            let snapshot = self.backup.local_snapshot()?;
             let request = self.backup.vscode_tools.request();
             native::validate(&request)?;
-            let available: BTreeSet<_> = provider
-                .packages
-                .iter()
-                .map(|package| package.name.as_str())
-                .collect();
-            anyhow::ensure!(
-                request
-                    .extensions
-                    .iter()
-                    .all(|extension| available.contains(extension.id.as_str())),
-                "Every selected extension must appear in the reviewed Mac inventory"
-            );
+            super::backup::selected_packages(
+                snapshot,
+                "vscode",
+                &self.backup.vscode_tools.selected,
+            )?;
             Ok(request)
         })();
         match prepared {
             Ok(request) => {
                 self.backup.vscode_tools.confirmed = false;
                 self.backup.vscode_tools.report = None;
-                self.start_mutating_worker("正在重部署 VS Code 扩展", move |cancel| {
-                    native::configure(request, cancel).map(WorkerResult::VSCodeTools)
-                });
+                self.start_mutating_worker(
+                    tx("正在重部署 VS Code 扩展", "Redeploying VS Code extensions"),
+                    move |cancel| native::configure(request, cancel).map(WorkerResult::VSCodeTools),
+                );
             }
             Err(error) => {
                 self.notice = Some(Notice {
@@ -487,8 +457,8 @@ impl Studio {
             .color(palette().muted),
         );
         ui.label(tx(
-            "设置支持 VS Code 稳定版、Insiders 与 Cursor；扩展重部署仅在 macOS 使用已保存的扩展清单。",
-            "Settings support VS Code Stable, Insiders and Cursor; extension redeployment uses the saved inventory on macOS.",
+            "设置支持 VS Code 稳定版、Insiders 与 Cursor。扩展重部署只使用当前平台已保存的稳定版清单。",
+            "Settings support VS Code Stable, Insiders and Cursor. Redeploy extensions using a saved stable VS Code inventory for this platform.",
         ));
         ui.separator();
         ui.heading(tx("扩展重部署", "Extension redeployment"));
@@ -497,7 +467,7 @@ impl Studio {
             .backup
             .snapshot
             .as_ref()
-            .filter(|snapshot| snapshot.platform == "macos")
+            .filter(|snapshot| snapshot.platform == std::env::consts::OS)
             .and_then(|snapshot| {
                 snapshot
                     .providers
@@ -514,10 +484,13 @@ impl Studio {
                 candidates.len()
             ));
         } else {
-            ui.label(RichText::new(tx(
-                "尚无已保存的 Mac VS Code 扩展清单。先采集并保存 Mac 清单。",
-                "No saved Mac VS Code extensions inventory. Capture and save a Mac inventory first.",
-            )).color(palette().muted));
+            ui.label(
+                RichText::new(tx(
+                    "请先在本平台采集并保存 VS Code 扩展清单。",
+                    "Capture and save a VS Code extensions inventory for this platform first.",
+                ))
+                .color(palette().muted),
+            );
         }
 
         ui.horizontal_wrapped(|ui| {
@@ -609,14 +582,22 @@ impl Studio {
         }
 
         let request = self.backup.vscode_tools.request();
-        let request_validation = native::validate(&request);
+        let request_validation = native::validate(&request).and_then(|()| {
+            let snapshot = self
+                .backup
+                .snapshot
+                .as_ref()
+                .ok_or_else(|| anyhow::anyhow!("Missing local inventory"))?;
+            super::backup::selected_packages(snapshot, "vscode", &self.backup.vscode_tools.selected)
+                .map(|_| ())
+        });
         let source_is_ready = provider_status.as_deref() == Some("complete")
             && self.backup.path.is_some()
             && self
                 .backup
                 .snapshot
                 .as_ref()
-                .is_some_and(|snapshot| snapshot.platform == "macos");
+                .is_some_and(|snapshot| snapshot.platform == std::env::consts::OS);
         if !self.backup.vscode_tools.selected.is_empty()
             && let Err(error) = &request_validation
         {
@@ -637,7 +618,7 @@ impl Studio {
             if primary(
                 ui,
                 tx("重部署所选 VS Code 扩展", "Redeploy selected VS Code extensions"),
-                cfg!(target_os = "macos")
+                studio_deployment::environment::NATIVE_RUNTIMES
                     && self.worker.is_none()
                     && source_is_ready
                     && self.backup.vscode_tools.confirmed
@@ -653,12 +634,6 @@ impl Studio {
                 self.open_file(FileOperation::SaveVscodeReport);
             }
         });
-        if !cfg!(target_os = "macos") {
-            ui.label(RichText::new(tx(
-                "此原生面板仅在 macOS 启用；Windows 扩展部署继续使用可信部署工作区。",
-                "This native panel is enabled only on macOS; Windows extension deployment remains in the reviewed deployment workspace.",
-            )).color(palette().muted));
-        }
         if let Some(report) = &self.backup.vscode_tools.report {
             ui.separator();
             ui.label(lf!(

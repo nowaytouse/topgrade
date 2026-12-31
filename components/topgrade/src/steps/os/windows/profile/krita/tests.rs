@@ -309,3 +309,95 @@ fn opening_krita_mid_transaction_restores_all_originals() -> Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn last_moment_edits_and_occupied_backup_slots_never_get_overwritten() -> Result<()> {
+    for which in [
+        "original",
+        "stage",
+        "backup",
+        "extra",
+        "staging-slot",
+        "verified",
+        "changed-backup",
+    ] {
+        let tmp = tempdir()?;
+        let root = tmp.path();
+        let original = root.join("plugin");
+        let stage = root.join("candidate");
+        let pending = root.join(PENDING);
+        let backup = pending.join("0");
+        let extra = pending.join("other");
+        fs::write(&original, b"old")?;
+        fs::write(&stage, b"new")?;
+        let changes = [Change::new(original.clone(), stage.clone(), Some(stamp(&original)?))?];
+        let guard = || {
+            match which {
+                "original" => fs::write(&original, b"user")?,
+                "stage" => fs::write(&stage, b"user")?,
+                "backup" => fs::write(&backup, b"user")?,
+                "extra" => fs::write(&extra, b"user")?,
+                _ => {}
+            }
+            Ok(())
+        };
+        let verify = || {
+            match which {
+                "staging-slot" => fs::write(&stage, b"user")?,
+                "verified" => fs::write(&original, b"user")?,
+                "changed-backup" => fs::write(&backup, b"user")?,
+                _ => {}
+            }
+            Ok(())
+        };
+        assert!(transaction::apply(root, &changes, guard, verify).is_err(), "{which}");
+        let file = match which {
+            "original" | "verified" => &original,
+            "stage" | "staging-slot" => &stage,
+            "backup" | "changed-backup" => &backup,
+            "extra" => &extra,
+            _ => unreachable!(),
+        };
+        assert_eq!(fs::read(file)?, b"user", "{which}");
+        if !matches!(which, "original" | "stage") {
+            assert!(pending.join("journal.json").is_file(), "{which}");
+        }
+        if matches!(which, "stage" | "backup") {
+            assert_eq!(fs::read(original)?, b"old");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn catalog_exclusions_do_not_hide_transaction_changes() -> Result<()> {
+    let tmp = tempdir()?;
+    let root = tmp.path();
+    let original = root.join("blender_layer2");
+    let stage = root.join("new");
+    fs::create_dir(&original)?;
+    fs::create_dir(&stage)?;
+    fs::write(original.join("blender_layer2.action"), "old")?;
+    fs::write(stage.join("data"), "new")?;
+    let old = stamp(&original)?;
+    let changes = [Change::new(original.clone(), stage, Some(old.clone()))?];
+    let guard = || {
+        fs::create_dir(original.join("empty"))?;
+        Ok(())
+    };
+    assert!(transaction::apply(root, &changes, guard, || Ok(())).is_err());
+    assert!(original.join("empty").is_dir());
+    fs::remove_dir(original.join("empty"))?;
+    assert_eq!(stamp(&original)?, old);
+    let after = || {
+        let backup = root.join(PENDING).join("0");
+        fs::create_dir(backup.join("__pycache__"))?;
+        fs::write(backup.join("__pycache__/extra.pyc"), b"keep")?;
+        Ok(())
+    };
+    assert!(transaction::apply(root, &changes, || Ok(()), after).is_err());
+    let backup = root.join(PENDING).join("0");
+    assert_eq!(fs::read(backup.join("__pycache__/extra.pyc"))?, b"keep");
+    assert_eq!(fs::read(backup.join("blender_layer2.action"))?, b"old");
+    Ok(())
+}

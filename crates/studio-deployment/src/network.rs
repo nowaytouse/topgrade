@@ -3,12 +3,13 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     cell::RefCell,
-    fs::{self, File, OpenOptions},
-    io::{Read, Write},
-    net::{Ipv4Addr, Ipv6Addr},
+    fs::{self, File},
     path::{Path, PathBuf},
     sync::Mutex,
 };
+
+pub use studio_core::network::parse_proxy_endpoint;
+use studio_core::network::source_url;
 
 const MAX_BYTES: u64 = 16_384;
 const NPM_REGISTRY: &str = "https://registry.npmjs.org/";
@@ -63,112 +64,6 @@ pub fn validate(profile: &NetworkProfile) -> Result<()> {
         .context("Cargo index must use sparse+https://")?;
     source_url(cargo)?;
     ensure!(cargo.ends_with('/'), "Cargo sparse index must end with /");
-    Ok(())
-}
-
-fn safe_url(text: &str) -> Result<()> {
-    ensure!(
-        !text.is_empty()
-            && text.len() <= 2048
-            && text.is_ascii()
-            && text
-                .bytes()
-                .all(|c| !c.is_ascii_control() && !c.is_ascii_whitespace())
-            && !text.bytes().any(|c| b"@?#\\%\"'$\x60".contains(&c)),
-        "Network URLs must be ASCII and contain no credentials, escapes, query, fragment or shell expansion"
-    );
-    Ok(())
-}
-
-fn authority(text: &str, require_port: bool) -> Result<(String, Option<u16>)> {
-    ensure!(!text.is_empty(), "Network URL host is required");
-    let (host, port) = if let Some(ipv6) = text.strip_prefix('[') {
-        let (address, tail) = ipv6
-            .split_once(']')
-            .context("Invalid bracketed IPv6 host")?;
-        address.parse::<Ipv6Addr>().context("Invalid IPv6 host")?;
-        let port = if tail.is_empty() {
-            None
-        } else {
-            Some(tail.strip_prefix(':').context("Invalid IPv6 host suffix")?)
-        };
-        (format!("[{address}]"), port)
-    } else {
-        let (host, port) = match text.split_once(':') {
-            Some((host, port)) => (host, Some(port)),
-            None => (text, None),
-        };
-        ensure!(
-            host.len() <= 253 && !host.is_empty(),
-            "Invalid DNS host length"
-        );
-        if host.bytes().all(|c| c.is_ascii_digit() || c == b'.') {
-            host.parse::<Ipv4Addr>().context("Invalid IPv4 host")?;
-        } else {
-            ensure!(
-                host.split('.').all(|label| {
-                    !label.is_empty()
-                        && label.len() <= 63
-                        && label.as_bytes()[0].is_ascii_alphanumeric()
-                        && label.as_bytes()[label.len() - 1].is_ascii_alphanumeric()
-                        && label
-                            .bytes()
-                            .all(|c| c.is_ascii_alphanumeric() || c == b'-')
-                }),
-                "Invalid ASCII DNS host"
-            );
-        }
-        (host.to_string(), port)
-    };
-    let port = port
-        .map(|port| -> Result<u16> {
-            ensure!(
-                !port.is_empty() && port.bytes().all(|c| c.is_ascii_digit()),
-                "Invalid port"
-            );
-            let value: u16 = port.parse().context("Port must be between 1 and 65535")?;
-            ensure!(value != 0, "Port must be between 1 and 65535");
-            Ok(value)
-        })
-        .transpose()?;
-    ensure!(
-        !require_port || port.is_some(),
-        "Proxy must include an explicit port"
-    );
-    Ok((host, port))
-}
-
-/// HTTP CONNECT proxy endpoint, with no authentication, PAC, path or implicit port.
-pub fn parse_proxy_endpoint(text: &str) -> Result<(String, u16)> {
-    safe_url(text)?;
-    let endpoint = text
-        .strip_prefix("http://")
-        .context("Proxy must start with http://")?;
-    ensure!(
-        !endpoint.contains('/'),
-        "Proxy must contain only a host and port"
-    );
-    let (host, port) = authority(endpoint, true)?;
-    Ok((host, port.context("Proxy port is required")?))
-}
-
-fn source_url(text: &str) -> Result<()> {
-    safe_url(text)?;
-    let endpoint = text
-        .strip_prefix("https://")
-        .context("Package sources must use https://")?;
-    let (host, path) = endpoint.split_once('/').unwrap_or((endpoint, ""));
-    authority(host, false)?;
-    ensure!(
-        path.split('/').all(|segment| {
-            segment != "."
-                && segment != ".."
-                && segment
-                    .bytes()
-                    .all(|c| c.is_ascii_alphanumeric() || b"-_.~".contains(&c))
-        }),
-        "Package source path contains an unsupported character or traversal"
-    );
     Ok(())
 }
 
@@ -279,7 +174,7 @@ pub fn load(path: &Path) -> Result<NetworkProfile> {
     decode(&read_bytes(path)?)
 }
 fn decode(bytes: &[u8]) -> Result<NetworkProfile> {
-    let profile = serde_json::from_slice(bytes).context("Invalid network profile JSON")?;
+    let profile = studio_core::json::decode(bytes).context("Invalid network profile JSON")?;
     validate(&profile)?;
     Ok(profile)
 }
@@ -293,31 +188,11 @@ fn read_bytes(path: &Path) -> Result<Vec<u8>> {
         metadata.len() <= MAX_BYTES,
         "Network profile exceeds 16 KiB"
     );
-    let file = File::open(path).context("Open network profile")?;
+    let bytes =
+        studio_core::input::read_regular(path, MAX_BYTES).context("Read network profile")?;
     ensure!(
-        file.metadata()?.is_file(),
-        "Opened network profile must be a regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata()?;
-        ensure!(
-            opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
-            "Network profile changed while opening"
-        );
-    }
-    ensure!(
-        fs::symlink_metadata(path)?.is_file(),
-        "Network profile changed while opening"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Read network profile")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
-        "Network profile exceeds 16 KiB"
+        studio_core::input::unchanged(&metadata, &path.symlink_metadata()?)?,
+        "Network profile changed while reading"
     );
     Ok(bytes)
 }
@@ -375,7 +250,13 @@ fn apply_at(
     let history = crate::environment::create_history(directory)?;
     let before = history.join("before.json");
     if let Some(bytes) = &previous {
-        write_private(&history.join("before.raw"), bytes)?;
+        studio_core::output::publish(
+            &history.join("before.raw"),
+            bytes,
+            studio_core::output::Policy::Create,
+            |_| Ok(()),
+        )
+        .context("Preserve original network profile")?;
     }
     save(&current, &before)?;
     studio_core::export_document(
@@ -385,26 +266,19 @@ fn apply_at(
     save(profile, &history.join("request.json"))?;
     let mut bytes = serde_json::to_vec_pretty(profile)?;
     bytes.push(b'\n');
-    let staged = history.join("profile.tmp");
-    write_private(&staged, &bytes)?;
     let result = (|| -> Result<()> {
         ensure!(
-            fs::symlink_metadata(directory)?.is_dir(),
-            "Application data must remain a real directory"
+            bytes.len() as u64 <= MAX_BYTES,
+            "Network profile is too large"
         );
-        match &previous {
-            Some(old) => ensure!(
-                read_bytes(path)? == *old,
-                "Current network profile changed; reload before applying"
-            ),
-            None => ensure!(
-                matches!(fs::symlink_metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound),
-                "Current network profile appeared; reload before applying"
-            ),
-        }
-        // Other app instances share the advisory lock; recheck bytes to catch external edits before replacement.
-        fs::rename(&staged, path).context("Publish current network profile")?;
-        sync_directory(directory)?;
+        // Keep the advisory lock across the exact reviewed-byte check and readback.
+        studio_core::output::publish(
+            path,
+            &bytes,
+            studio_core::output::Policy::Reviewed(previous.as_deref()),
+            |_| Ok(()),
+        )
+        .context("Publish current network profile")?;
         verify_written(path, &bytes, profile)
     })();
     let status = if result.is_ok() { "verified" } else { "failed" };
@@ -440,44 +314,8 @@ fn lock_directory(directory: &Path) -> Result<WriterLock> {
         fs::symlink_metadata(directory)?.is_dir(),
         "Application data must be a real directory"
     );
-    let path = directory.join("network-profile.lock");
-    let mut options = OpenOptions::new();
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let file = match options.open(&path) {
-        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
-            ensure!(
-                fs::symlink_metadata(&path)?.is_file(),
-                "Network profile lock must be a regular file"
-            );
-            OpenOptions::new()
-                .read(true)
-                .write(true)
-                .open(&path)
-                .context("Open network profile writer lock")?
-        }
-        result => result.context("Create network profile writer lock")?,
-    };
-    let metadata = fs::symlink_metadata(&path)?;
-    let opened = file.metadata()?;
-    ensure!(
-        metadata.is_file() && opened.is_file(),
-        "Network profile lock must remain a regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            metadata.dev() == opened.dev() && metadata.ino() == opened.ino(),
-            "Network profile lock changed while opening"
-        );
-    }
-    file.try_lock()
-        .map_err(|error| anyhow::anyhow!("Cannot acquire network profile writer lock: {error}"))?;
+    let file = studio_core::locking::lock_empty(&directory.join("network-profile.lock"))
+        .context("Cannot acquire network profile writer lock")?;
     Ok(WriterLock(file))
 }
 fn verify_written(path: &Path, bytes: &[u8], profile: &NetworkProfile) -> Result<()> {
@@ -491,34 +329,6 @@ fn verify_written(path: &Path, bytes: &[u8], profile: &NetworkProfile) -> Result
     );
     Ok(())
 }
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut options = OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options
-        .open(path)
-        .context("Create private network profile")?;
-    file.write_all(bytes)?;
-    file.sync_all().context("Persist private network profile")?;
-    sync_directory(
-        path.parent()
-            .context("Private network file has no parent")?,
-    )
-}
-fn sync_directory(path: &Path) -> Result<()> {
-    #[cfg(unix)]
-    File::open(path)?
-        .sync_all()
-        .context("Persist network profile directory")?;
-    #[cfg(not(unix))]
-    let _ = path;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

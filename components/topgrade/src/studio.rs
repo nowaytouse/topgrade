@@ -1,11 +1,12 @@
 //! The maintenance engine shared with the Topgrade desktop app. It does not load Topgrade configuration.
 
+#[cfg(test)]
 use std::collections::BTreeMap;
 use std::env;
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt as _, ExitStatusExt};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -15,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
 use nix::errno::Errno;
-use nix::libc::{self, F_GETFD, F_SETFD, FD_CLOEXEC, O_NOFOLLOW, O_NONBLOCK};
+use nix::libc::{self, F_GETFD, F_SETFD, FD_CLOEXEC};
 use nix::sys::signal::{Signal, killpg};
 use nix::unistd::{Pid, User, geteuid, getuid};
 use serde::{Deserialize, Serialize};
@@ -24,12 +25,14 @@ use sha2::{Digest, Sha256};
 use crate::command::CommandExt as _;
 
 use crate::execution_context::RunType;
+use crate::maintenance::lock;
 
 mod diagnostics;
+pub(crate) use diagnostics::run_versions;
 mod github_skills;
 mod gradle;
 mod headsync;
-mod helm;
+use crate::helm;
 mod inventory;
 mod llvm;
 mod npm_guard;
@@ -38,27 +41,21 @@ mod proxy;
 mod rolling;
 mod skills_profile;
 mod sqlite;
-mod strict_json;
 mod terminal_profile;
-pub(crate) use terminal_profile::run_mas;
+pub(crate) use terminal_profile::{run_mas, run_verified_mas};
 #[cfg(test)]
 mod tests;
-pub(crate) mod tldr;
+use crate::tldr;
 mod xcode;
 
 const SCHEMA: u32 = 1;
-const STATE: &str = "Library/Application Support/LTSC Studio";
+use studio_core::locking::MAC_STATE as STATE;
 const MARKER: &str = "maintenance-active.json";
 const ENGINE_BIN: &str = ".local/bin/topgrade";
 const ACTIVATION_PENDING: &str = ".local/share/topgrade-rustup-head/studio-activation.pending.json";
 const TOOLS_PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
-const REQUIRED_ASSETS: &[&str] = &[
-    ".config/topgrade.toml",
-    ".config/topgrade.d/90-brew-headsync.toml",
-    ".config/topgrade.d/90-skills-coverage.toml",
-    ".config/topgrade.d/90-xcode-beta-select.toml",
-    ".config/topgrade.d/95-skills-unattended.toml",
-];
+#[cfg(test)]
+const REQUIRED_ASSETS: &[&str] = &studio_maintenance_protocol::ENGINE_ASSETS;
 const MAX_JSON: u64 = 256 * 1024;
 const MAX_ASSET: u64 = 512 * 1024 * 1024;
 const STEP_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -76,7 +73,7 @@ impl ExecuteStep for Step {
     fn run(self) -> Result<()> {
         match self {
             Self::BrewLinkageAudit => diagnostics::run_linkage(),
-            Self::CliVersions => diagnostics::run_versions(),
+            Self::CliVersions => run_versions().map(|_| ()),
             Self::GithubCliExtensions => tool_command(&resolve_tool("gh")?)?
                 .args(["extension", "upgrade", "--all"])
                 .status_checked(),
@@ -94,9 +91,13 @@ impl ExecuteStep for Step {
     }
 }
 
-pub(crate) fn run_native_profile(id: &str, run_type: RunType) -> Result<()> {
+pub(crate) fn run_native_profile(
+    id: &str,
+    run_type: RunType,
+    skipped: &[crate::maintenance::tool_updates::ToolUpdate],
+) -> Result<()> {
     match (Step::find(id), run_type) {
-        (None, _) => terminal_profile::run(id, run_type),
+        (None, _) => terminal_profile::run(id, run_type, skipped),
         (Some(step), _) if step.manual_llvm() => {
             bail!("LLVM changes require a dedicated Studio review")
         }
@@ -112,17 +113,7 @@ pub(crate) fn run_native_profile(id: &str, run_type: RunType) -> Result<()> {
     }
 }
 
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    schema_version: u32,
-    studio_commit: String,
-    component_tree: String,
-    binary_sha256: String,
-    profile_sha256: String,
-    profile_version: u32,
-    assets: BTreeMap<String, String>,
-}
+use studio_maintenance_protocol::EngineReceipt as Receipt;
 
 #[derive(Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -159,8 +150,8 @@ impl Events<'_> {
             "step": step,
             "status": status,
         });
-        writeln!(self.file, "{event}")?;
-        self.file.sync_data()?;
+        let record = studio_core::json::line(&event)?;
+        studio_core::json::append_line(&mut self.file, &record, studio_maintenance_protocol::EVENT_LIMIT)?;
         Ok(())
     }
 }
@@ -209,6 +200,11 @@ pub fn dispatch() -> Option<Result<bool>> {
     None
 }
 
+pub(crate) fn maintenance_paths() -> Result<(PathBuf, PathBuf)> {
+    let home = account_home()?;
+    Ok((state_dir(&home)?, home.join(".config/topgrade/maintenance.toml")))
+}
+
 fn account_home() -> Result<PathBuf> {
     let user = User::from_uid(getuid())?.ok_or_else(|| color_eyre::eyre::eyre!("Account home unavailable"))?;
     Ok(user.dir.canonicalize()?)
@@ -222,29 +218,10 @@ fn user_only() -> Result<()> {
     Ok(())
 }
 
-fn check_dir(path: &Path, private: bool) -> Result<()> {
-    let metadata = fs::symlink_metadata(path)?;
-    let mask = if private { 0o077 } else { 0o022 };
-    ensure!(
-        metadata.is_dir() && metadata.uid() == getuid().as_raw() && metadata.mode() & mask == 0,
-        "Unsafe directory: {}",
-        path.display()
-    );
-    Ok(())
-}
+use crate::input::check_dir;
 
 fn state_dir(home: &Path) -> Result<PathBuf> {
-    let mut path = home.to_path_buf();
-    for component in Path::new(STATE) {
-        path.push(component);
-        if let Err(error) = DirBuilder::new().mode(0o700).create(&path)
-            && error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error).wrap_err_with(|| format!("Could not create {}", path.display()));
-        }
-        check_dir(&path, false)?;
-    }
-    Ok(path)
+    crate::input::owned_directories(home, Path::new(STATE), true)
 }
 
 fn check_file(file: &File, path: &Path, private: bool, limit: u64) -> Result<()> {
@@ -262,11 +239,8 @@ fn check_file(file: &File, path: &Path, private: bool, limit: u64) -> Result<()>
     Ok(())
 }
 
-fn open_file(path: &Path, private: bool, limit: u64) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)
+pub(crate) fn open_file(path: &Path, private: bool, limit: u64) -> Result<File> {
+    let file = studio_core::input::open(path, limit, studio_core::input::Access::Snapshot)
         .wrap_err_with(|| format!("Could not open {}", path.display()))?;
     check_file(&file, path, private, limit)?;
     ensure!(
@@ -281,47 +255,7 @@ fn create_file(path: &Path) -> Result<File> {
     Ok(OpenOptions::new().write(true).create_new(true).mode(0o600).open(path)?)
 }
 
-fn lock(state: &Path) -> Result<File> {
-    let path = state.join("maintenance.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)?;
-    check_file(&file, &path, true, 0)?;
-    match file.try_lock() {
-        Ok(()) => {}
-        Err(fs::TryLockError::WouldBlock) => {
-            bail!("Another Topgrade maintenance operation is running. Try again after it finishes.");
-        }
-        Err(error) => return Err(error).wrap_err("Could not acquire Studio maintenance lock"),
-    }
-    Ok(file)
-}
-
-fn move_directory(source: &Path, dest: &Path, swap: bool) -> Result<()> {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt};
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let dest = CString::new(dest.as_os_str().as_bytes())?;
-    let flags = if swap { libc::RENAME_SWAP } else { libc::RENAME_EXCL };
-    // Keep the active directory continuously present during replacement.
-    if unsafe { libc::renamex_np(source.as_ptr(), dest.as_ptr(), flags) } == 0 {
-        Ok(())
-    } else {
-        Err(io::Error::last_os_error().into())
-    }
-}
-
-fn exists(path: &Path) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(_) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
-}
+use crate::input::exists;
 
 fn check_admission(home: &Path, state: &Path) -> Result<()> {
     ensure!(
@@ -345,11 +279,24 @@ pub fn lock_cli_run() -> Result<File> {
     Ok(lock)
 }
 
-fn read_json_bytes(file: &mut File) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    file.take(MAX_JSON + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_JSON, "Studio JSON exceeds its size limit");
-    Ok(bytes)
+fn owned_snapshot(path: &Path, private: bool, limit: u64) -> Result<(Vec<u8>, fs::Metadata)> {
+    let file = open_file(path, private, limit)?;
+    let before = file.metadata()?;
+    let data = studio_core::input::read_named(path, &file, limit)?;
+    check_file(&file, path, private, limit)?;
+    ensure!(
+        path.canonicalize()? == path && studio_core::input::unchanged(&before, &path.symlink_metadata()?)?,
+        "Studio input changed while reading"
+    );
+    Ok((data, before))
+}
+
+fn read_owned(path: &Path, private: bool, limit: u64) -> Result<Vec<u8>> {
+    Ok(owned_snapshot(path, private, limit)?.0)
+}
+
+fn read_json_bytes(path: &Path, private: bool) -> Result<Vec<u8>> {
+    read_owned(path, private, MAX_JSON).wrap_err("Studio JSON exceeds its size limit or cannot be read")
 }
 
 fn request(dir: &Path) -> Result<Request> {
@@ -358,11 +305,7 @@ fn request(dir: &Path) -> Result<Request> {
         "Expected an absolute canonical run directory"
     );
     check_dir(dir, true)?;
-    let request: Request = serde_json::from_slice(&read_json_bytes(&mut open_file(
-        &dir.join("request.json"),
-        true,
-        MAX_JSON,
-    )?)?)?;
+    let request: Request = crate::strict_json::decode(&read_json_bytes(&dir.join("request.json"), true)?)?;
     let run_id = dir
         .file_name()
         .and_then(|name| name.to_str())
@@ -381,7 +324,7 @@ fn command(executable: &Path) -> Command {
     command
 }
 
-fn resolve_tool(name: &str) -> Result<PathBuf> {
+pub(crate) fn resolve_tool(name: &str) -> Result<PathBuf> {
     for root in TOOLS_PATH.split(':').map(Path::new) {
         let link = root.join(name);
         if !exists(&link)? {
@@ -403,7 +346,7 @@ fn resolve_tool(name: &str) -> Result<PathBuf> {
     bail!("Required tool {name} is unavailable in the maintenance PATH")
 }
 
-fn tool_command(executable: &Path) -> Result<Command> {
+pub(crate) fn tool_command(executable: &Path) -> Result<Command> {
     let mut command = command(executable);
     command
         .env("HOME", account_home()?)
@@ -412,21 +355,13 @@ fn tool_command(executable: &Path) -> Result<Command> {
         .stdin(Stdio::null());
     // Preserve explicit terminal transport and repository choices. The
     // supervisor starts Studio workers with a clean environment.
-    for name in [
-        "HTTP_PROXY",
-        "HTTPS_PROXY",
-        "ALL_PROXY",
-        "NO_PROXY",
-        "http_proxy",
-        "https_proxy",
-        "all_proxy",
-        "no_proxy",
+    for name in studio_core::network::routing_keys().chain([
         "HELM_REPOSITORY_CONFIG",
         "HELM_REPOSITORY_CACHE",
         "HELM_CACHE_HOME",
         "HELM_CONFIG_HOME",
         "HELM_DATA_HOME",
-    ] {
+    ]) {
         if let Some(value) = env::var_os(name) {
             command.env(name, value);
         }
@@ -434,14 +369,52 @@ fn tool_command(executable: &Path) -> Result<Command> {
     Ok(command)
 }
 
-fn sha256(file: File) -> Result<String> {
-    let output = command(Path::new("/usr/bin/shasum"))
-        .args(["-a", "256"])
-        .stdin(Stdio::from(file))
-        .output_checked_utf8()?;
-    let digest = output.stdout.split_whitespace().next().unwrap_or_default();
-    ensure!(is_hex(digest, 64), "Invalid SHA-256 output");
-    Ok(digest.to_owned())
+// Some Mac probes run after a switch or during restoration. Finish those
+// bounded readbacks even when cancellation is pending. Their transactions
+// own cancellation between operations, just as the worker owns its group.
+fn readback(
+    command: &mut Command,
+    timeout: Duration,
+    limit: u64,
+    input: Option<File>,
+) -> Result<crate::command::Utf8Output> {
+    crate::executor::probe(command, timeout, limit, input, || false)?.try_into()
+}
+
+const PLIST_LIMIT: u64 = 4 * 1024 * 1024;
+fn plist_output(path: &Path, args: &[&str]) -> Result<String> {
+    use studio_core::input::{Access, open, unchanged};
+    let file = open(path, PLIST_LIMIT, Access::Snapshot)?;
+    let before = file.metadata()?;
+    ensure!(
+        path.canonicalize()? == path,
+        "Unsafe application property list: {}",
+        path.display()
+    );
+    let output = readback(
+        tool_command(Path::new("/usr/bin/plutil"))?.args(args).args(["--", "-"]),
+        Duration::from_secs(15),
+        PLIST_LIMIT,
+        Some(file.try_clone()?),
+    )?;
+    ensure!(
+        output.status.success(),
+        "Application property list is invalid: {}",
+        path.display()
+    );
+    ensure!(
+        unchanged(&before, &file.metadata()?)?
+            && unchanged(&before, &path.symlink_metadata()?)?
+            && path.canonicalize()? == path,
+        "Property list changed while reading"
+    );
+    Ok(output.stdout)
+}
+
+use crate::input::sha256;
+
+fn bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
+    Ok(crate::input::bounded(reader, limit)?)
 }
 
 fn verify_file(path: &Path, digest: &str) -> Result<()> {
@@ -454,15 +427,10 @@ fn verify_file(path: &Path, digest: &str) -> Result<()> {
 }
 
 fn verify_assets(home: &Path, receipt: &Receipt) -> Result<()> {
-    ensure!(
-        receipt.assets.len() == REQUIRED_ASSETS.len(),
-        "Engine receipt contains an unexpected managed asset set"
-    );
-    for &required in REQUIRED_ASSETS {
-        let digest = receipt
-            .assets
-            .get(required)
-            .ok_or_else(|| color_eyre::eyre::eyre!("Engine receipt omits required asset {required}"))?;
+    receipt
+        .validate()
+        .map_err(|_| color_eyre::eyre::eyre!("Engine receipt contains an unexpected managed asset set"))?;
+    for (required, digest) in &receipt.assets {
         verify_file(&home.join(required), digest)?;
     }
     Ok(())
@@ -474,12 +442,12 @@ fn verify_engine(home: &Path, executable: &Path, reviewed_digest: &str) -> Resul
         "Engine is outside the managed installation"
     );
     let file = open_file(executable, false, MAX_ASSET)?;
-    let mut bytes = vec![0_u8; MAX_JSON as usize];
+    let mut bytes = vec![0_u8; studio_maintenance_protocol::ENGINE_RECEIPT_LIMIT];
     // Read the receipt from the same opened executable we verify below.
     let size = unsafe {
         libc::fgetxattr(
             file.as_raw_fd(),
-            c"org.devenv-studio.topgrade-engine".as_ptr(),
+            studio_maintenance_protocol::ENGINE_RECEIPT_XATTR.as_ptr(),
             bytes.as_mut_ptr().cast(),
             bytes.len(),
             0,
@@ -492,34 +460,19 @@ fn verify_engine(home: &Path, executable: &Path, reviewed_digest: &str) -> Resul
         format!("{:x}", Sha256::digest(bytes)) == reviewed_digest,
         "Reviewed engine receipt has changed"
     );
-    let receipt: Receipt = serde_json::from_slice(bytes)?;
-    ensure!(
-        receipt.schema_version == SCHEMA
-            && receipt.profile_version == SCHEMA
-            && is_hex(&receipt.studio_commit, 40)
-            && is_hex(&receipt.component_tree, 40)
-            && is_hex(&receipt.profile_sha256, 64),
-        "Invalid engine receipt provenance"
-    );
+    let receipt = Receipt::decode(bytes)
+        .map_err(|_| color_eyre::eyre::eyre!("Invalid engine receipt provenance or asset set"))?;
     ensure!(sha256(file)? == receipt.binary_sha256, "Managed engine bytes changed");
     verify_assets(home, &receipt)?;
     Ok(receipt)
 }
 
 fn persist_marker(state: &Path, marker: &Interruption) -> Result<()> {
-    let path = state.join(MARKER);
-    if marker.child_pgid.is_none() {
-        let mut file = create_file(&path)?;
-        serde_json::to_writer(&mut file, marker)?;
-        file.sync_all()?;
-    } else {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(file.as_file_mut(), marker)?;
-        file.as_file().sync_all()?;
-        file.persist(&path)?;
-    }
-    File::open(state)?.sync_all()?;
-    Ok(())
+    crate::maintenance::state::publish(
+        &state.join(MARKER),
+        &serde_json::to_vec(marker)?,
+        marker.child_pgid.is_some(),
+    )
 }
 
 fn clear_marker(state: &Path) -> Result<()> {
@@ -538,13 +491,6 @@ fn signal_group(pgid: i32, signal: Option<Signal>) -> Result<bool> {
 }
 
 const DATA_LIMIT: u64 = 16 * 1024 * 1024;
-
-fn bounded(reader: impl Read, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    reader.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "Input exceeded its size limit");
-    Ok(bytes)
-}
 
 struct Captured {
     status: ExitStatus,
@@ -598,22 +544,17 @@ fn capture_observed(
         let err = pipe(child.stderr.take().context("Missing command stderr")?, move |reader| {
             read(reader, DATA_LIMIT, true)
         });
-        let started = Instant::now();
-        let deadline = started + timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            ensure!(!crate::ctrlc::interrupted(), "Command interrupted");
-            ensure!(Instant::now() < deadline, "Command timed out after {timeout:?}");
-            if let Err(error) = observe(pgid, started.elapsed()) {
-                // A query may have completed while its diagnostic was running.
-                if let Some(status) = child.try_wait()? {
-                    break status;
-                }
-                return Err(error);
-            }
-            thread::sleep(Duration::from_millis(50));
+        use studio_core::process::{Wait, wait_observed};
+        let status = match wait_observed(
+            &mut child,
+            timeout,
+            Duration::from_millis(50),
+            crate::ctrlc::interrupted,
+            |elapsed| observe(pgid, elapsed),
+        )? {
+            Wait::Exited(status) => status,
+            Wait::Interrupted { cancelled: true, .. } => color_eyre::eyre::bail!("Command interrupted"),
+            Wait::Interrupted { .. } => color_eyre::eyre::bail!("Command timed out after {timeout:?}"),
         };
         let deadline = Instant::now() + Duration::from_secs(2);
         Ok(Captured {
@@ -629,15 +570,16 @@ fn capture_observed(
 }
 
 fn wait_until(child: &mut Child, deadline: Instant) -> Result<Option<ExitStatus>> {
-    loop {
-        if let Some(status) = child.try_wait()? {
-            return Ok(Some(status));
-        }
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        thread::sleep(POLL);
-    }
+    use studio_core::process::{Wait, wait_child};
+    // The worker checks its durable cancellation request at a safe step boundary.
+    Ok(
+        match wait_child(child, deadline.saturating_duration_since(Instant::now()), POLL, || {
+            false
+        })? {
+            Wait::Exited(status) => Some(status),
+            Wait::Interrupted { .. } => None,
+        },
+    )
 }
 
 pub(crate) fn terminate_group(child: &mut Child, pgid: i32) -> Result<()> {
@@ -726,8 +668,7 @@ fn worker(dir: &Path, id: &std::ffi::OsStr, raw: &std::ffi::OsStr) -> Result<()>
         .wrap_err("Studio supervisor did not authorize worker startup")?;
     ensure!(start == [WORKER_START], "Invalid Studio worker startup signal");
     let request = request(dir)?;
-    let mut file = open_file(&state.join(MARKER), true, MAX_JSON)?;
-    let marker: Interruption = serde_json::from_slice(&read_json_bytes(&mut file)?)?;
+    let marker: Interruption = crate::strict_json::decode(&read_json_bytes(&state.join(MARKER), true)?)?;
     let pid = i32::try_from(std::process::id())?;
     ensure!(
         marker.schema_version == SCHEMA
@@ -844,7 +785,7 @@ fn run(dir: &Path) -> Result<bool> {
     user_only()?;
     let request = request(dir)?;
     let mut events = Events {
-        file: create_file(&dir.join("events.jsonl"))?,
+        file: studio_core::output::create_log(&dir.join("events.jsonl"))?,
         run_id: &request.run_id,
         seq: 0,
     };
@@ -860,8 +801,7 @@ fn acknowledge() -> Result<()> {
     user_only()?;
     let state = state_dir(&account_home()?)?;
     let _lock = lock(&state)?;
-    let mut file = open_file(&state.join(MARKER), true, MAX_JSON)?;
-    let marker: Interruption = serde_json::from_slice(&read_json_bytes(&mut file)?)?;
+    let marker: Interruption = crate::strict_json::decode(&read_json_bytes(&state.join(MARKER), true)?)?;
     ensure!(
         marker.schema_version == SCHEMA && valid_run_id(&marker.run_id),
         "Invalid interruption marker; preserve it for manual review"

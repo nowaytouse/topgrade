@@ -6,13 +6,13 @@ mod npx;
 
 use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
-    fs::{self, DirBuilder, File},
+    fs::{self, File},
     io::{self, Read, Write},
-    os::unix::{fs::DirBuilderExt, fs::PermissionsExt},
-    path::{Component, Path, PathBuf},
+    os::unix::fs::PermissionsExt,
+    path::{Path, PathBuf},
     process::Command,
     time::Duration,
 };
@@ -66,26 +66,10 @@ impl Drop for SkillLock {
     }
 }
 
-fn directory(home: &Path, relative: &Path, create: bool) -> Result<PathBuf> {
-    let mut path = home.to_path_buf();
-    for component in relative.components() {
-        let Component::Normal(component) = component else {
-            return Err(color_eyre::eyre::eyre!("Unsafe skill directory path"));
-        };
-        path.push(component);
-        if create
-            && let Err(error) = DirBuilder::new().mode(0o700).create(&path)
-            && error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error.into());
-        }
-        check_dir(&path, false)?;
-    }
-    Ok(path)
-}
+use crate::input::owned_directories as directory;
 
 fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    bounded(open_file(path, false, limit)?, limit)
+    crate::studio::read_owned(path, false, limit)
 }
 
 fn digest(bytes: &[u8]) -> String {
@@ -101,18 +85,22 @@ fn atomic_write(path: &Path, payload: &[u8], mode: u32) -> Result<()> {
     let parent = path.parent().context("Missing skill file parent")?;
     check_dir(parent, false)?;
     ensure!(parent.canonicalize()? == parent, "Non-canonical skill file parent");
-    if exists(path)? {
-        open_file(path, false, DATA_LIMIT)?;
-    }
-    let mut file = tempfile::NamedTempFile::new_in(parent)?;
-    file.write_all(payload)?;
-    file.as_file().set_permissions(fs::Permissions::from_mode(mode))?;
-    file.as_file().sync_all()?;
-    file.persist(path)?;
-    sync_directory(parent)
+    let reviewed = exists(path)?.then(|| bytes(path, DATA_LIMIT)).transpose()?;
+    use studio_core::output::{Policy, publish_unix};
+    publish_unix(path, payload, Policy::Reviewed(reviewed.as_deref()), mode, None, |_| {
+        check_dir(parent, false).map_err(|e| io::Error::other(e.to_string()))?;
+        if parent.canonicalize()? != parent {
+            return Err(io::Error::other("Skill directory changed"));
+        }
+        if reviewed.is_some() {
+            open_file(path, false, DATA_LIMIT).map_err(|e| io::Error::other(e.to_string()))?;
+        }
+        Ok(())
+    })?;
+    Ok(())
 }
 
-use super::strict_json::parse as json;
+use crate::strict_json::parse as json;
 
 fn command(home: &Path, executable: &str, route: Option<&Route>) -> Result<Command> {
     let mut command = tool_command(&resolve_tool(executable)?)?;
@@ -176,23 +164,13 @@ fn rows(home: &Path, route: Option<&Route>) -> Result<Vec<Row>> {
         "GitHub CLI skill discovery failed ({})",
         out.status
     );
-    let rows: Vec<Row> = serde_json::from_value(json(&out.out)?)?;
-    ensure!(
-        !rows.is_empty() && rows.len() <= 4096,
-        "Unbounded or empty GitHub CLI skill inventory"
-    );
+    let rows: Vec<Row> = crate::strict_json::decode(&out.out)?;
+    ensure!(!rows.is_empty(), "Empty GitHub CLI skill inventory");
+    crate::maintenance::skills::discovery(rows.iter().map(|row| (row.skill_name.as_str(), row.path.as_path())))?;
     Ok(rows)
 }
 
-fn lock_entries(lock: &Value) -> Result<&Map<String, Value>> {
-    ensure!(
-        lock.get("version").and_then(Value::as_u64) == Some(3),
-        "Unsupported shared skill lock version"
-    );
-    lock.get("skills")
-        .and_then(Value::as_object)
-        .context("Shared skill lock has no skills object")
-}
+use crate::maintenance::skills::lock_entries;
 
 fn lock_path(home: &Path) -> Result<PathBuf> {
     ensure!(
@@ -235,7 +213,7 @@ fn failed_skill_update_runs_once_and_allows_the_next_step() -> Result<()> {
     Step::CustomCommands.run(&mut runner, &ctx)?;
     assert_eq!(attempts.get(), 1);
     assert!(
-        matches!(runner.report().as_slice(), [(_, StepResult::Failure), (name, StepResult::Success)] if name == "probe")
+        matches!(runner.report().as_slice(), [(_, StepResult::Failure, _), (name, StepResult::Success, _)] if name == "probe")
     );
     Ok(())
 }

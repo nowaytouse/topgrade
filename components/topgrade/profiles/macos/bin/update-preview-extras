@@ -13,7 +13,7 @@ def betterdisplay():
     app = Path("/Applications/BetterDisplay.app")
 
     if not cli.is_file() or not app.is_dir():
-        print("ERROR: BetterDisplay 或 Sparkle CLI 不存在")
+        print("ERROR: BetterDisplay or Sparkle CLI was not found")
         return 1
 
     # Never point a privileged updater at an unidentified app bundle.
@@ -119,7 +119,7 @@ if __name__ == "__main__":
             sys.exit(betterdisplay())
         if sys.argv[1:] == ["--xcode"]:
             sys.exit(xcode_beta())
-        print("用法：update-preview-extras --betterdisplay|--xcode")
+        print("Usage: update-preview-extras --betterdisplay|--xcode")
         sys.exit(2)
     except (OSError, subprocess.CalledProcessError) as exc:
         print(f"ERROR: {exc}")

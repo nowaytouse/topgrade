@@ -58,29 +58,15 @@ impl Studio {
         if !cfg!(windows) || self.worker.is_some() || !self.backup.scoop_tools.confirmed {
             return;
         }
-        let prepared = (|| -> anyhow::Result<_> {
-            let snapshot = self
-                .backup
-                .snapshot
-                .as_ref()
-                .context("Capture or load a Windows inventory first")?;
-            let request = self.backup.scoop_tools.request(snapshot)?;
-            let path = self
-                .backup
-                .path
-                .as_ref()
-                .context("Save the Windows inventory before deployment")?;
-            anyhow::ensure!(
-                studio_deployment::backup::load(path)? == *snapshot,
-                "Saved Windows inventory changed; capture or load it again"
-            );
-            Ok(request)
-        })();
+        let prepared = self
+            .backup
+            .local_snapshot()
+            .and_then(|snapshot| self.backup.scoop_tools.request(snapshot));
         match prepared {
             Ok(request) => {
                 self.backup.scoop_tools.confirmed = false;
                 self.backup.scoop_tools.report = None;
-                self.start_worker(
+                self.start_mutating_worker(
                     tx("正在重部署 Scoop 包", "Redeploying Scoop packages"),
                     move |cancel| native::configure(request, cancel).map(WorkerResult::ScoopTools),
                 );

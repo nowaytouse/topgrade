@@ -5,14 +5,15 @@ use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
-    fs::{self, File, OpenOptions},
-    os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt},
+    fs::{self, File},
+    os::unix::fs::{MetadataExt, PermissionsExt},
     path::{Path, PathBuf},
     time::Duration,
 };
 
 use super::{APPLICATIONS, bounded_output, bundle, field, private_path, running, signature, tool_command};
 use crate::command::CommandExt as _;
+use crate::maintenance::krita::base_version;
 use source::{Relation, Release};
 use transaction::{Journal, create_journal, read_private, recover, state_digest, swap, write_private};
 
@@ -101,29 +102,13 @@ fn app_info(app: &Path) -> Result<Value> {
 }
 
 fn bounded_file(path: &Path, limit: u64) -> Result<File> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(path)?;
-    ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= limit && path.canonicalize()? == path,
-        "Unsafe Krita file: {}",
-        path.display()
-    );
+    let file = studio_core::input::open(path, limit, studio_core::input::Access::Snapshot)?;
+    ensure!(path.canonicalize()? == path, "Unsafe Krita file: {}", path.display());
     Ok(file)
 }
 
 fn parse_qt_version(version: &str) -> Result<[u32; 3]> {
-    let version = version.trim();
-    ensure!(
-        version.bytes().all(|byte| byte.is_ascii_digit() || byte == b'.'),
-        "Invalid Krita Qt CFBundleVersion"
-    );
-    let parts = version
-        .split('.')
-        .map(str::parse)
-        .collect::<std::result::Result<Vec<u32>, _>>()
-        .wrap_err("Invalid Krita Qt CFBundleVersion")?;
+    let parts = studio_core::revision::version_numbers(version.trim()).wrap_err("Invalid Krita Qt CFBundleVersion")?;
     ensure!(
         parts.len() == 3,
         "Krita Qt CFBundleVersion must include major, minor and patch"
@@ -365,17 +350,6 @@ fn prepare_image(home: &Path, release: &Release) -> Result<Image> {
     })
 }
 
-fn base_version(version: &str) -> Result<Vec<u32>> {
-    let base = version.split_once('-').map_or(version, |(base, _)| base);
-    let base = base
-        .split(|character: char| !character.is_ascii_digit() && character != '.')
-        .next()
-        .unwrap_or_default();
-    let parts: Vec<u32> = base.split('.').map(str::parse).collect::<std::result::Result<_, _>>()?;
-    ensure!((2..=4).contains(&parts.len()), "Invalid Krita base version");
-    Ok(parts)
-}
-
 struct Activation<'a> {
     app: &'a Path,
     state_path: &'a Path,
@@ -508,7 +482,7 @@ pub(in crate::studio) fn krita_next() -> Result<()> {
     recover(&app, &state_path, &journal)?;
     let original = read_private(&state_path, MAX_STATE)?
         .context("Krita Next: UNVERIFIED — establish the official build receipt before automatic updates")?;
-    let state: Value = serde_json::from_slice(&original)?;
+    let state: Value = crate::strict_json::decode(&original)?;
     let prior: Prior = serde_json::from_value(state["krita"].clone())
         .wrap_err("Krita Next: UNVERIFIED — missing or invalid official build receipt")?;
     let installed = fingerprint(&app)?;

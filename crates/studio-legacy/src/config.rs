@@ -668,7 +668,7 @@ fn npm_identifier(value: &str) -> bool {
 }
 
 fn model_identifier(value: &str) -> bool {
-    if value.len() > 256 {
+    if !studio_core::ollama::valid_reference(value) {
         return false;
     }
     let (name, tag) = value

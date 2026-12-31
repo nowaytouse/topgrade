@@ -23,10 +23,10 @@ pub use windows::{reboot, shutdown};
 #[cfg(unix)]
 pub use unix::{reboot, shutdown};
 
-// Exercise Windows manifest and retry decisions in the macOS test suite as well.
-#[cfg(all(test, target_os = "macos"))]
+// Exercise Windows manifest and retry decisions on both Unix hosts as well.
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "windows/dotnetup/recovery.rs"]
 mod dotnetup_recovery;
-#[cfg(all(test, target_os = "macos"))]
+#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
 #[path = "windows/dotnetup/inventory.rs"]
 mod inventory;

@@ -3,11 +3,30 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs::{self, File},
-    io::{Read, Write},
     path::Path,
+};
+#[cfg(test)]
+use std::{
+    fs,
     sync::atomic::{AtomicU64, Ordering},
 };
+
+#[cfg(feature = "archive")]
+pub mod archive;
+pub mod diagnostics;
+pub mod git;
+#[cfg(feature = "https")]
+pub mod https;
+pub mod input;
+pub mod json;
+pub mod locking;
+pub mod network;
+pub mod ollama;
+pub mod output;
+pub mod process;
+pub mod revision;
+pub mod uv;
+pub mod winget;
 
 pub const SCHEMA_VERSION: u32 = 1;
 pub const MAX_INPUT_BYTES: u64 = 1_048_576;
@@ -455,16 +474,9 @@ pub fn save_profile(profile: &Profile, path: &Path) -> Result<()> {
     create_json(profile, path)
 }
 pub fn load_profile(path: &Path, catalog: &Catalog) -> Result<Profile> {
-    let mut bytes = Vec::new();
-    File::open(path)
-        .with_context(|| format!("Open profile {}", path.display()))?
-        .take(MAX_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_INPUT_BYTES,
-        "Profile exceeds 1 MiB limit"
-    );
-    let profile: Profile = serde_json::from_slice(&bytes).context("Invalid profile JSON")?;
+    let bytes = input::read_regular(path, MAX_INPUT_BYTES)
+        .with_context(|| format!("Read bounded profile {}", path.display()))?;
+    let profile: Profile = json::decode(&bytes).context("Invalid profile JSON")?;
     ensure!(
         profile.schema_version == SCHEMA_VERSION,
         "Unsupported profile schema"
@@ -475,61 +487,7 @@ pub fn load_profile(path: &Path, catalog: &Catalog) -> Result<Profile> {
 
 /// Atomically replace a file using a private same-directory staging file.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::Write;
-
-    static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let name = path.file_name().ok_or_else(|| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            "destination has no file name",
-        )
-    })?;
-    for _ in 0..16 {
-        let mut temporary_name = name.to_os_string();
-        temporary_name.push(format!(
-            ".{}-{}.tmp",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-        ));
-        let temporary = path.with_file_name(temporary_name);
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = match options.open(&temporary) {
-            Ok(file) => file,
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error),
-        };
-        let result = (|| {
-            file.write_all(bytes)?;
-            file.sync_all()?;
-            drop(file);
-            std::fs::rename(&temporary, path)
-        })();
-        if let Err(error) = result {
-            if let Err(cleanup) = std::fs::remove_file(&temporary)
-                && cleanup.kind() != std::io::ErrorKind::NotFound
-            {
-                return Err(std::io::Error::new(
-                    error.kind(),
-                    format!(
-                        "{error}; could not remove {}: {cleanup}",
-                        temporary.display()
-                    ),
-                ));
-            }
-            return Err(error);
-        }
-        return Ok(());
-    }
-    Err(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        "could not reserve a staging file after 16 attempts",
-    ))
+    output::publish(path, bytes, output::Policy::Replace, |_| Ok(()))
 }
 
 /// Export an already validated workspace document without replacing an existing file.
@@ -550,37 +508,18 @@ pub fn export_bytes(bytes: &[u8], path: &Path) -> Result<()> {
     if bytes.len() as u64 >= MAX_INPUT_BYTES {
         bail!("Export exceeds 1 MiB limit");
     }
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    let sequence = EXPORT_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let temporary = parent.join(format!(
-        ".ltsc-export-{}-{sequence}.tmp",
-        std::process::id()
-    ));
-    let mut file = File::create_new(&temporary).context("Create export staging file")?;
-    let result = (|| -> Result<()> {
-        file.write_all(bytes)?;
-        file.write_all(b"\n")?;
-        file.sync_all().context("Flush export before publication")?;
-        fs::hard_link(&temporary, path).with_context(|| {
-            format!(
-                "Publish {} (existing files are never overwritten)",
-                path.display()
-            )
-        })?;
-        #[cfg(unix)]
-        File::open(parent)?
-            .sync_all()
-            .context("Flush export directory")?;
-        Ok(())
-    })();
-    drop(file);
-    let cleanup = fs::remove_file(&temporary).context("Remove export staging file");
-    result?;
-    cleanup
+    let mut payload = Vec::with_capacity(bytes.len() + 1);
+    payload.extend_from_slice(bytes);
+    payload.push(b'\n');
+    output::publish(path, &payload, output::Policy::Export, |_| Ok(())).with_context(|| {
+        format!(
+            "Publish {} (existing files are never overwritten)",
+            path.display()
+        )
+    })
 }
+
+#[cfg(test)]
 static EXPORT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(test)]

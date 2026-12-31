@@ -29,7 +29,7 @@ if [[ -x "$CACHED" ]] &&
      "$tmp"; then
 
     echo
-    echo "Gradle: CACHED_FALLBACK — 上游检查失败，沿用已验证的本地运行时（不代表最新）。"
+    echo "Gradle: CACHED_FALLBACK — Upstream check failed. The verified local runtime remains selected. Its freshness is unknown."
 
     "$CACHED" --version |
       sed -n '1,8p'

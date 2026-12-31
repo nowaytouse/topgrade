@@ -7,7 +7,7 @@ use crate::{
     utils::require,
 };
 use color_eyre::eyre::{Result, WrapErr};
-use std::{thread, time::Duration};
+use std::time::Duration;
 
 const GCLOUD_WORKAROUND: &str = "WARNING: Known issue encountered updating Python modules.";
 const GOOGLE_ALTERNATE_MANIFEST: &str = "https://dl-ssl.google.com/dl/cloudsdk/channels/rapid/components-2.json";
@@ -48,7 +48,7 @@ fn manifest_transport_failure(output: &str, alternate: bool) -> bool {
 }
 
 pub(super) fn update(mode: RunType) -> Result<()> {
-    update_at(mode, &require("gcloud")?, thread::sleep)
+    update_at(mode, &require("gcloud")?, crate::ctrlc::backoff)
 }
 
 fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Duration)) -> Result<()> {
@@ -62,6 +62,7 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
     #[cfg(windows)]
     let mut copied: Option<(tempfile::TempDir, std::path::PathBuf)> = None;
     loop {
+        crate::ctrlc::check()?;
         let mut command = mode.execute(gcloud);
         #[cfg(windows)]
         if let Some((_, python)) = &copied {
@@ -81,6 +82,7 @@ fn update_at(mode: RunType, gcloud: &std::path::Path, mut wait: impl FnMut(Durat
         else {
             return Ok(());
         };
+        crate::ctrlc::check()?;
         #[cfg(windows)]
         if copied.is_none()
             && !output.status.success()
@@ -271,7 +273,7 @@ exit {status}
                     result
                 })
                 .unwrap();
-            assert!(matches!(runner.report().as_slice(), [(_, StepResult::Failure)]));
+            assert!(matches!(runner.report().as_slice(), [(_, StepResult::Failure, _)]));
             assert_eq!(
                 fs::read_to_string(counter).unwrap().lines().count(),
                 expected_calls,

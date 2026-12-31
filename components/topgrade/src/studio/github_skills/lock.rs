@@ -3,15 +3,9 @@ use super::{
     ownership::{directory, repository},
 };
 use color_eyre::eyre::{Context, Result, ensure};
-use serde::{
-    Deserialize, Deserializer,
-    de::{Error, MapAccess, Visitor},
-};
+use serde::{Deserialize, Deserializer};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt,
-    io::Read,
-    marker::PhantomData,
     path::Path,
 };
 
@@ -30,25 +24,7 @@ where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
 {
-    struct Unique<T>(PhantomData<T>);
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Unique<T> {
-        type Value = BTreeMap<String, T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-            formatter.write_str("an object without duplicate keys")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut access: A) -> Result<Self::Value, A::Error> {
-            let mut value = BTreeMap::new();
-            while let Some((key, entry)) = access.next_entry()? {
-                if value.insert(key, entry).is_some() {
-                    return Err(A::Error::custom("duplicate shared lock key"));
-                }
-            }
-            Ok(value)
-        }
-    }
-    deserializer.deserialize_map(Unique(PhantomData))
+    studio_core::json::unique_map::<_, _, { usize::MAX }>(deserializer)
 }
 
 #[derive(Debug, Deserialize, PartialEq, Eq)]
@@ -107,7 +83,7 @@ impl Default for Lock {
 
 impl Lock {
     fn parse(raw: &[u8]) -> Result<Self> {
-        let lock: Self = serde_json::from_slice(raw).map_err(|_| {
+        let lock: Self = crate::strict_json::decode(raw).map_err(|_| {
             color_eyre::eyre::eyre!("Shared skill-lock schema cannot safely round-trip through native GH")
         })?;
         ensure!(
@@ -191,13 +167,7 @@ impl Snapshot {
                 raw: None,
             });
         }
-        let file = super::super::open_file(&path, false, LOCK_LIMIT).context("Read the shared skill lock")?;
-        let mut raw = Vec::new();
-        file.take(LOCK_LIMIT + 1).read_to_end(&mut raw)?;
-        ensure!(
-            raw.len() as u64 <= LOCK_LIMIT,
-            "Shared skill lock exceeds its verification limit"
-        );
+        let raw = crate::studio::read_owned(&path, false, LOCK_LIMIT).context("Read the shared skill lock")?;
         Ok(Self {
             lock: Lock::parse(&raw)?,
             raw: Some(raw),

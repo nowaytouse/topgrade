@@ -6,31 +6,28 @@ use std::collections::BTreeMap;
 
 type Tags = BTreeMap<String, String>;
 fn stable(tag: &str) -> Option<Vec<u32>> {
-    let parts = tag
-        .strip_prefix('v')
-        .unwrap_or(tag)
-        .split('.')
-        .map(str::parse)
-        .collect::<Result<Vec<u32>, _>>()
-        .ok()?;
-    (3..=4).contains(&parts.len()).then_some(parts)
+    use studio_core::revision::numeric_version;
+    let text = tag.strip_prefix('v').unwrap_or(tag);
+    let parts = match text.matches('.').count() {
+        2 => numeric_version::<3>(text)?.to_vec(),
+        3 => numeric_version::<4>(text)?.to_vec(),
+        _ => return None,
+    };
+    parts.into_iter().map(|n| u32::try_from(n).ok()).collect()
 }
-fn parse(list: &str) -> Tags {
+
+fn parse(list: &str) -> Result<Tags> {
     let mut tags = Tags::new();
-    for line in list.lines() {
-        let Some((sha, reference)) = line.split_once("\trefs/tags/") else {
-            continue;
-        };
-        if sha.len() != 40 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
-            continue;
-        }
-        let tag = reference.trim_end_matches("^{}");
-        if stable(tag).is_some() && (tag != reference || !tags.contains_key(tag)) {
-            tags.insert(tag.to_owned(), sha.to_owned());
+    for (tag, entry) in studio_core::revision::tag_refs(list)? {
+        if stable(tag).is_some() {
+            // Actions may use lightweight tags. Prefer the commit for an
+            // annotated tag. The Studio upstream pin requires both IDs.
+            tags.insert(tag.to_owned(), entry.peeled.unwrap_or(entry.object).to_owned());
         }
     }
-    tags
+    Ok(tags)
 }
+
 pub(super) fn refresh(
     input: &str,
     cache: &mut BTreeMap<String, Tags>,
@@ -46,7 +43,7 @@ pub(super) fn refresh(
         let old = &entry[3];
         let ver = stable(old).ok_or_else(|| eyre!("Invalid version annotation for {repo}"))?;
         if !cache.contains_key(repo) {
-            cache.insert(repo.into(), parse(&load(repo)?));
+            cache.insert(repo.into(), parse(&load(repo)?)?);
         }
         let tags = &cache[repo];
         ensure!(
@@ -75,6 +72,36 @@ pub(super) fn refresh(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn ambiguous_tag_lists_leave_no_cached_choice_or_patch() {
+        let a = "a".repeat(40);
+        let b = "b".repeat(40);
+        let c = "c".repeat(40);
+        let current = format!("{a}\trefs/tags/v1.0.0");
+        let next = format!("{b}\trefs/tags/v1.1.0");
+        let peeled = format!("{c}\trefs/tags/v1.1.0^{{}}");
+        let line = format!("- uses: org/repo@{a} # v1.0.0\n");
+        let mut cache = BTreeMap::new();
+        for list in [
+            format!("{current}\n{next}\n{c}\trefs/tags/v1.1.0"),
+            format!("{current}\n{peeled}"),
+            format!("{current}\n{next}\n{peeled}\n{peeled}"),
+            format!("{current}\n{next}\npartial"),
+        ] {
+            assert!(refresh(&line, &mut cache, |_| Ok(list.clone())).is_err());
+            assert!(cache.is_empty());
+        }
+        let reviewed = refresh(&line.repeat(2), &mut cache, |_| {
+            Ok(format!("{current}\n{next}\n{peeled}"))
+        })
+        .unwrap();
+        assert_eq!(reviewed, format!("- uses: org/repo@{c} # v1.1.0\n").repeat(2));
+        assert_eq!(
+            refresh(&line.repeat(2), &mut cache, |_| panic!("second lookup")).unwrap(),
+            reviewed
+        );
+    }
+
     #[test]
     fn peels_annotated_tags_and_never_tracks_beta_or_moved_tags() {
         let a = "a".repeat(40);

@@ -174,8 +174,7 @@ pub(super) fn automatic_journal(state: &Path, step: Step) -> Result<(std::path::
         journal.display()
     );
     if completed {
-        let mut file = open_file(&done, true, super::MAX_JSON)?;
-        let receipt: serde_json::Value = serde_json::from_slice(&super::read_json_bytes(&mut file)?)?;
+        let receipt: serde_json::Value = crate::strict_json::decode(&super::read_json_bytes(&done, true)?)?;
         let outcome = if receipt.get("restored").and_then(serde_json::Value::as_bool) == Some(true) {
             let reason = receipt.get("error").and_then(serde_json::Value::as_str);
             reason.map_or_else(
@@ -226,7 +225,8 @@ pub(super) fn automatic(
         return result.map_err(|error| {
             if outcome.is_none()
                 && let Ok(file) = open_file(&worker.path().join("failure.json"), true, 4096)
-                && let Ok(reason) = serde_json::from_reader::<_, String>(file)
+                && let Ok(bytes) = crate::input::bounded(file, 4096)
+                && let Ok(reason) = crate::strict_json::decode::<String>(&bytes)
                 && !reason.is_empty()
             {
                 return PartialStep(format!(

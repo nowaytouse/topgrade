@@ -1,5 +1,5 @@
 //! Native registry integration with an honest preview on other operating systems.
-use anyhow::{Context, Result};
+use anyhow::Result;
 use std::{
     path::PathBuf,
     sync::{Arc, atomic::AtomicBool},
@@ -9,11 +9,21 @@ use studio_core::{Plan, Target};
 pub mod power;
 
 #[cfg(any(windows, test))]
+mod app_exec_link;
+#[cfg(any(windows, test))]
 mod engine;
 #[cfg(any(windows, test))]
 mod journal;
 #[cfg(windows)]
+mod windows_apps;
+#[cfg(windows)]
+pub use windows_apps::{
+    WinGetAlias, local_app_data, program_files, roaming_app_data, user_profile,
+};
+#[cfg(windows)]
 mod windows;
+#[cfg(windows)]
+pub use windows::{system_tool, windows_directory};
 
 #[derive(Debug, Clone)]
 pub struct HostInfo {
@@ -83,30 +93,17 @@ pub fn host() -> HostInfo {
 // Keep this storage identity stable across product renames: keys, journals and locks are shared.
 pub fn data_directory() -> Result<PathBuf> {
     #[cfg(windows)]
-    {
-        Ok(
-            PathBuf::from(std::env::var_os("LOCALAPPDATA").context("LOCALAPPDATA is unavailable")?)
-                .join("LTSC Studio"),
-        )
-    }
+    let path = studio_core::input::env_directory("LOCALAPPDATA")?.join("LTSC Studio");
     #[cfg(target_os = "macos")]
-    {
-        Ok(
-            PathBuf::from(std::env::var_os("HOME").context("Home directory is unavailable")?)
-                .join("Library/Application Support/LTSC Studio"),
-        )
-    }
+    let path = studio_core::input::env_directory("HOME")?.join(studio_core::locking::MAC_STATE);
     #[cfg(all(not(windows), not(target_os = "macos")))]
-    {
-        let base = match std::env::var_os("XDG_DATA_HOME") {
-            Some(v) => PathBuf::from(v),
-            None => {
-                PathBuf::from(std::env::var_os("HOME").context("Home directory is unavailable")?)
-                    .join(".local/share")
-            }
-        };
-        Ok(base.join("ltsc-studio"))
-    }
+    let path = {
+        let base = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|p| PathBuf::from(p).join(".local/share")));
+        studio_core::input::configured_directory("XDG_DATA_HOME or HOME", base)?.join("ltsc-studio")
+    };
+    Ok(path)
 }
 /// Serializes integrated Windows workflows with registry and power mutations.
 pub fn acquire_mutation_lock() -> Result<std::fs::File> {

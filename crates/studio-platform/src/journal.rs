@@ -5,7 +5,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File, OpenOptions},
-    io::{Read, Seek, SeekFrom, Write},
+    io::Write,
     path::{Path, PathBuf},
 };
 
@@ -28,9 +28,7 @@ fn encode(sequence: usize, event: &Event, key: &[u8; 32]) -> Result<Vec<u8>> {
         payload: event.clone(),
         mac: signature(sequence, event, key)?,
     };
-    let mut bytes = serde_json::to_vec(&envelope)?;
-    bytes.push(b'\n');
-    Ok(bytes)
+    Ok(studio_core::json::line(&envelope)?)
 }
 pub(crate) struct Loaded {
     pub header: Header,
@@ -38,6 +36,7 @@ pub(crate) struct Loaded {
     pub status: String,
     pub count: usize,
     pub valid_len: u64,
+    reviewed: Vec<u8>,
 }
 
 pub(crate) fn load(path: &Path, key: &[u8; 32]) -> Result<Loaded> {
@@ -45,24 +44,16 @@ pub(crate) fn load(path: &Path, key: &[u8; 32]) -> Result<Loaded> {
         !fs::symlink_metadata(path)?.file_type().is_symlink(),
         "Recovery journal cannot be a symbolic link"
     );
-    let mut bytes = Vec::new();
-    File::open(path)?
-        .take(MAX_JOURNAL_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_JOURNAL_BYTES,
-        "Recovery journal exceeds 4 MiB limit"
-    );
+    let bytes = studio_core::input::read_log(path, MAX_JOURNAL_BYTES)
+        .context("Read bounded recovery journal")?;
     decode(&bytes, key)
 }
 fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Loaded> {
     // A crash can leave the final appended line incomplete. Only newline-terminated,
     // authenticated events authorize recovery; an incomplete initial header never does.
-    let valid_len = bytes
-        .iter()
-        .rposition(|&b| b == b'\n')
-        .map(|p| p + 1)
-        .context("Incomplete recovery header")?;
+    let (complete, _) = studio_core::json::complete_lines(bytes);
+    let valid_len = complete.len();
+    ensure!(valid_len > 0, "Incomplete recovery header");
     let mut header = None;
     let mut intended = BTreeSet::new();
     let mut applied = BTreeSet::new();
@@ -70,12 +61,13 @@ fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Loaded> {
     let mut restoring = false;
     let mut status = "interrupted".to_owned();
     let mut count = 0;
-    for line in bytes[..valid_len]
+    for line in complete
         .split(|&b| b == b'\n')
         .filter(|line| !line.is_empty())
     {
         ensure!(count < MAX_EVENTS, "Too many recovery events");
-        let envelope: Envelope = serde_json::from_slice(line).context("Invalid recovery event")?;
+        let envelope: Envelope =
+            studio_core::json::decode(line).context("Invalid recovery event")?;
         ensure!(envelope.sequence == count, "Recovery sequence mismatch");
         // Hash equality uses the constant-time comparison supplied by blake3::Hash.
         let expected = signature(envelope.sequence, &envelope.payload, key)?;
@@ -160,6 +152,7 @@ fn decode(bytes: &[u8], key: &[u8; 32]) -> Result<Loaded> {
         status,
         count,
         valid_len: valid_len as u64,
+        reviewed: bytes.to_vec(),
     })
 }
 
@@ -186,12 +179,8 @@ impl FileJournal {
         })
     }
     pub fn resume(path: PathBuf, key: [u8; 32], loaded: &Loaded) -> Result<Self> {
-        // Windows append-only handles cannot truncate an incomplete journal tail.
-        let mut file = OpenOptions::new().write(true).truncate(false).open(&path)?;
-        // Discard only the incomplete trailing event, whose content was never trusted.
-        file.set_len(loaded.valid_len)?;
-        file.sync_all()?;
-        file.seek(SeekFrom::Start(loaded.valid_len))?;
+        let file = studio_core::output::resume_log(&path, &loaded.reviewed, loaded.valid_len)
+            .context("Resume inspected recovery journal")?;
         Ok(Self {
             file: Some(file),
             key,
@@ -217,11 +206,11 @@ impl Journal for FileJournal {
             "Recovery journal size limit reached; no further mutations permitted"
         );
         if self.file.is_none() {
-            self.file = Some(private_new(&self.path)?);
+            self.file = Some(studio_core::output::create_log(&self.path)?);
         }
         let file = self.file.as_mut().context("Recovery file unavailable")?;
-        file.write_all(&bytes).context("Write recovery journal")?;
-        file.sync_all().context("Durably flush recovery journal")?;
+        studio_core::json::append_line(file, &bytes, MAX_JOURNAL_BYTES)
+            .context("Durably append recovery journal")?;
         #[cfg(unix)]
         if self.sequence == 0 {
             File::open(self.path.parent().context("Journal directory missing")?)?
@@ -263,8 +252,7 @@ pub(crate) fn key(directory: &Path, create: bool) -> Result<[u8; 32]> {
         !fs::symlink_metadata(&path)?.file_type().is_symlink(),
         "Recovery key cannot be a symbolic link"
     );
-    let mut bytes = Vec::new();
-    File::open(path)?.take(33).read_to_end(&mut bytes)?;
+    let bytes = studio_core::input::read_regular(&path, 32).context("Read recovery key")?;
     bytes.try_into().map_err(|_| {
         anyhow::anyhow!("Invalid recovery key; existing journals cannot be authenticated")
     })
@@ -370,6 +358,13 @@ mod tests {
         let loaded = load(&path, &key).unwrap();
         assert_eq!(loaded.count, 1);
         assert_eq!(loaded.header.id, "aa-11");
+        let original = fs::read(&path).unwrap();
+        let mut changed = original.clone();
+        *changed.last_mut().unwrap() = b'X';
+        fs::write(&path, &changed).unwrap();
+        assert!(FileJournal::resume(path.clone(), key, &loaded).is_err());
+        assert_eq!(fs::read(&path).unwrap(), changed);
+        fs::write(&path, &original).unwrap();
         let mut store = FileJournal::resume(path.clone(), key, &loaded).unwrap();
         assert!(!store.may_have_mutations());
         store.append(&Event::ApplyIntent { index: 0 }).unwrap();

@@ -3,24 +3,27 @@ use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
-    fs::{self, File},
-    io::Read,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[cfg(any(windows, target_os = "macos", test))]
 mod capture;
-pub(crate) mod scoop;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(crate) use capture::brew_runtime_ready;
+pub(crate) mod pip;
+pub mod scoop;
 #[cfg(any(windows, test))]
 mod windows_capture;
 
+const LINUX_PROVIDERS_V1: [&str; 2] = ["cargo", "uv"];
+pub const LINUX_PROVIDERS: [&str; 4] = ["cargo", "uv", "npm", "vscode"];
 pub const PROVIDERS: [&str; 6] = ["brew_formula", "brew_cask", "cargo", "uv", "npm", "vscode"];
 const WINDOWS_PROVIDERS_V1: [&str; 5] = ["cargo", "uv", "npm", "pip", "vscode"];
 pub const WINDOWS_PROVIDERS: [&str; 6] = ["cargo", "uv", "npm", "pip", "vscode", "scoop"];
 
 pub fn provider_kinds(platform: &str) -> Result<&'static [&'static str]> {
     match platform {
+        "linux" => Ok(&LINUX_PROVIDERS),
         "macos" => Ok(&PROVIDERS),
         "windows" => Ok(&WINDOWS_PROVIDERS),
         _ => anyhow::bail!("Unsupported developer backup platform"),
@@ -85,32 +88,52 @@ pub(crate) fn uv_program() -> Result<std::path::PathBuf> {
         .context("macOS home directory is unavailable")?;
     capture::uv_program(&home).context("uv was not found in supported standard locations")
 }
+#[cfg(not(any(windows, target_os = "macos")))]
+pub(crate) fn uv_program() -> Result<std::path::PathBuf> {
+    crate::process::standard_tool("uv")
+}
 #[cfg(windows)]
 pub(crate) fn uv_program() -> Result<std::path::PathBuf> {
     Ok(crate::windows::developer_tool("uv")?.program)
 }
 
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 #[derive(Debug)]
 pub(crate) struct MissingProvider;
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl std::fmt::Display for MissingProvider {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Tool not found in supported locations")
     }
 }
-#[cfg(any(windows, test))]
+#[cfg(any(windows, target_os = "linux", test))]
 impl std::error::Error for MissingProvider {}
 
-#[cfg(target_os = "macos")]
-pub(crate) fn vscode_cli_paths(
-    home: &std::path::Path,
-) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
-    capture::vscode_cli_paths(home)
+pub(crate) fn vscode_cli_paths() -> Result<(std::path::PathBuf, std::path::PathBuf)> {
+    #[cfg(target_os = "macos")]
+    {
+        capture::vscode_cli_paths(&crate::process::user_home()?)
+            .context("Install stable Visual Studio Code in /Applications or ~/Applications first")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        capture::linux_vscode_paths(&crate::process::user_home()?)?
+            .context("Install stable VS Code in ~/.local/share/code or /usr/share/code first")
+    }
+    #[cfg(windows)]
+    {
+        let tool = crate::windows::developer_tool("vscode")?;
+        Ok((
+            tool.program,
+            tool.vscode_cli.context("Missing VS Code CLI")?,
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    anyhow::bail!("Unsupported VS Code host")
 }
 
 pub fn collect(cancel: Arc<AtomicBool>) -> Result<Snapshot> {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
         capture::collect(cancel)
     }
@@ -118,23 +141,53 @@ pub fn collect(cancel: Arc<AtomicBool>) -> Result<Snapshot> {
     {
         windows_capture::collect(cancel)
     }
-    #[cfg(not(any(windows, target_os = "macos")))]
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = cancel;
-        anyhow::bail!("Developer environment collection requires macOS or Windows");
+        anyhow::bail!("Unsupported developer environment inventory host");
     }
 }
-#[cfg(any(windows, target_os = "macos", test))]
+/// Check the entire provider response before treating a selected tool
+/// as absent. A CLI, terminal tree or progress line is not an inventory.
+pub fn installed_developer(kind: &str, wanted: &str, stdout: &str) -> Result<bool> {
+    if kind == "pip" {
+        let id = crate::normalize_pip_id(wanted).context("Invalid Pip identity")?;
+        return pip::listed(stdout, &id);
+    }
+    ensure!(
+        crate::developer_ids::valid(kind, wanted),
+        "Invalid developer package identity"
+    );
+    match kind {
+        "cargo" => Ok(crate::cargo_tools::parse_inventory(stdout)?
+            .iter()
+            .any(|item| item.name == wanted)),
+        "uv" => {
+            let id = crate::normalize_pip_id(wanted).context("Invalid uv tool identity")?;
+            Ok(parse_uv_output(stdout)?
+                .iter()
+                .any(|item| crate::normalize_pip_id(&item.name).as_ref() == Some(&id)))
+        }
+        "vscode" => Ok(crate::vscode_tools::parse_inventory(stdout)?
+            .iter()
+            .any(|p| p.name.eq_ignore_ascii_case(wanted))),
+        _ => anyhow::bail!("Unsupported command inventory provider"),
+    }
+}
+
+/// npm also requires proof of the exact queried global root.
+pub fn installed_npm(wanted: &str, stdout: &str, prefix: &str) -> Result<bool> {
+    ensure!(valid_name("npm", wanted), "Invalid npm identity");
+    Ok(
+        crate::npm_tools::parse_inventory(stdout, std::path::Path::new(prefix))?
+            .iter()
+            .any(|p| p.name == wanted),
+    )
+}
+
 pub(crate) fn parse_uv_output(text: &str) -> Result<Vec<Package>> {
     let (packages, omitted) = capture::parse_packages("uv", text, None)?;
     ensure!(!omitted, "Incomplete uv tool inventory");
-    Ok(packages)
-}
-
-#[cfg(any(windows, target_os = "macos", test))]
-pub(crate) fn parse_cargo_output(text: &str) -> Result<Vec<Package>> {
-    let (packages, omitted) = capture::parse_packages("cargo", text, None)?;
-    ensure!(!omitted, "Incomplete Cargo tool inventory");
     Ok(packages)
 }
 
@@ -171,23 +224,34 @@ pub(crate) fn valid_version(value: &str) -> bool {
             }))
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn npm_cli_paths() -> Option<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>
+pub(crate) fn npm_cli_paths() -> Result<(std::path::PathBuf, std::path::PathBuf, std::path::PathBuf)>
 {
-    capture::npm_cli_paths()
+    #[cfg(target_os = "macos")]
+    {
+        capture::npm_cli_paths().context("Install Node.js and npm with Homebrew first")
+    }
+    #[cfg(target_os = "linux")]
+    {
+        capture::linux_npm_paths(&crate::process::user_home()?)?
+            .context("Install Node.js and npm in a supported standard location first")
+    }
+    #[cfg(windows)]
+    {
+        let tool = crate::windows::developer_tool("npm")?;
+        Ok((
+            tool.program,
+            tool.npm_cli.context("Missing npm CLI")?,
+            tool.npm_prefix.context("Missing npm prefix")?,
+        ))
+    }
+    #[cfg(not(any(target_os = "macos", windows, target_os = "linux")))]
+    anyhow::bail!("Unsupported npm host")
 }
 
-#[cfg(any(target_os = "macos", test))]
-pub(crate) fn parse_npm_inventory(
-    text: &str,
-    root: &std::path::Path,
-) -> anyhow::Result<Vec<Package>> {
-    let (packages, omitted) = capture::parse_packages("npm", text, Some(root))?;
-    ensure!(!omitted, "Incomplete npm package listing");
-    Ok(packages)
-}
 pub fn validate(snapshot: &Snapshot) -> Result<()> {
     let expected_providers = match (snapshot.platform.as_str(), snapshot.schema_version) {
+        ("linux", 1) => &LINUX_PROVIDERS_V1[..],
+        ("linux", 2) => &LINUX_PROVIDERS[..],
         ("macos", 1) => &PROVIDERS[..],
         ("windows", 1) => &WINDOWS_PROVIDERS_V1[..],
         ("windows", 2) => &WINDOWS_PROVIDERS[..],
@@ -272,24 +336,8 @@ pub fn save(snapshot: &Snapshot, path: &Path) -> Result<()> {
     studio_core::export_document(snapshot, path)
 }
 pub fn load(path: &Path) -> Result<Snapshot> {
-    let metadata = fs::symlink_metadata(path).context("Read developer backup metadata")?;
-    ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "Backup must be a regular file, not a symlink"
-    );
-    let file = File::open(path).context("Open developer backup")?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        let opened = file.metadata()?;
-        ensure!(
-            opened.dev() == metadata.dev() && opened.ino() == metadata.ino(),
-            "Backup changed while opening"
-        );
-    }
-    let mut bytes = Vec::new();
-    file.take(studio_core::MAX_INPUT_BYTES + 1)
-        .read_to_end(&mut bytes)?;
+    let bytes = studio_core::input::read_regular(path, studio_core::MAX_INPUT_BYTES)
+        .context("Read developer backup within the 1 MiB limit")?;
     parse(&bytes)
 }
 fn parse(bytes: &[u8]) -> Result<Snapshot> {
@@ -297,9 +345,8 @@ fn parse(bytes: &[u8]) -> Result<Snapshot> {
         bytes.len() as u64 <= studio_core::MAX_INPUT_BYTES,
         "Backup exceeds 1 MiB limit"
     );
-    // Deriving strict structs rejects duplicate known JSON fields at every document level.
     let snapshot: Snapshot =
-        serde_json::from_slice(bytes).context("Invalid developer backup JSON")?;
+        studio_core::json::decode(bytes).context("Invalid developer backup JSON")?;
     validate(&snapshot)?;
     Ok(snapshot)
 }
@@ -307,6 +354,7 @@ fn parse(bytes: &[u8]) -> Result<Snapshot> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn sample() -> Snapshot {
@@ -398,7 +446,26 @@ mod tests {
             .collect();
         assert_eq!(provider_kinds("windows").unwrap(), WINDOWS_PROVIDERS);
         assert_eq!(provider_kinds("macos").unwrap(), PROVIDERS);
-        assert!(provider_kinds("linux").is_err());
+        assert_eq!(provider_kinds("linux").unwrap(), LINUX_PROVIDERS);
+        assert!(provider_kinds("unknown").is_err());
+        let mut linux = windows.clone();
+        linux.platform = "linux".into();
+        linux.schema_version = 1;
+        assert!(validate(&linux).is_err());
+        linux
+            .providers
+            .retain(|entry| LINUX_PROVIDERS.contains(&entry.kind.as_str()));
+        assert!(validate(&linux).is_err());
+        linux.schema_version = 2;
+        assert_eq!(parse(&serde_json::to_vec(&linux).unwrap()).unwrap(), linux);
+        linux
+            .providers
+            .retain(|p| LINUX_PROVIDERS_V1.contains(&p.kind.as_str()));
+        assert!(validate(&linux).is_err());
+        linux.schema_version = 1;
+        assert_eq!(parse(&serde_json::to_vec(&linux).unwrap()).unwrap(), linux);
+        linux.providers.pop();
+        assert!(validate(&linux).is_err());
         assert_eq!(
             parse(&serde_json::to_vec(&windows).unwrap()).unwrap(),
             windows

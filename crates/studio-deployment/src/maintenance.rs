@@ -9,6 +9,11 @@ use std::{
     sync::{Arc, atomic::AtomicBool, mpsc::Sender},
 };
 
+#[cfg(target_os = "macos")]
+pub use studio_maintenance_protocol::{
+    ENGINE_ASSETS, ENGINE_RECEIPT_LIMIT, ENGINE_RECEIPT_XATTR, EngineReceipt,
+};
+
 pub mod brew_inventory;
 #[cfg(target_os = "macos")]
 mod native;
@@ -191,8 +196,13 @@ pub fn verified_engine(home: &Path, binary: &Path) -> Result<EngineIdentity> {
 pub fn acquire_mutation_lock() -> Result<File> {
     #[cfg(target_os = "macos")]
     return native::acquire_mutation_lock();
-    #[cfg(not(target_os = "macos"))]
-    anyhow::bail!("The macOS maintenance lock is unavailable on this operating system")
+    #[cfg(any(windows, target_os = "linux"))]
+    {
+        use studio_core::locking::{maintenance, maintenance_dir};
+        Ok(maintenance(&maintenance_dir()?)?)
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    anyhow::bail!("The maintenance lock is unavailable on this operating system")
 }
 
 /// Prevent a managed engine switch through review revalidation and execution.

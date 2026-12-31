@@ -1,12 +1,12 @@
 # 开发环境混合工作区的来源与实际集成
 
-目标为同一个 Rust 原生应用中的 macOS 与 Windows 开发环境备份、选择、配置审核和结果检查。下表区分实际接入与设计参考，不把链接或功能计数当成集成。
+同一个 Rust 原生应用支持 macOS、Windows 和 Linux 的开发环境备份、选择、配置审核和结果检查。当前各平台的实际调用与限制见[三平台维护路径](TOPGRADE_MAINTENANCE.md#三平台维护路径)。下表区分实际接入与设计参考，不把链接或功能计数当成集成。
 
 | 成熟项目 | 固定参考版本 | 许可证 | 当前实际使用 |
 | --- | --- | --- | --- |
 | [Homebrew/brew](https://github.com/Homebrew/brew/tree/9811f64e2cccd62fd8a981c1fed5248b9705fea4) | 9811f64e2cccd62fd8a981c1fed5248b9705fea4 | BSD-2-Clause | formula/cask 清单采集、Brewfile、Bundle 补齐；所选身份的滚动更新与 formula HEAD 原生安装及回读 |
 | [microsoft/winget-cli](https://github.com/microsoft/winget-cli/tree/bc1e9ff8b982798ab346b61416b76ae738038e57) | bc1e9ff8b982798ab346b61416b76ae738038e57；原生导入契约另见下文固定 c608376 | MIT | 现有 Windows 可信软件部署、原生 packages schema 2.0 清单导出，以及导出清单到可信迁移报告的审核 |
-| [ScoopInstaller/Scoop](https://github.com/ScoopInstaller/Scoop/tree/v0.6.0) | v0.6.0 | Unlicense OR MIT | Windows 用户级清单采集、官方 bucket 过滤、已登记来源下逐项 app@version 重部署；不导入配置或自动添加来源 |
+| [ScoopInstaller/Scoop](https://github.com/ScoopInstaller/Scoop/tree/v0.6.0) | v0.6.0 (`e6aa3b366bdee8ed138c1e0f7b85192ebdd35d0f`) | Unlicense OR MIT | Windows 用户级清单采集、官方 bucket 过滤、已登记来源下逐项 app@version 重部署；不导入配置或自动添加来源 |
 | [rust-lang/rustup](https://github.com/rust-lang/rustup/tree/5c8ff3f907c37688d20d9e7038a2f826042cd763) | 5c8ff3f907c37688d20d9e7038a2f826042cd763 | MIT OR Apache-2.0 | 可移植 Rust 渠道清单、严格请求、原生重部署与指定渠道 rustc 回读；输出 rust-toolchain.toml |
 | [astral-sh/uv](https://github.com/astral-sh/uv/tree/e96aa6932bb860f3b950ddb46d1646d45e09315d) | e96aa6932bb860f3b950ddb46d1646d45e09315d (`0.13.5`) | MIT OR Apache-2.0 | 跨平台 uv tool inventory、逐项 PyPI 请求、精确/滚动重部署与包版本回读；不捆绑 uv |
 | [pypa/pipx](https://github.com/pypa/pipx/tree/9a49f1957fad930860189421f2cd29d5a5604fd4) | 9a49f1957fad930860189421f2cd29d5a5604fd4 | MIT | 作为 uv 的同类方案评估；不保留第二个 Python 工具安装后端或自动导入流程 |

@@ -1,13 +1,14 @@
 //! User-interface preferences are independent of Windows configuration profiles.
-use anyhow::{Context, Result, bail, ensure};
+use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    fs::{self, OpenOptions},
-    io::{Read, Write},
+    fs,
     path::{Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 const MAX_BYTES: u64 = 64 * 1024;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,84 +89,48 @@ pub fn save(preferences: &Preferences) -> Result<()> {
 }
 
 fn load_at(path: &Path) -> Result<Preferences> {
+    Ok(load_snapshot(path)?.0)
+}
+fn load_snapshot(path: &Path) -> Result<(Preferences, Option<Vec<u8>>)> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
+                metadata.is_file() && !studio_core::input::is_link(&metadata),
                 "Preferences must be a regular file"
             );
             ensure!(metadata.len() <= MAX_BYTES, "Preferences file is too large");
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(Preferences::default());
+            return Ok((Preferences::default(), None));
         }
         Err(error) => return Err(error).context("Cannot inspect preferences"),
     }
-    let mut bytes = Vec::new();
-    fs::File::open(path)
-        .context("Cannot open preferences")?
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Cannot read preferences")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_BYTES,
-        "Preferences file grew beyond the size limit"
-    );
-    let preferences: Preferences = serde_json::from_slice(&bytes).context(
+    let bytes =
+        studio_core::input::read_regular(path, MAX_BYTES).context("Cannot read preferences")?;
+    let preferences: Preferences = studio_core::json::decode(&bytes).context(
         "Invalid preferences; the existing file was preserved. Move it aside before saving new preferences")?;
     preferences.validate()?;
-    Ok(preferences)
+    Ok((preferences, Some(bytes)))
 }
 fn save_at(path: &Path, preferences: &Preferences) -> Result<()> {
     preferences.validate()?;
     // Reject corrupt or future-version files instead of overwriting them with defaults.
-    load_at(path)?;
+    let (_, previous) = load_snapshot(path)?;
     let directory = path.parent().context("Preferences path has no parent")?;
     fs::create_dir_all(directory).context("Cannot create preferences directory")?;
-    let mut temporary = None;
-    for _ in 0..16 {
-        let candidate = directory.join(format!(
-            ".preferences-{}-{}.tmp",
-            std::process::id(),
-            SEQUENCE.fetch_add(1, Ordering::Relaxed)
-        ));
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        match options.open(&candidate) {
-            Ok(file) => {
-                temporary = Some((candidate, file));
-                break;
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            Err(error) => return Err(error).context("Cannot stage preferences"),
-        }
-    }
-    let (candidate, mut file) = temporary.context("Cannot reserve a preferences staging file")?;
-    let result = (|| -> Result<()> {
-        serde_json::to_writer_pretty(&mut file, preferences)
-            .context("Cannot encode preferences")?;
-        file.write_all(b"\n").context("Cannot finish preferences")?;
-        file.sync_all()
-            .context("Cannot persist staged preferences")?;
-        drop(file);
-        // Recheck just before publication; a failed write leaves the previous settings intact.
-        load_at(path)?;
-        fs::rename(&candidate, path).context("Cannot publish preferences")?;
-        Ok(())
-    })();
-    if let Err(error) = result {
-        if let Err(cleanup) = fs::remove_file(&candidate)
-            && cleanup.kind() != std::io::ErrorKind::NotFound
-        {
-            bail!("{error:#}; staging cleanup failed: {cleanup}");
-        }
-        return Err(error);
-    }
+    let mut bytes = serde_json::to_vec_pretty(preferences).context("Cannot encode preferences")?;
+    bytes.push(b'\n');
+    ensure!(
+        bytes.len() as u64 <= MAX_BYTES,
+        "Preferences file is too large"
+    );
+    studio_core::output::publish(
+        path,
+        &bytes,
+        studio_core::output::Policy::Reviewed(previous.as_deref()),
+        |_| Ok(()),
+    )
+    .context("Cannot publish preferences")?;
     Ok(())
 }
 

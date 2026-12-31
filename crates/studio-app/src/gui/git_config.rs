@@ -137,8 +137,8 @@ impl Studio {
                 badge(ui, label, palette().wash, palette().accent);
             });
             ui.label(RichText::new(tx(
-                "在 macOS 与 Windows 之间迁移已审核的 Git 身份和常用行为设置。",
-                "Move reviewed Git identity and common behavior settings between macOS and Windows.",
+                "在 macOS、Windows 与 Linux 之间迁移已审核的 Git 身份和常用行为设置。",
+                "Move reviewed Git identity and common settings across macOS, Windows and Linux.",
             )).color(palette().muted));
             ui.label(RichText::new(tx(
                 "只包含本页列出的键；不会读取或迁移凭据、代理地址、别名、include、SSH 或脚本。身份信息保存在你选择的位置。",

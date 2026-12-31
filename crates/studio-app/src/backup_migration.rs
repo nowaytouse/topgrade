@@ -1,4 +1,4 @@
-//! Review-only Windows suggestions from a captured macOS development inventory.
+//! Review-only suggestions from validated developer inventories.
 use anyhow::Result;
 use serde_json::json;
 use std::collections::BTreeSet;
@@ -13,6 +13,11 @@ pub fn analyze(snapshot: &Snapshot, target: Target) -> Result<MigrationReport> {
     if snapshot.platform == "windows" {
         return analyze_windows(snapshot, target);
     }
+    let (source, platform) = match snapshot.platform.as_str() {
+        "macos" => ("studio_macos_backup", "macOS"),
+        "linux" => ("studio_linux_backup", "Linux"),
+        _ => anyhow::bail!("Unsupported inventory source"),
+    };
     let mut inventory = json!({
         "schema_version": 1, "captured_at": "backup source metadata",
         "homebrew_formulae": [], "homebrew_casks": [], "homebrew_taps": [],
@@ -20,7 +25,7 @@ pub fn analyze(snapshot: &Snapshot, target: Target) -> Result<MigrationReport> {
         "vscode_extensions": [], "cursor_extensions": [], "warnings": []
     });
     let mut report = MigrationReport {
-        source: "studio_macos_backup".into(),
+        source: source.into(),
         settings: BTreeSet::new(),
         deployment: BTreeSet::new(),
         items: Vec::new(),
@@ -53,7 +58,7 @@ pub fn analyze(snapshot: &Snapshot, target: Target) -> Result<MigrationReport> {
                     item.origin == field(&provider.kind) && item.requested == package.name
                 }) {
                     item.detail.push_str(&format!(
-                        " Captured macOS version: {}. Source metadata only; no Windows version pin, binary or configuration is imported.", package.version
+                        " Captured {platform} version: {}. Source metadata only; no Windows version pin, binary or configuration is imported.", package.version
                     ));
                 }
             }
@@ -209,6 +214,60 @@ mod tests {
     }
     fn review(value: Value) -> Result<MigrationReport> {
         analyze(&serde_json::from_value(value)?, Target::Win11Ltsc2024)
+    }
+
+    #[test]
+    fn linux_backup_is_labeled_and_only_complete_providers_can_suggest_tasks() {
+        let mut data = source();
+        data["platform"] = json!("linux");
+        let mut expanded = data.clone();
+        expanded["schema_version"] = json!(2);
+        expanded["providers"].as_array_mut().unwrap().retain(|row| {
+            matches!(
+                row["kind"].as_str(),
+                Some("uv" | "cargo" | "npm" | "vscode")
+            )
+        });
+        let current = review(expanded).unwrap();
+        assert_eq!(current.source, "studio_linux_backup");
+        assert_eq!(
+            current.deployment,
+            BTreeSet::from([
+                "developer-cargo-ripgrep".into(),
+                "developer-uv-ruff".into(),
+                "developer-npm-typescript".into(),
+                "developer-vscode-rust-lang-rust-analyzer".into()
+            ])
+        );
+        assert!(current.settings.is_empty());
+        data["providers"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| matches!(row["kind"].as_str(), Some("uv" | "cargo")));
+        let reviewed = review(data.clone()).unwrap();
+        assert_eq!(reviewed.source, "studio_linux_backup");
+        assert_eq!(
+            reviewed.deployment,
+            BTreeSet::from(["developer-cargo-ripgrep".into(), "developer-uv-ruff".into()])
+        );
+        assert!(reviewed.settings.is_empty());
+        assert!(
+            reviewed
+                .items
+                .iter()
+                .any(|entry| entry.detail.contains("Captured Linux version"))
+        );
+        assert!(
+            reviewed
+                .items
+                .iter()
+                .all(|entry| !entry.detail.contains("Captured macOS version"))
+        );
+        data["providers"][0] = json!({"kind":"cargo","status":"failed","detail":"Command failed; package list was not captured.","packages":[]});
+        assert_eq!(
+            review(data).unwrap().deployment,
+            BTreeSet::from(["developer-uv-ruff".into()])
+        );
     }
 
     #[test]

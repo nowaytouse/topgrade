@@ -158,7 +158,7 @@ pub(super) fn inventory_intro(
         .inner
 }
 
-pub(super) fn inventory_search(ui: &mut egui::Ui, query: &mut String, hint: &str) -> bool {
+fn inventory_search(ui: &mut egui::Ui, query: &mut String, hint: &str) -> bool {
     let colors = palette();
     let mut field = egui::Frame::new()
         .fill(colors.surface)
@@ -184,6 +184,182 @@ pub(super) fn inventory_search(ui: &mut egui::Ui, query: &mut String, hint: &str
     }
     field.end(ui);
     response.changed()
+}
+
+/// Selection belongs to one inventory and one filter. Row numbers always
+/// refer to the underlying package list, even in a filtered, scrolled view.
+#[derive(Default)]
+pub(super) struct InventoryList {
+    query: String,
+    selected: Option<usize>,
+    scroll_to_top: bool,
+    error: Option<String>,
+}
+
+impl InventoryList {
+    pub(super) fn accept<T>(
+        &mut self,
+        current: &mut Option<T>,
+        result: Result<T, String>,
+        loaded: &str,
+    ) -> Notice {
+        self.reset();
+        match result {
+            Ok(value) => {
+                *current = Some(value);
+                self.error = None;
+                Notice {
+                    text: loaded.into(),
+                    error: false,
+                }
+            }
+            Err(message) => {
+                self.error = Some(message.clone());
+                Notice {
+                    text: message,
+                    error: true,
+                }
+            }
+        }
+    }
+
+    pub(super) fn stale(&self) -> bool {
+        self.error.is_some()
+    }
+
+    pub(super) fn current<'a, T>(
+        &self,
+        ui: &mut egui::Ui,
+        inventory: &'a Option<T>,
+    ) -> Option<&'a T> {
+        if let Some(error) = &self.error {
+            ui.colored_label(palette().danger, error);
+            if inventory.is_some() {
+                ui.label(tx("显示上一次成功读取的清单。刷新成功后可重新使用命令。","Showing the last successful inventory. Refresh successfully to use commands again."));
+            }
+        }
+        inventory.as_ref()
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.selected = None;
+        self.scroll_to_top = true;
+    }
+
+    pub(super) fn search(&mut self, ui: &mut egui::Ui, hint: &str, filter_changed: bool) {
+        if inventory_search(ui, &mut self.query, hint) || filter_changed {
+            self.reset();
+        }
+    }
+
+    fn visible<'a, T>(
+        &mut self,
+        packages: &'a [T],
+        includes: impl Fn(&T, &str) -> bool,
+    ) -> Vec<(usize, &'a T)> {
+        let query = self.query.trim().to_ascii_lowercase();
+        let rows = packages
+            .iter()
+            .enumerate()
+            .filter(|(_, row)| includes(row, &query))
+            .collect::<Vec<_>>();
+        if let Some(index) = self.selected
+            && !rows.iter().any(|(i, _)| *i == index)
+        {
+            self.reset();
+        }
+        rows
+    }
+
+    pub(super) fn show<'a, T>(
+        &mut self,
+        ui: &mut egui::Ui,
+        id: &str,
+        packages: &'a [T],
+        empty: &str,
+        includes: impl Fn(&T, &str) -> bool,
+        row_text: impl Fn(&T) -> (&str, String),
+    ) -> Option<&'a T> {
+        let visible = self.visible(packages, includes);
+        if visible.is_empty() {
+            ui.label(if packages.is_empty() {
+                empty
+            } else {
+                tx("没有符合条件的软件。", "No matching packages.")
+            });
+            return None;
+        }
+        let height = ui.spacing().interact_size.y.max(28.0);
+        let mut list = egui::ScrollArea::vertical().id_salt(id).max_height(280.0);
+        if std::mem::take(&mut self.scroll_to_top) {
+            list = list.vertical_scroll_offset(0.0);
+        }
+        let colors = palette();
+        list.show_rows(ui, height, visible.len(), |ui, range| {
+            for &(index, row) in &visible[range] {
+                let (title, summary) = row_text(row);
+                let selected = self.selected == Some(index);
+                let mut button =
+                    egui::Button::selectable(selected, RichText::new(title).color(colors.ink))
+                        .right_text(RichText::new(summary).color(colors.muted))
+                        .truncate();
+                if selected {
+                    button = button.fill(colors.wash);
+                }
+                if ui
+                    .add_sized([ui.available_width(), height], button)
+                    .clicked()
+                {
+                    self.selected = Some(index);
+                }
+            }
+        });
+        self.selected.and_then(|index| packages.get(index))
+    }
+}
+
+#[test]
+fn installed_rows_keep_source_indices_and_never_keep_hidden_or_replaced_selections() {
+    let mut list = InventoryList {
+        query: "   BETA ".into(),
+        selected: Some(2),
+        ..Default::default()
+    };
+    let names = ["alpha", "beta", "beta2"];
+    let search = |row: &&str, query: &str| row.contains(query);
+    assert_eq!(list.visible(&names, search), [(1, &"beta"), (2, &"beta2")]);
+    assert_eq!(list.selected, Some(2));
+    assert!(!list.scroll_to_top);
+    list.query = "alpha".into();
+    assert_eq!(list.visible(&names, search), [(0, &"alpha")]);
+    assert!(list.selected.is_none() && list.scroll_to_top);
+    let mut data = None;
+    assert!(!list.accept(&mut data, Ok(1), "loaded").error);
+    list.selected = Some(0);
+    assert!(list.accept(&mut data, Err("failed".into()), "loaded").error);
+    assert!(list.selected.is_none() && list.stale());
+    assert_eq!(data, Some(1));
+    assert!(!list.accept(&mut data, Ok(2), "loaded").error);
+    assert!(!list.stale());
+    assert_eq!(data, Some(2));
+    list.selected = Some(0);
+    list.reset();
+    assert_eq!(list.query, "alpha");
+    assert!(list.selected.is_none() && list.scroll_to_top);
+    let ctx = egui::Context::default();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
+            list.selected = Some(0);
+            let selected = list.show(ui, "test-inventory", &names, "empty", search, |name| {
+                (*name, "1.0".into())
+            });
+            assert_eq!(selected, Some(&"alpha"));
+            assert!(!list.scroll_to_top);
+            list.search(ui, "test", true);
+            assert!(list.selected.is_none() && list.scroll_to_top);
+        });
+    });
+    output.textures_delta.clear();
 }
 
 fn destination_card(ui: &mut egui::Ui, page: Page, description: &str, row: bool) -> egui::Response {

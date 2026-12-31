@@ -1,6 +1,6 @@
 //! Preserve PEP 514 registrations belonging to other Python installations.
 use super::{
-    FRONTIER, desktop, env_path, field, output,
+    backup_directory, env_path, field, output,
     python::{optional, probe},
     sha, write_report,
 };
@@ -135,15 +135,17 @@ fn matches(key: Option<&Key>, sections: &Sections) -> Result<bool> {
     }
     Ok(true)
 }
-pub(super) fn maintain(mode: RunType, package: &Path, check: bool) -> Result<Value> {
+pub(super) fn maintain(root: &Path, mode: RunType, package: &Path, check: bool) -> Result<Value> {
     let current = package.join("current");
     let source = current.join("install-pep-514.reg");
     ensure!(
         fs::symlink_metadata(&source)?.file_attributes() & 0x400 == 0,
         "Redirected package registration file"
     );
-    let hash = sha(&source)?;
-    let registration = parse(&fs::read(&source)?)?;
+    // Parse the exact same bytes that identify the reviewed registration.
+    let bytes = crate::input::read_regular(&source, 4 << 20)?;
+    let hash = studio_core::input::sha256(bytes.as_slice(), bytes.len() as u64)?;
+    let registration = parse(&bytes)?;
     let runtime = probe(mode, &current.join("python.exe"))?;
     let version = field(&runtime, "version")?;
     let minor = field(&runtime, "minor")?;
@@ -254,12 +256,7 @@ pub(super) fn maintain(mode: RunType, package: &Path, check: bool) -> Result<Val
         return Ok(report);
     }
     ensure!(!check, "Scoop Python launcher registration requires maintenance");
-    let parent = desktop()?.join(FRONTIER).join("Python/legacy-registration-backups");
-    fs::create_dir_all(&parent)?;
-    let backup = tempfile::Builder::new()
-        .prefix("registration-")
-        .tempdir_in(&parent)?
-        .keep();
+    let backup = backup_directory(root, "Python-registration-")?;
     write_report(
         &backup.join("before.json"),
         &json!({"version_key":key_path,"source_sha256":hash,"existed":user.is_some()}),

@@ -19,6 +19,7 @@ pub mod request;
 pub mod rollback;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod utils;
+#[cfg(any(windows, test))]
 #[cfg_attr(not(windows), allow(dead_code))]
 mod winget_bootstrap;
 
@@ -68,7 +69,7 @@ pub fn review(
     options: &Options,
 ) -> Result<Review> {
     ensure!(
-        profile_json.len() <= 1_048_576,
+        profile_json.len() <= studio_core::MAX_INPUT_BYTES as usize,
         "Compatibility profile exceeds 1 MiB"
     );
     ensure!(
@@ -78,9 +79,8 @@ pub fn review(
         ),
         "Legacy Agent payloads and unauthenticated rollback commands are unavailable; review the preserved source history"
     );
-    let profile: SetupProfile =
-        serde_json::from_str(profile_json).context("Invalid compatibility profile JSON")?;
-    profile.validate()?;
+    let profile =
+        request::parse_profile(profile_json).context("Invalid compatibility profile JSON")?;
     let selected = match target {
         ExecutionTarget::FullSetup => *options != Options::default(),
         ExecutionTarget::DevToolsOnly => options.dev_tools || options.extra_apps,
@@ -346,10 +346,15 @@ pub fn execute(review: Review, cancel: Arc<AtomicBool>) -> Result<Report> {
     }
 }
 
+fn settings_directories() -> std::io::Result<(PathBuf, PathBuf)> {
+    Ok((
+        studio_core::input::env_directory("USERPROFILE")?,
+        studio_core::input::env_directory("APPDATA")?,
+    ))
+}
+
 fn snapshot_files(config: &SetupConfig, history: &std::path::Path) -> Result<()> {
-    let home =
-        PathBuf::from(std::env::var_os("USERPROFILE").context("USERPROFILE is unavailable")?);
-    let appdata = PathBuf::from(std::env::var_os("APPDATA").context("APPDATA is unavailable")?);
+    let (home, appdata) = settings_directories()?;
     let mut paths = Vec::new();
     let full = config.target_mode == ExecutionTarget::FullSetup;
     if full && config.include_git_shell_configs {

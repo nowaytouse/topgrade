@@ -1,4 +1,4 @@
-minimum_smart_build = "0.6.0"
+minimum_smart_build = "0.12.1"
 packages = ["devenv-studio"]
 bins = ["topgrade-gui"]
 jobs = 2

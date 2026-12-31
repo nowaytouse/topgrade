@@ -1,14 +1,11 @@
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
-use std::io::Read;
+#[cfg(test)]
+use std::fs;
 use std::path::Path;
-#[cfg(target_os = "macos")]
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(test)]
 use std::sync::atomic::Ordering;
-#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 use anyhow::{Context, ensure};
@@ -16,7 +13,6 @@ use serde::{Deserialize, Serialize};
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const MAX_EXTENSIONS: usize = 256;
-#[cfg(target_os = "macos")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(20 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -53,20 +49,6 @@ pub struct Report {
     pub detail: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug)]
-struct Cancelled;
-
-#[cfg(any(target_os = "macos", test))]
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("VS Code extension deployment was cancelled")
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl std::error::Error for Cancelled {}
-
 pub fn validate(request: &Request) -> anyhow::Result<()> {
     ensure!(
         request.schema_version == 1,
@@ -83,7 +65,7 @@ pub fn validate(request: &Request) -> anyhow::Result<()> {
             "Invalid VS Code extension identity"
         );
         ensure!(
-            ids.insert(extension.id.as_str()),
+            ids.insert(extension.id.to_ascii_lowercase()),
             "Duplicate VS Code extension identity"
         );
         if let Some(version) = &extension.version {
@@ -97,19 +79,7 @@ pub fn validate(request: &Request) -> anyhow::Result<()> {
 }
 
 fn valid_version(version: &str) -> bool {
-    version.len() <= 128
-        && version
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && version
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && version.bytes().any(|byte| byte.is_ascii_digit())
-        && version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+    version.len() <= 128 && semver::Version::parse(version).is_ok()
 }
 
 pub fn save(request: &Request, path: &Path) -> anyhow::Result<()> {
@@ -118,34 +88,17 @@ pub fn save(request: &Request, path: &Path) -> anyhow::Result<()> {
 }
 
 pub fn load(path: &Path) -> anyhow::Result<Request> {
-    let metadata = fs::symlink_metadata(path).context("Inspect VS Code extension request")?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "VS Code request must be a regular file"
-    );
-    ensure!(
-        metadata.len() <= MAX_REQUEST_BYTES,
-        "VS Code request exceeds the 64 KiB limit"
-    );
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .context("Open VS Code extension request")?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_REQUEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Read VS Code extension request")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_REQUEST_BYTES,
-        "VS Code request exceeds the 64 KiB limit"
-    );
-    let request: Request =
-        serde_json::from_slice(&bytes).context("Parse VS Code extension request")?;
+    let request = studio_core::json::read(path, MAX_REQUEST_BYTES)
+        .context("Read VS Code extension request as JSON within the 64 KiB limit")?;
     validate(&request)?;
     Ok(request)
 }
 
 pub fn parse_inventory(text: &str) -> anyhow::Result<Vec<crate::backup::Package>> {
+    ensure!(
+        text.len() <= 1024 * 1024 && !text.contains('\u{fffd}'),
+        "Incomplete VS Code inventory"
+    );
     let mut packages = BTreeMap::new();
     for line in text.lines().map(str::trim).filter(|line| !line.is_empty()) {
         let (id, version) = line
@@ -156,77 +109,92 @@ pub fn parse_inventory(text: &str) -> anyhow::Result<Vec<crate::backup::Package>
             "VS Code returned an invalid extension identity or version"
         );
         ensure!(
-            packages.insert(id.to_owned(), version.to_owned()).is_none(),
+            packages
+                .insert(
+                    id.to_ascii_lowercase(),
+                    crate::backup::Package {
+                        name: id.to_owned(),
+                        version: version.to_owned()
+                    }
+                )
+                .is_none(),
             "VS Code returned a duplicate extension identity"
         );
     }
-    Ok(packages
-        .into_iter()
-        .map(|(name, version)| crate::backup::Package { name, version })
-        .collect())
+    ensure!(
+        packages.len() <= crate::backup::MAX_PACKAGES,
+        "VS Code extension list exceeds count limit"
+    );
+    Ok(packages.into_values().collect())
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn invocation(electron: &Path, cli: &Path, args: &[&str]) -> crate::process::Invocation {
-    let mut full_args = vec![cli.to_string_lossy().into_owned()];
-    full_args.extend(args.iter().map(|arg| (*arg).to_owned()));
+fn cli_path(cli: &Path) -> anyhow::Result<String> {
+    ensure!(cli.is_absolute(), "VS Code CLI path must be absolute");
+    Ok(cli
+        .to_str()
+        .context("VS Code CLI path must be Unicode")?
+        .into())
+}
+
+pub(crate) fn list_args(cli: &Path) -> anyhow::Result<Vec<String>> {
+    Ok(vec![
+        cli_path(cli)?,
+        "--list-extensions".into(),
+        "--show-versions".into(),
+    ])
+}
+
+pub(crate) fn install_args(
+    cli: &Path,
+    id: &str,
+    version: Option<&str>,
+    force: bool,
+) -> anyhow::Result<Vec<String>> {
+    ensure!(
+        crate::developer_ids::valid("vscode", id) && version.is_none_or(valid_version),
+        "Invalid VS Code extension target"
+    );
+    let target = version.map_or_else(|| id.into(), |v| format!("{id}@{v}"));
+    let mut args = vec![cli_path(cli)?, "--install-extension".into(), target];
+    if force {
+        args.push("--force".into());
+    }
+    Ok(args)
+}
+
+fn invocation(electron: &Path, args: Vec<String>) -> crate::process::Invocation {
     crate::process::Invocation {
         program: electron.to_path_buf(),
-        args: full_args,
+        args,
         vscode_node: true,
         npm_node: false,
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn step(
     runner: &mut impl crate::process::Runner,
     electron: &Path,
-    cli: &Path,
-    args: &[&str],
+    args: Vec<String>,
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<crate::process::Output> {
-    ensure!(
-        electron.is_absolute() && cli.is_absolute(),
-        "VS Code paths must be absolute"
-    );
-    if cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    let output = runner.run(&invocation(electron, cli, args), cancel)?;
-    if output.cancelled || cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    ensure!(
-        !output.timed_out,
-        "VS Code command timed out; installed state is unverified"
-    );
-    ensure!(
-        output.code == 0,
-        "VS Code command failed (exit code {}); output was omitted",
-        output.code
-    );
-    Ok(output)
+    ensure!(electron.is_absolute(), "VS Code paths must be absolute");
+    crate::process::checked_step(runner, &invocation(electron, args), cancel, "VS Code")
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn inventory(
     runner: &mut impl crate::process::Runner,
     electron: &Path,
     cli: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<Vec<crate::backup::Package>> {
-    let output = step(
-        runner,
-        electron,
-        cli,
-        &["--list-extensions", "--show-versions"],
-        cancel,
-    )?;
+    let output = step(runner, electron, list_args(cli)?, cancel)?;
+    ensure!(
+        output.stderr.trim().is_empty(),
+        "Unexpected VS Code extension list diagnostic"
+    );
     parse_inventory(&output.stdout)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn run_recorded(
     runner: &mut impl crate::process::Runner,
     electron: &Path,
@@ -238,92 +206,67 @@ fn run_recorded(
 ) -> anyhow::Result<Report> {
     validate(request)?;
     let before = inventory(runner, electron, cli, cancel)?;
-    persist(
-        "before.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "provider": "vscode-default-profile",
+    crate::environment::record_start(
+        persist,
+        "vscode-default-profile",
+        serde_json::json!({
             "extensions": before,
             "scope": "The default stable Visual Studio Code user profile only. Extension packages and settings are not byte-identical machine backups."
         }),
-    )
-    .context("Persist VS Code extension baseline before deployment")?;
-    persist(
-        "request.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "started",
-            "provider": "vscode-default-profile",
+        serde_json::json!({
             "request": request,
-            "automatic_rollback": false,
-            "completion": "Unknown until result.json is present."
         }),
-    )
-    .context("Persist VS Code extension request before deployment")?;
+    )?;
 
     let existing: BTreeMap<_, _> = before
         .iter()
-        .map(|package| (package.name.as_str(), package.version.as_str()))
+        .map(|package| (package.name.to_ascii_lowercase(), package.version.as_str()))
         .collect();
-    let deployment = (|| {
+    let attempt = (|| {
         for extension in &request.extensions {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Cancelled.into());
-            }
+            crate::process::check_running(cancel)?;
             if extension.version.as_deref().is_some_and(|version| {
                 existing
-                    .get(extension.id.as_str())
+                    .get(&extension.id.to_ascii_lowercase())
                     .is_some_and(|installed| *installed == version)
             }) {
                 continue;
             }
-            let target = extension
-                .version
-                .as_ref()
-                .map(|version| format!("{}@{version}", extension.id))
-                .unwrap_or_else(|| extension.id.clone());
             step(
                 runner,
                 electron,
-                cli,
-                &["--install-extension", &target, "--force"],
+                install_args(cli, &extension.id, extension.version.as_deref(), true)?,
                 cancel,
             )
             .with_context(|| format!("Install selected VS Code extension {}", extension.id))?;
         }
-        let installed = inventory(runner, electron, cli, cancel)?;
-        let observed: BTreeMap<_, _> = installed
-            .iter()
-            .map(|package| (package.name.as_str(), package.version.as_str()))
-            .collect();
-        for extension in &request.extensions {
-            let version = observed
-                .get(extension.id.as_str())
-                .context("A selected VS Code extension is missing after deployment")?;
-            if let Some(requested) = &extension.version {
-                ensure!(
-                    *version == requested,
-                    "Installed VS Code extension version does not match the exact request"
-                );
-            }
-        }
-        Ok(installed)
+        Ok(())
     })();
-
-    let cancelled = deployment
-        .as_ref()
-        .is_err_and(|error: &anyhow::Error| error.is::<Cancelled>());
-    let mut after_error = None;
-    let after = match &deployment {
-        Ok(packages) => Some(packages.clone()),
-        Err(_) => match inventory(runner, electron, cli, &Arc::new(AtomicBool::new(false))) {
-            Ok(packages) => Some(packages),
-            Err(error) => {
-                after_error = Some(format!("{error:#}"));
-                None
+    let (deployment, after) = crate::environment::post_inventory(
+        attempt,
+        cancel,
+        || inventory(runner, electron, cli, cancel),
+        |installed| {
+            let observed: BTreeMap<_, _> = installed
+                .iter()
+                .map(|package| (package.name.to_ascii_lowercase(), package.version.as_str()))
+                .collect();
+            for extension in &request.extensions {
+                let version = observed
+                    .get(&extension.id.to_ascii_lowercase())
+                    .context("A selected VS Code extension is missing after deployment")?;
+                if let Some(requested) = &extension.version {
+                    ensure!(
+                        *version == requested,
+                        "Installed VS Code extension version does not match the exact request"
+                    );
+                }
             }
+            Ok(())
         },
-    };
+    );
+    let cancelled = crate::environment::cancelled(&deployment);
+    let missing_post_state = after.is_none() && !cancelled;
     if let Some(packages) = &after {
         persist(
             "after.json",
@@ -339,19 +282,20 @@ fn run_recorded(
         .as_ref()
         .into_iter()
         .flatten()
-        .map(|package| (package.name.as_str(), package.version.as_str()))
+        .map(|package| (package.name.to_ascii_lowercase(), package.version.as_str()))
         .collect();
     let extensions = request
         .extensions
         .iter()
         .map(|extension| {
             let installed_version = observed
-                .get(extension.id.as_str())
+                .get(&extension.id.to_ascii_lowercase())
                 .map(|value| (*value).to_owned());
             let action = match (&extension.version, &installed_version) {
+                _ if after.is_none() => "not verified",
                 (Some(requested), Some(installed)) if requested == installed => {
                     if existing
-                        .get(extension.id.as_str())
+                        .get(&extension.id.to_ascii_lowercase())
                         .is_some_and(|value| *value == requested)
                     {
                         "already satisfied"
@@ -361,7 +305,7 @@ fn run_recorded(
                 }
                 (Some(_), Some(_)) => "version mismatch",
                 (Some(_), None) | (None, None) => "not installed",
-                (None, Some(_)) => "installed Marketplace latest",
+                (None, Some(_)) => "observed after rolling request",
             };
             ExtensionResult {
                 id: extension.id.clone(),
@@ -372,19 +316,20 @@ fn run_recorded(
         })
         .collect::<Vec<_>>();
     let mut detail = if deployment.is_ok() {
-        "Selected extension identities were read back from the default stable Visual Studio Code profile; exact versions matched, while rolling requests resolved through the configured Marketplace at run time. Extensions run with VS Code's privileges. No automatic rollback is available.".to_owned()
+        "Selected extension identities were read back from the default stable Visual Studio Code profile; exact versions matched. Rolling versions are reported as observed. Extensions run with VS Code's privileges. No automatic rollback is available.".to_owned()
     } else {
         format!(
             "Deployment did not finish with a verified extension state. Partial changes may remain. {}{}No automatic rollback is available.",
             if cancelled {
-                "The operation was cancelled. "
+                "The operation was cancelled. No post-state was collected. "
             } else {
                 ""
             },
-            after_error
-                .as_deref()
-                .map(|error| format!("Post-state read failed: {error}. "))
-                .unwrap_or_default()
+            if missing_post_state {
+                "Post-deployment inventory is unavailable. "
+            } else {
+                ""
+            }
         )
     };
     detail.push_str(&format!(" Evidence: {}", evidence_path.display()));
@@ -395,73 +340,35 @@ fn run_recorded(
         extensions,
         detail,
     };
-    persist(
-        "result.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "finished",
-            "status": if report.verified { "verified" } else if cancelled { "cancelled" } else { "failed" },
-            "report": report,
-            "failure": deployment.as_ref().err().map(|error| format!("{error:#}")),
-        }),
-    )
-    .context("Terminal VS Code evidence could not be persisted; the started record remains unresolved")?;
-    if cancelled {
-        return Ok(report);
-    }
-    deployment?;
-    Ok(report)
+    crate::environment::record_finish(persist, "vscode-default-profile", report, deployment)
 }
 
-#[cfg(target_os = "macos")]
 pub fn configure(request: Request, cancel: Arc<AtomicBool>) -> anyhow::Result<Report> {
     validate(&request)?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("macOS home directory is unavailable")?;
+    crate::process::check_running(&cancel)?;
+    let (electron, cli) = crate::backup::vscode_cli_paths()?;
+    configure_at(&electron, &cli, request, cancel)
+}
+
+pub(crate) fn configure_at(
+    electron: &Path,
+    cli: &Path,
+    request: Request,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<Report> {
     ensure!(
-        home.is_absolute() && home.is_dir(),
-        "macOS home directory is invalid"
+        crate::environment::NATIVE_RUNTIMES,
+        "Unsupported VS Code host"
     );
-    let (electron, cli) = crate::backup::vscode_cli_paths(&home)
-        .context("Install stable Visual Studio Code in /Applications or ~/Applications first")?;
-    let history = crate::environment::create_history(&studio_platform::data_directory()?)?;
-    crate::network::record_current(&history.join("network.json"))?;
-    let mut runner = Native;
-    run_recorded(
-        &mut runner,
-        &electron,
-        &cli,
-        &request,
-        &cancel,
-        &history,
-        &mut |name, value| studio_core::export_document(value, &history.join(name)),
-    )
-    .with_context(|| {
-        format!(
-            "VS Code extension deployment evidence: {}. Selected extensions may be partly changed; inspect before retrying.",
-            history.display()
-        )
-    })
-}
-
-#[cfg(target_os = "macos")]
-struct Native;
-
-#[cfg(target_os = "macos")]
-impl crate::process::Runner for Native {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> anyhow::Result<crate::process::Output> {
-        crate::process::run_bounded(invocation, cancel, COMMAND_TIMEOUT)
-    }
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn configure(_request: Request, _cancel: Arc<AtomicBool>) -> anyhow::Result<Report> {
-    anyhow::bail!("Native VS Code extension deployment currently requires macOS")
+    validate(&request)?;
+    crate::process::check_running(&cancel)?;
+    let work = studio_core::output::Workspace::new("studio-code-")?;
+    let mut runner =
+        crate::process::javascript_runner(electron, cli, COMMAND_TIMEOUT, &work, false)?;
+    let history = crate::environment::deployment_history(&cancel)?;
+    run_recorded(&mut runner,electron,cli,&request,&cancel,&history,&mut |name,value|
+        studio_core::export_document(value,&history.join(name)))
+    .with_context(||format!("VS Code extension deployment evidence: {}. Selected extensions may be partly changed. Inspect before retrying.",history.display()))
 }
 
 #[cfg(test)]
@@ -520,6 +427,15 @@ mod tests {
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].name, "ms-python.python");
         assert!(parse_inventory("publisher.extension\n").is_err());
+        assert!(parse_inventory("publisher.extension@1.0\n").is_err());
+        assert!(parse_inventory("publisher.extension@1.0.0\nPublisher.Extension@2.0.0\n").is_err());
+        assert!(
+            validate(&request(vec![
+                extension("publisher.extension", None),
+                extension("Publisher.Extension", None)
+            ]))
+            .is_err()
+        );
         assert!(parse_inventory("publisher.extension@1.0.0\npublisher.extension@1.0.0\n").is_err());
     }
 

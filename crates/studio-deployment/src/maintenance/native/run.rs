@@ -156,18 +156,26 @@ fn private_file(path: &Path) -> Result<File> {
 }
 
 fn persist(path: &Path, bytes: &[u8]) -> Result<()> {
-    let mut file = private_file(path)?;
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    File::open(path.parent().context("Evidence has no parent directory")?)?.sync_all()?;
-    Ok(())
+    studio_core::output::publish(path, bytes, studio_core::output::Policy::Create, |_| Ok(()))
+        .context("Persist private maintenance evidence")
 }
 
 fn publish_record(path: &Path, record: &Record) -> Result<()> {
+    // A visible named pending record is part of the engine recovery protocol.
     let stage = path.join(".result.pending");
-    persist(&stage, &serde_json::to_vec(record)?)?;
-    fs::rename(stage, path.join("result.json"))?;
+    let target = path.join("result.json");
+    let bytes = serde_json::to_vec(record)?;
+    ensure!(
+        bytes.len() as u64 <= RECORD_LIMIT,
+        "Maintenance record exceeds its size limit"
+    );
+    persist(&stage, &bytes)?;
+    fs::rename(stage, &target)?;
     File::open(path)?.sync_all()?;
+    ensure!(
+        read_regular(&target, RECORD_LIMIT)? == bytes,
+        "Maintenance record changed on publication"
+    );
     Ok(())
 }
 
@@ -177,13 +185,12 @@ fn read_events(path: &Path) -> Result<Vec<u8>> {
         return Ok(Vec::new());
     }
     // The engine appends while the parent reads. Identity, permissions and the cap still apply.
-    let (file, before) = open_regular(&path, EVENT_LIMIT)?;
+    let (file, before) = open_regular(&path, EVENT_LIMIT, studio_core::input::Access::LiveLog)?;
     ensure!(
         before.mode() & 0o077 == 0,
         "Maintenance event file is not private"
     );
-    let mut bytes = Vec::new();
-    file.take(EVENT_LIMIT + 1).read_to_end(&mut bytes)?;
+    let bytes = studio_core::input::bounded(file, EVENT_LIMIT)?;
     ensure!(
         bytes.len() as u64 <= EVENT_LIMIT && same_file(&before, &real_metadata(&path)?),
         "Maintenance events changed identity or exceeded their bound"
@@ -196,31 +203,23 @@ enum LogEvent {
     Closed,
 }
 
-fn drain(mut pipe: impl Read + Send + 'static, mut file: File, send: Sender<LogEvent>) {
+fn drain(pipe: impl Read + Send + 'static, mut file: File, send: Sender<LogEvent>) {
     thread::spawn(move || {
         let mut total = 0;
-        let mut buffer = [0; 8192];
         let mut faulted = false;
-        loop {
-            match pipe.read(&mut buffer) {
-                Ok(0) => break,
-                Ok(count) => {
-                    if !faulted {
-                        let available = count.min(LOG_LIMIT - total);
-                        if file.write_all(&buffer[..available]).is_err() || available != count {
-                            faulted = true;
-                            let _ = send.send(LogEvent::Fault);
-                        }
-                        total += available;
-                    }
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(_) => {
+        let result = studio_core::process::drain_pipe(pipe, |bytes| {
+            if !faulted {
+                let available = bytes.len().min(LOG_LIMIT - total);
+                if file.write_all(&bytes[..available]).is_err() || available != bytes.len() {
                     faulted = true;
                     let _ = send.send(LogEvent::Fault);
-                    break;
                 }
+                total += available;
             }
+        });
+        if result.is_err() {
+            faulted = true;
+            let _ = send.send(LogEvent::Fault);
         }
         if !faulted && file.sync_all().is_err() {
             let _ = send.send(LogEvent::Fault);
@@ -488,12 +487,14 @@ fn valid_identity(home: &Path, engine: &EngineIdentity) -> bool {
         .join(&engine.component_tree)
         .join("bin/topgrade");
     (engine.binary == home.join(".local/bin/topgrade") || engine.binary == historical_path)
-        && valid_hex(&engine.component_tree, 40)
-        && valid_hex(&engine.studio_commit, 40)
-        && valid_hex(&engine.binary_sha256, 64)
-        && valid_hex(&engine.profile_sha256, 64)
+        && studio_maintenance_protocol::valid_provenance(
+            &engine.studio_commit,
+            &engine.component_tree,
+            &engine.binary_sha256,
+            &engine.profile_sha256,
+            engine.profile_version,
+        )
         && valid_version(&engine.upstream_version)
-        && engine.profile_version == 1
 }
 
 fn read_run(home: &Path, path: PathBuf, run_id: &str) -> Result<Report> {
@@ -505,7 +506,7 @@ fn read_run(home: &Path, path: PathBuf, run_id: &str) -> Result<Report> {
     let request_path = path.join("request.json");
     let request = if present(&request_path)? {
         let bytes = read_regular(&request_path, RECORD_LIMIT)?;
-        let request: Request = serde_json::from_slice(&bytes)
+        let request: Request = studio_core::json::decode(&bytes)
             .map_err(|_| anyhow::anyhow!("Invalid maintenance history request"))?;
         request.validate(run_id)?;
         Some(request)
@@ -531,7 +532,7 @@ fn read_run(home: &Path, path: PathBuf, run_id: &str) -> Result<Report> {
     }
     let request = request.context("Maintenance result has no recorded request")?;
     let bytes = read_regular(&terminal, RECORD_LIMIT)?;
-    let record: Record = serde_json::from_slice(&bytes)
+    let record: Record = studio_core::json::decode(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid maintenance history result"))?;
     ensure!(
         record.run_id == run_id
@@ -606,7 +607,8 @@ pub(in crate::maintenance) fn output_excerpt(report: &Report) -> Result<String> 
         if !present(&file)? {
             continue;
         }
-        let (input, metadata) = super::open_regular(&file, LOG_LIMIT as u64)?;
+        let (input, metadata) =
+            super::open_regular(&file, LOG_LIMIT as u64, studio_core::input::Access::LiveLog)?;
         ensure!(
             metadata.mode() & 0o077 == 0,
             "Maintenance output is not private"
@@ -619,9 +621,11 @@ pub(in crate::maintenance) fn output_excerpt(report: &Report) -> Result<String> 
         excerpt.push_str(filename);
         excerpt.push('\n');
         excerpt.extend(
-            String::from_utf8_lossy(&bytes[..bytes.len().min(EXCERPT)])
-                .chars()
-                .filter(|c| matches!(c, '\n' | '\t') || !c.is_control()),
+            studio_core::diagnostics::text(&String::from_utf8_lossy(
+                &bytes[..bytes.len().min(EXCERPT)],
+            ))
+            .chars()
+            .filter(|c| matches!(c, '\n' | '\t') || !c.is_control()),
         );
         if bytes.len() > EXCERPT {
             excerpt.push_str("\n[Excerpt truncated. Full output remains in the run directory.]");

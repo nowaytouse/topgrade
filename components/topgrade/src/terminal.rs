@@ -6,6 +6,7 @@ use std::process::Command;
 use std::sync::{LazyLock, Mutex};
 use std::time::Duration;
 
+use chrono::{Local, Timelike};
 use color_eyre::Result;
 use color_eyre::eyre;
 use color_eyre::eyre::Context;
@@ -13,7 +14,6 @@ use color_eyre::eyre::OptionExt;
 use console::{Term, measure_text_width, style};
 use crossterm::event::{DisableBracketedPaste, EnableBracketedPaste, Event, KeyCode, KeyEventKind, read};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use jiff::ZonedDateTime;
 use notify_rust::{Notification, Timeout};
 use rust_i18n::t;
 use tracing::{debug, error};
@@ -69,14 +69,25 @@ pub enum Status {
 }
 
 impl Status {
-    fn pairs(self) -> &'static str {
+    fn pairs(self, progress: Option<u8>) -> (&'static str, Option<u8>) {
         match self {
-            Status::Working => "state=working",
-            Status::Done => "state=done",
-            Status::Blocked(BlockKind::Question) => "state=blocked:kind=question",
-            Status::Blocked(BlockKind::Auth) => "state=blocked:kind=auth",
-            Status::Error => "state=error",
+            Status::Working => ("state=working", progress),
+            Status::Done => ("state=done", None),
+            Status::Blocked(BlockKind::Question) => ("state=blocked:kind=question", progress),
+            Status::Blocked(BlockKind::Auth) => ("state=blocked:kind=auth", progress),
+            Status::Error => ("state=error", None),
         }
+    }
+}
+
+#[test]
+fn only_in_progress_states_report_the_current_step_offset() {
+    for progress in [None, Some(0), Some(50), Some(99)] {
+        assert_eq!(Status::Done.pairs(progress), ("state=done", None));
+        assert_eq!(Status::Error.pairs(progress), ("state=error", None));
+        assert_eq!(Status::Working.pairs(progress).1, progress);
+        assert_eq!(Status::Blocked(BlockKind::Question).pairs(progress).1, progress);
+        assert_eq!(Status::Blocked(BlockKind::Auth).pairs(progress).1, progress);
     }
 }
 
@@ -154,8 +165,8 @@ impl Terminal {
             self.notify_desktop(message.as_ref(), Some(Duration::from_secs(5)));
         }
 
-        let now = ZonedDateTime::now();
         let message = if self.display_time {
+            let now = Local::now();
             format!(
                 "{}{:02}:{:02}:{:02} - {}",
                 self.prefix,
@@ -210,11 +221,12 @@ impl Terminal {
             None => self.working_msg.clone().unwrap_or_default(),
         };
         use base64::{Engine, engine::general_purpose::STANDARD};
+        let (state, progress) = status.pairs(self.progress);
         self.term
             .write_fmt(format_args!(
                 "\x1b]7501;{}{}:msg={}:app=topgrade\x1b\\",
-                status.pairs(),
-                self.progress.map(|p| format!(":progress={p}")).unwrap_or_default(),
+                state,
+                progress.map(|p| format!(":progress={p}")).unwrap_or_default(),
                 STANDARD.encode(message)
             ))
             .ok();
@@ -259,6 +271,7 @@ impl Terminal {
                 match result {
                     StepResult::Success => format!("{}", style(t!("OK")).bold().green()),
                     StepResult::DryRun => format!("{}", style(t!("DRY RUN")).bold().blue()),
+                    StepResult::Deferred(reason) => format!("{}: {}", style("DEFERRED").bold().yellow(), reason),
                     StepResult::Partial(reason) => format!("{}: {}", style(t!("PARTIAL")).bold().yellow(), reason),
                     StepResult::Failure => format!("{}", style(t!("FAILED")).bold().red()),
                     StepResult::Ignored => format!("{}", style(t!("IGNORED")).bold().yellow()),

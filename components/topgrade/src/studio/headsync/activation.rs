@@ -9,7 +9,7 @@ use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use serde::{Deserialize, Serialize};
 
 use super::{
-    super::{MAX_JSON, exists, open_file, read_json_bytes},
+    super::{MAX_JSON, exists, read_json_bytes},
     basename, names,
 };
 
@@ -21,15 +21,12 @@ pub(super) fn prepare(state: &Path, prefix: &Path, batch: &[&str]) -> Result<()>
         .filter_map(|name| LinkedFormula::capture(prefix, name).transpose())
         .collect::<Result<Vec<_>>>()?;
     if !linked.is_empty() {
-        let mut file = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(file.as_file_mut(), &linked)?;
+        let bytes = serde_json::to_vec(&linked)?;
         ensure!(
-            file.as_file().metadata()?.len() <= MAX_JSON,
+            bytes.len() as u64 <= MAX_JSON,
             "Homebrew activation record exceeds its size limit"
         );
-        file.as_file().sync_all()?;
-        file.persist_noclobber(state.join(PENDING))?;
-        fs::File::open(state)?.sync_all()?;
+        crate::maintenance::state::publish(&state.join(PENDING), &bytes, false)?;
     }
     Ok(())
 }
@@ -39,8 +36,7 @@ pub(super) fn finish(state: &Path, prefix: &Path, mut relink: impl FnMut(&Path) 
     if !exists(&path)? {
         return Ok(());
     }
-    let records: Vec<LinkedFormula> =
-        serde_json::from_slice(&read_json_bytes(&mut open_file(&path, true, MAX_JSON)?)?)?;
+    let records: Vec<LinkedFormula> = crate::strict_json::decode(&read_json_bytes(&path, true)?)?;
     ensure!(!records.is_empty(), "Empty Homebrew activation record");
     for record in &records {
         record.validate()?;
@@ -120,9 +116,9 @@ impl LinkedFormula {
         Ok(())
     }
 
-    fn owned_receipt(&self, keg: &Path) -> Result<serde_json::Value> {
+    fn owned_receipt(name: &str, keg: &Path) -> Result<serde_json::Value> {
         let tab = read_tab(keg)?;
-        let tap = self.name.rsplit_once('/').map_or("homebrew/core", |(tap, _)| tap);
+        let tap = name.rsplit_once('/').map_or("homebrew/core", |(tap, _)| tap);
         let spec = if version(keg)?.starts_with("HEAD-") {
             "head"
         } else {
@@ -166,28 +162,19 @@ impl LinkedFormula {
 
     fn verify_git_head(&self, keg: &Path, restoring: bool) -> Result<()> {
         let tab = if restoring {
-            self.owned_receipt(keg)?
+            Self::owned_receipt(&self.name, keg)?
         } else {
             read_tab(keg)?
         };
-        let sha = tab
-            .pointer("/source/scm_revision")
-            .and_then(|v| v.as_str())
-            .filter(|sha| super::super::is_hex(sha, 40));
-        // Some non-Git HEADs have no Git revision. They may be verified normally,
-        // but never used for automatic keg relinking.
-        if !restoring && sha.is_none() {
-            return Ok(());
+        // Non-Git HEADs can be verified normally, never automatically restored.
+        if restoring
+            || tab
+                .pointer("/source/scm_revision")
+                .and_then(|v| v.as_str())
+                .is_some_and(|v| super::super::is_hex(v, 40))
+        {
+            git_revision(keg, &tab)?;
         }
-        let revision = version(keg)?
-            .strip_prefix("HEAD-")
-            .and_then(|v| v.split('_').next())
-            .unwrap_or_default();
-        ensure!(
-            revision.len() >= 7 && sha.is_some_and(|sha| sha.starts_with(revision)),
-            "HEAD keg and source revision disagree for {}",
-            keg.display()
-        );
         Ok(())
     }
 
@@ -209,7 +196,7 @@ impl LinkedFormula {
             if current == self.version || exists(&installed)? {
                 if repair_missing && !exists(&public)? && executable(&installed)? {
                     let parent = public.parent().expect("validated command path");
-                    self.owned_receipt(&keg)?;
+                    Self::owned_receipt(&self.name, &keg)?;
                     ensure!(
                         parent.canonicalize()? == parent && installed.canonicalize()?.starts_with(&keg),
                         "Cannot confirm Homebrew ownership to restore {}",
@@ -254,11 +241,33 @@ impl LinkedFormula {
     }
 }
 
+fn git_revision<'a>(keg: &Path, tab: &'a serde_json::Value) -> Result<&'a str> {
+    let short = super::head_revision(version(keg)?);
+    tab.pointer("/source/scm_revision")
+        .and_then(|v| v.as_str())
+        .filter(|sha| super::super::is_hex(sha, 40) && short.is_some_and(|abbr| sha.starts_with(abbr)))
+        .wrap_err_with(|| format!("HEAD keg and source revision disagree for {}", keg.display()))
+}
+
+pub(super) fn active_git_head(prefix: &Path, name: &str) -> Result<Option<(String, String)>> {
+    let short = basename(name);
+    // Keg-only and intentionally unlinked installations retain normal Brew checks.
+    if !exists(&prefix.join("var/homebrew/linked").join(short))? {
+        return Ok(None);
+    }
+    let keg = linked_keg(prefix, short)?;
+    let tab = LinkedFormula::owned_receipt(name, &keg)?;
+    let revision = git_revision(&keg, &tab)?;
+    ensure!(
+        linked_keg(prefix, short)? == keg,
+        "Homebrew switched active kegs for {name}"
+    );
+    Ok(Some((version(&keg)?.to_owned(), revision.to_owned())))
+}
+
 fn read_tab(keg: &Path) -> Result<serde_json::Value> {
     let receipt = keg.join("INSTALL_RECEIPT.json");
-    Ok(serde_json::from_slice(&read_json_bytes(&mut open_file(
-        &receipt, false, MAX_JSON,
-    )?)?)?)
+    crate::strict_json::decode(&read_json_bytes(&receipt, false)?)
 }
 
 fn version(keg: &Path) -> Result<&str> {

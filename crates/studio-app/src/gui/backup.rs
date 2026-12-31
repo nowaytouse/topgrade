@@ -1,4 +1,4 @@
-//! Explicit local macOS inventory backup and handoff to the same migration workbench.
+//! Local developer inventory and review-only handoff to the migration workbench.
 use super::*;
 
 #[derive(Default)]
@@ -21,6 +21,68 @@ pub(super) struct BackupUiState {
     pub git_config: super::git_config::UiState,
     pub topgrade: super::topgrade::UiState,
     pub bundle_report: Option<studio_deployment::environment::BundleReport>,
+}
+
+impl BackupUiState {
+    /// Compare the reviewed document once. Use that same in-memory value for
+    /// the mapping or request even if the file subsequently changes.
+    fn saved(&self) -> anyhow::Result<(&std::path::Path, &studio_deployment::backup::Snapshot)> {
+        let snapshot = self
+            .snapshot
+            .as_ref()
+            .ok_or_else(|| anyhow::anyhow!("Capture or load a developer inventory first"))?;
+        let path = self
+            .path
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("Save the inventory before continuing"))?;
+        anyhow::ensure!(
+            studio_deployment::backup::load(path)? == *snapshot,
+            "Saved inventory changed. Capture or load it again."
+        );
+        Ok((path, snapshot))
+    }
+
+    pub(super) fn local_snapshot(&self) -> anyhow::Result<&studio_deployment::backup::Snapshot> {
+        let (_, snapshot) = self.saved()?;
+        anyhow::ensure!(
+            snapshot.platform == std::env::consts::OS,
+            "Use a saved inventory for the current platform"
+        );
+        Ok(snapshot)
+    }
+}
+
+/// The action must use the same local snapshot the user reviewed. A
+/// separately loaded extension request does not authorize extra identities.
+pub(super) fn selected_packages(
+    snapshot: &studio_deployment::backup::Snapshot,
+    kind: &str,
+    selected: &BTreeSet<String>,
+) -> anyhow::Result<Vec<studio_deployment::backup::Package>> {
+    anyhow::ensure!(
+        snapshot.platform == std::env::consts::OS && matches!(kind, "vscode" | "npm"),
+        "Use a saved inventory from this platform"
+    );
+    let provider = snapshot
+        .providers
+        .iter()
+        .find(|entry| entry.kind == kind)
+        .ok_or_else(|| anyhow::anyhow!("This inventory does not include {kind}"))?;
+    anyhow::ensure!(
+        provider.status == "complete",
+        "Capture a complete {kind} inventory before deployment"
+    );
+    let packages: Vec<_> = provider
+        .packages
+        .iter()
+        .filter(|entry| selected.contains(&entry.name))
+        .cloned()
+        .collect();
+    anyhow::ensure!(
+        packages.len() == selected.len(),
+        "Every selection must appear in the reviewed {kind} inventory"
+    );
+    Ok(packages)
 }
 
 #[derive(Default)]
@@ -54,7 +116,7 @@ impl BackupSummary {
 
 impl Studio {
     pub(super) fn start_backup(&mut self) {
-        if !cfg!(any(target_os = "macos", windows)) || self.worker.is_some() {
+        if !studio_deployment::environment::NATIVE_RUNTIMES || self.worker.is_some() {
             return;
         }
         self.start_worker("正在采集本机开发环境", |cancel| {
@@ -94,6 +156,7 @@ impl Studio {
         self.backup.brew_query.clear();
         self.backup.brew_confirm = false;
         self.backup.brew_review_requested = false;
+        self.backup.cargo_tools.confirmed = false;
         self.backup.vscode_tools.clear_selection();
         self.backup.npm_tools = super::npm_tools::UiState::default();
         self.backup.scoop_tools = super::scoop_tools::UiState::default();
@@ -150,11 +213,8 @@ impl Studio {
             self.worker.is_none(),
             "Wait for the current task before reviewing mappings"
         );
-        let path =
-            self.backup.path.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("Save the backup before reviewing Windows mappings")
-            })?;
-        let report = crate::migration::load(path, self.target)?;
+        let (path, snapshot) = self.backup.saved()?;
+        let report = crate::backup_migration::analyze(snapshot, self.target)?;
         self.hybrid.path = path.display().to_string();
         self.hybrid.report_path = Some(self.hybrid.path.clone());
         self.hybrid.report_target = Some(self.target);
@@ -183,7 +243,7 @@ impl Studio {
                 if primary(
                     ui,
                     tx("采集本机开发环境", "Capture local environment"),
-                    cfg!(any(target_os = "macos", windows)) && self.worker.is_none(),
+                    studio_deployment::environment::NATIVE_RUNTIMES && self.worker.is_none(),
                 ).clicked() {
                     self.start_backup();
                 }
@@ -194,11 +254,10 @@ impl Studio {
                     self.open_file(FileOperation::LoadBackup);
                 }
             });
-            if !cfg!(any(target_os = "macos", windows)) {
-                ui.label(tx(
-                    "当前平台可载入和查看备份；本机采集需要 macOS 或 Windows。",
-                    "This platform can load and review backups; local capture requires macOS or Windows.",
-                ));
+            if cfg!(target_os="linux") {
+                ui.label(tx("Linux 采集标准位置的 Cargo、uv、用户级 npm 全局包与 VS Code 稳定版扩展。", "Linux captures Cargo, uv, user-scoped global npm packages and stable VS Code extensions from supported locations."));
+            } else if !studio_deployment::environment::NATIVE_RUNTIMES {
+                ui.label(tx("当前平台可载入和查看备份。","This platform supports loading and reviewing backups."));
             }
             ui.label(RichText::new(tx(
                 "取消或整体失败会保留上一次清单。个人清单只保存在本地，不会上传 GitHub。",
@@ -368,6 +427,11 @@ impl Studio {
                 ui.label(tx(
                     "Mac 清单可用于选择 Homebrew 工具，也可审核到 Windows 的可信映射。载入不会自动勾选项目。",
                     "A Mac inventory can supply Homebrew choices or trusted mappings to Windows. Loading does not select items automatically.",
+                ));
+            } else if source_platform=="linux" {
+                ui.label(tx(
+                    "Linux 清单中的包和扩展版本供审核。只可逐项添加匹配可信目录的 Windows 任务。",
+                    "Review package and extension versions in this Linux inventory. Only matching Windows catalog tasks can be added, one at a time.",
                 ));
             } else {
                 ui.label(tx(
@@ -622,6 +686,34 @@ mod tests {
         assert!(app.backup.query.is_empty());
         assert!(!app.backup.brew_confirm);
         assert!(app.backup.bundle_report.is_some());
+        assert!(app.worker.is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn mapping_and_deployment_reject_a_changed_document_and_clear_old_cargo_confirmation()
+    -> anyhow::Result<()> {
+        let directory = TestDir::new()?;
+        let mut app = super::super::tests::preview();
+        let snapshot = fixture();
+        let path = directory.0.join("reviewed.json");
+        studio_deployment::backup::save(&snapshot, &path)?;
+        app.backup.cargo_tools.confirmed = true;
+        app.set_backup_snapshot(snapshot.clone(), Some(path.clone()));
+        assert!(!app.backup.cargo_tools.confirmed);
+        assert_eq!(
+            app.backup.local_snapshot().is_ok(),
+            cfg!(target_os = "macos")
+        );
+        let mut replacement = snapshot.clone();
+        replacement.captured_at = "42".into();
+        assert_ne!(replacement, snapshot);
+        std::fs::write(&path, serde_json::to_vec(&replacement)?)?;
+        assert!(app.backup.saved().is_err());
+        assert!(app.backup.local_snapshot().is_err());
+        assert!(app.review_backup().is_err());
+        assert!(app.hybrid.report.is_none());
+        assert_eq!(app.backup.snapshot.as_ref(), Some(&snapshot));
         assert!(app.worker.is_none());
         Ok(())
     }

@@ -154,23 +154,8 @@ pub fn save_settings_profile(profile: &SettingsProfile, path: &Path) -> Result<(
 
 pub fn load_settings_profile(path: &Path) -> Result<SettingsProfile> {
     anyhow::ensure!(path.is_absolute(), "Settings profile path must be absolute");
-    let metadata = fs::symlink_metadata(path).context("Inspect Editor settings profile")?;
-    anyhow::ensure!(
-        metadata.is_file() && !metadata.file_type().is_symlink(),
-        "Editor settings profile must be a regular file"
-    );
-    anyhow::ensure!(
-        metadata.len() <= MAX_PROFILE_BYTES as u64,
-        "Editor settings profile exceeds the size limit"
-    );
-    let bytes = fs::read(path).context("Read Editor settings profile")?;
-    anyhow::ensure!(
-        bytes.len() <= MAX_PROFILE_BYTES,
-        "Editor settings profile exceeds the size limit"
-    );
-    reject_duplicate_profile_keys(&bytes)?;
-    let profile: SettingsProfile =
-        serde_json::from_slice(&bytes).context("Parse Editor settings profile")?;
+    let profile: SettingsProfile = studio_core::json::read(path, MAX_PROFILE_BYTES as u64)
+        .context("Read strict Editor settings profile JSON")?;
     profile.validate()?;
     Ok(profile)
 }
@@ -204,9 +189,7 @@ pub fn apply_settings(
 fn default_settings_path(target: EditorSettingsTarget) -> Result<PathBuf> {
     #[cfg(target_os = "macos")]
     {
-        let home = std::env::var_os("HOME").context("HOME is unavailable")?;
-        let home = PathBuf::from(home);
-        anyhow::ensure!(home.is_absolute(), "HOME must be an absolute path");
+        let home = studio_core::input::env_directory("HOME")?;
         Ok(editor_settings_path(
             &home.join("Library/Application Support"),
             target,
@@ -214,21 +197,15 @@ fn default_settings_path(target: EditorSettingsTarget) -> Result<PathBuf> {
     }
     #[cfg(target_os = "windows")]
     {
-        let appdata = std::env::var_os("APPDATA").context("APPDATA is unavailable")?;
-        let appdata = PathBuf::from(appdata);
-        anyhow::ensure!(appdata.is_absolute(), "APPDATA must be an absolute path");
+        let appdata = studio_core::input::env_directory("APPDATA")?;
         Ok(editor_settings_path(&appdata, target))
     }
     #[cfg(target_os = "linux")]
     {
         let config = std::env::var_os("XDG_CONFIG_HOME")
             .map(PathBuf::from)
-            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
-            .context("XDG_CONFIG_HOME and HOME are unavailable")?;
-        anyhow::ensure!(
-            config.is_absolute(),
-            "Editor configuration directory must be absolute"
-        );
+            .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")));
+        let config = studio_core::input::configured_directory("XDG_CONFIG_HOME or HOME", config)?;
         Ok(editor_settings_path(&config, target))
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -268,7 +245,7 @@ fn read_settings_file(path: &Path) -> Result<Option<Vec<u8>>> {
     let parent_metadata =
         fs::symlink_metadata(parent).context("Inspect Editor user settings directory")?;
     anyhow::ensure!(
-        parent_metadata.is_dir() && !parent_metadata.file_type().is_symlink(),
+        parent_metadata.is_dir() && !studio_core::input::is_link(&parent_metadata),
         "Editor user settings directory must be a real directory"
     );
     match fs::symlink_metadata(path) {
@@ -276,17 +253,18 @@ fn read_settings_file(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) => Err(error).context("Inspect Editor user settings file"),
         Ok(metadata) => {
             anyhow::ensure!(
-                metadata.is_file() && !metadata.file_type().is_symlink(),
+                metadata.is_file() && !studio_core::input::is_link(&metadata),
                 "Editor user settings must be a regular file"
             );
             anyhow::ensure!(
                 metadata.len() <= MAX_SETTINGS_BYTES as u64,
                 "Editor user settings exceed the size limit"
             );
-            let bytes = fs::read(path).context("Read Editor user settings")?;
+            let bytes = studio_core::input::read_regular(path, MAX_SETTINGS_BYTES as u64)
+                .context("Read Editor user settings")?;
             anyhow::ensure!(
-                bytes.len() <= MAX_SETTINGS_BYTES,
-                "Editor user settings exceed the size limit"
+                studio_core::input::unchanged(&metadata, &path.symlink_metadata()?)?,
+                "Editor settings changed while reading"
             );
             Ok(Some(bytes))
         }
@@ -347,52 +325,11 @@ fn reject_duplicate_allowed_keys(object: &CstObject) -> Result<()> {
     Ok(())
 }
 
-fn reject_duplicate_profile_keys(bytes: &[u8]) -> Result<()> {
-    let text = std::str::from_utf8(bytes).context("Editor settings profile is not UTF-8")?;
-    let root = CstRootNode::parse(text, &strict_json_options())
-        .context("Editor settings profile must be strict JSON")?;
-    let document = root
-        .value()
-        .and_then(|node| node.as_object())
-        .context("Editor settings profile must contain a JSON object")?;
-    let settings = document
-        .get("settings")
-        .and_then(|property| property.value())
-        .and_then(|node| node.as_object())
-        .context("Editor settings profile must contain a settings object")?;
-    let mut seen = BTreeSet::new();
-    for property in settings.properties() {
-        let key = property
-            .decoded_name()
-            .context("Editor settings profile contains an unreadable key")?;
-        anyhow::ensure!(
-            seen.insert(key.clone()),
-            "Editor settings profile contains duplicate key {key}"
-        );
-    }
-    Ok(())
-}
-
 fn settings_parse_options() -> jsonc_parser::ParseOptions {
     jsonc_parser::ParseOptions {
         allow_comments: true,
         allow_loose_object_property_names: false,
         allow_trailing_commas: true,
-        allow_missing_commas: false,
-        allow_single_quoted_strings: false,
-        allow_hexadecimal_numbers: false,
-        allow_unary_plus_numbers: false,
-        allow_bare_decimal_point_numbers: false,
-        allow_non_finite_numbers: false,
-        allow_extended_string_escapes: false,
-    }
-}
-
-fn strict_json_options() -> jsonc_parser::ParseOptions {
-    jsonc_parser::ParseOptions {
-        allow_comments: false,
-        allow_loose_object_property_names: false,
-        allow_trailing_commas: false,
         allow_missing_commas: false,
         allow_single_quoted_strings: false,
         allow_hexadecimal_numbers: false,
@@ -640,7 +577,20 @@ fn apply_settings_with(
     } else if before.settings != requested.settings {
         match read_settings_file(&current.path) {
             Ok(bytes) if bytes == current.original => {
-                if let Err(error) = studio_core::write_atomic(&current.path, &planned) {
+                if let Err(error) = studio_core::output::publish(
+                    &current.path,
+                    &planned,
+                    studio_core::output::Policy::Reviewed(current.original.as_deref()),
+                    |_| {
+                        if cancel.load(Ordering::Acquire) {
+                            return Err(std::io::Error::new(
+                                std::io::ErrorKind::Interrupted,
+                                "Editor settings apply was cancelled before commit",
+                            ));
+                        }
+                        Ok(())
+                    },
+                ) {
                     operation_error = Some(format!(
                         "Could not atomically write Editor settings: {error}"
                     ));

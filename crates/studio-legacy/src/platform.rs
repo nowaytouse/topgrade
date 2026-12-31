@@ -77,31 +77,26 @@ pub fn set_registry_dword(
 }
 
 pub(crate) fn scoop_root() -> anyhow::Result<std::path::PathBuf> {
-    if let Some(value) = std::env::var_os("SCOOP") {
-        anyhow::ensure!(!value.is_empty(), "SCOOP is empty");
-        return Ok(value.into());
-    }
+    let configured = std::env::var_os("SCOOP");
     #[cfg(windows)]
-    {
-        use winreg::{RegKey, enums::HKEY_CURRENT_USER};
-        match RegKey::predef(HKEY_CURRENT_USER).open_subkey("Environment") {
-            Ok(environment) => match environment.get_value::<String, _>("SCOOP") {
-                Ok(value) => {
-                    anyhow::ensure!(!value.is_empty(), "Persisted SCOOP is empty");
-                    return Ok(value.into());
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+    let configured = match configured {
+        Some(value) => Some(value),
+        None => {
+            use winreg::{RegKey, enums::HKEY_CURRENT_USER};
+            let lookup = RegKey::predef(HKEY_CURRENT_USER)
+                .open_subkey("Environment")
+                .and_then(|environment| environment.get_value::<String, _>("SCOOP"));
+            match lookup {
+                Ok(value) => Some(value.into()),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
                 Err(error) => return Err(error.into()),
-            },
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            }
         }
-    }
-    Ok(std::path::PathBuf::from(
-        std::env::var_os("USERPROFILE")
-            .ok_or_else(|| anyhow::anyhow!("USERPROFILE is unavailable"))?,
-    )
-    .join("scoop"))
+    };
+    Ok(studio_core::input::scoop_root(
+        configured,
+        std::env::var_os("USERPROFILE"),
+    )?)
 }
 
 #[cfg(target_os = "windows")]

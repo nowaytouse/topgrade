@@ -3,14 +3,13 @@ mod native;
 #[cfg(test)]
 mod tests;
 
+use crate::input::sha256_path as digest;
 use color_eyre::eyre::{Context, Result, ensure};
 use etcetera::base_strategy::BaseStrategy;
 use serde::Deserialize;
-use sha2::{Digest, Sha256};
 use std::{
     collections::HashSet,
     fs,
-    io::Write,
     path::{Component, Path},
 };
 
@@ -80,23 +79,12 @@ impl Report {
             "Expected an absolute driver report directory without parent traversal"
         );
         fs::create_dir_all(dir).wrap_err("Cannot create driver report directory")?;
-        let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-        writeln!(tmp, "{}", self.lines.join("\n"))?;
-        tmp.as_file().sync_all()?;
-        tmp.persist(dir.join("driver-check.txt"))?;
-        Ok(())
+        let report = format!("{}\n", self.lines.join("\n"));
+        crate::maintenance::state::publish(&dir.join("driver-check.txt"), report.as_bytes(), true)
     }
 }
 
-fn filename(s: &str) -> bool {
-    !s.is_empty() && !s.contains(['/', '\\', ':']) && s != "." && s != ".."
-}
-
-fn digest(path: &Path) -> Result<String> {
-    let mut h = Sha256::new();
-    std::io::copy(&mut fs::File::open(path)?, &mut h)?;
-    Ok(format!("{:x}", h.finalize()))
-}
+use studio_core::input::portable_component as filename;
 
 fn matches_key(id: &str, key: &str) -> bool {
     id.rsplit_once('\\')
@@ -111,8 +99,8 @@ fn unique<'a>(devices: &'a [Device], key: &str) -> Option<&'a Device> {
 
 fn load(path: &Path) -> Result<Baseline> {
     ensure!(path.is_absolute(), "Use an absolute driver baseline path");
-    let text = fs::read_to_string(path).wrap_err("Cannot read driver baseline")?;
-    let baseline: Baseline = serde_json::from_str(text.trim_start_matches('\u{feff}'))?;
+    let bytes = crate::input::read_regular(path, 16 << 20).wrap_err("Cannot read driver baseline")?;
+    let baseline: Baseline = crate::strict_json::decode(bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes))?;
     ensure!(!baseline.checks.is_empty(), "Empty driver baseline");
     let mut keys = HashSet::new();
     for watch in &baseline.checks {
@@ -140,7 +128,9 @@ fn check_backup(root: &Path, files: &[Backup], report: &mut Report) -> Result<()
         let path = Path::new(&item.file);
         ensure!(
             !item.file.contains(':')
-                && path.components().all(|p| matches!(p, Component::Normal(_)))
+                && path
+                    .components()
+                    .all(|p| matches!(p, Component::Normal(part) if part.to_str().is_some_and(filename)))
                 && !item.file.is_empty(),
             "Expected relative backup file under baseline directory"
         );
@@ -245,7 +235,7 @@ fn inspect(devices: &[Device], base: Option<&Baseline>, inventory: bool, report:
         }
         if base.driver_booster {
             let file = crate::WINDOWS_DIRS.config_dir().join("IObit/Driver Booster/Config.ini");
-            if let Ok(bytes) = fs::read(file) {
+            if let Ok(bytes) = crate::input::read_regular(&file, 16 << 20) {
                 check_booster(&super::decode_text(&bytes), &ignored, report);
             } else {
                 report.review("Cannot read optional Driver Booster settings".into());

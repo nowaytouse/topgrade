@@ -14,6 +14,7 @@ class Imagemagick < Formula
   depends_on "libtiff"
   depends_on "libtool"
   depends_on "little-cms2"
+  depends_on "openjpeg"
   depends_on "webp"
   depends_on "xz"
   depends_on "zstd"
@@ -45,6 +46,7 @@ class Imagemagick < Formula
       "--with-modules",
       "--with-webp=yes",
       "--with-heic=yes",
+      "--with-openjp2=yes",
       "--with-raw=no",
       "--without-gslib",
       "--with-lqr",
@@ -70,9 +72,15 @@ class Imagemagick < Formula
   test do
     assert_match "PNG", shell_output("#{bin}/identify #{test_fixtures("test.png")}")
 
+    # A successful exit is insufficient: missing JP2 support may silently
+    # write another format to a .jp2 filename. Verify the actual signature.
+    system bin/"magick", "-size", "64x64", "xc:red", "probe.jp2"
+    assert_equal "\x00\x00\x00\x0cjP  \r\n\x87\n".b, File.binread("probe.jp2", 12)
+    assert_match "JP2", shell_output("#{bin}/identify probe.jp2")
+
     # Check support for recommended features and delegates.
     features = shell_output("#{bin}/magick -version")
-    %w[Modules heic jpeg png tiff].each do |feature|
+    %w[Modules heic jp2 jpeg png tiff].each do |feature|
       assert_match feature, features
     end
   end

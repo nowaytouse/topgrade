@@ -37,6 +37,13 @@ mod ctrlc;
 mod error;
 mod execution_context;
 mod executor;
+mod helm;
+mod input;
+mod krita_policy;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod maintenance;
+mod project_cache;
+use studio_core::revision;
 mod runner;
 #[cfg(windows)]
 mod self_renamer;
@@ -44,10 +51,14 @@ mod self_renamer;
 mod self_update;
 mod step;
 mod steps;
+mod strict_json;
 #[cfg(target_os = "macos")]
 mod studio;
 mod sudo;
+mod summary;
 mod terminal;
+#[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+mod tldr;
 #[cfg(unix)]
 mod tmux;
 mod utils;
@@ -140,10 +151,7 @@ fn run() -> Result<()> {
     // and `Config::tracing_filter_directives()`.
     let reload_handle = install_tracing(&opt.tracing_filter_directives())?;
 
-    // Get current system locale and set it as the default locale
-    let system_locale = sys_locale::get_locale().unwrap_or("en".to_string());
-    rust_i18n::set_locale(&system_locale);
-    debug!("Current system locale is {system_locale}");
+    debug!("Topgrade uses English; system locale: {:?}", sys_locale::get_locale());
 
     if let Some(shell) = opt.gen_completion {
         let cmd = &mut CommandLineArgs::command();
@@ -181,10 +189,10 @@ fn run() -> Result<()> {
 
     debug!("Version: {}", crate_version!());
     debug!("OS: {}", env!("TARGET"));
-    debug!("{:?}", env::args());
+    debug!("Argument count: {}", env::args_os().count());
     debug!("Binary path: {:?}", env::current_exe());
     debug!("self-update Feature Enabled: {:?}", cfg!(feature = "self-update"));
-    debug!("Configuration: {:?}", config);
+    debug!("Run mode: {:?}", config.run_type());
 
     if config.run_in_tmux() && env::var("TOPGRADE_INSIDE_TMUX").is_err() {
         #[cfg(unix)]
@@ -195,7 +203,11 @@ fn run() -> Result<()> {
     }
 
     #[cfg(target_os = "macos")]
-    let _maintenance_lock = studio::lock_cli_run()?;
+    let _maintenance_lock = maintenance::lock_cli_run()?;
+    #[cfg(target_os = "linux")]
+    let _maintenance_lock = (!config.run_type().dry()).then(maintenance::lock_cli_run).transpose()?;
+    #[cfg(windows)]
+    let maintenance_lock = (!config.run_type().dry()).then(maintenance::lock_cli_run).transpose()?;
 
     // Some steps (like mise or pi) have different behavior when ran in a project directory.
     //  Since Topgrade only handles global updates, run all commands in a temporary directory.
@@ -233,6 +245,8 @@ fn run() -> Result<()> {
         run_type,
         sudo,
         &config,
+        #[cfg(windows)]
+        maintenance_lock,
         #[cfg(target_os = "linux")]
         &distribution,
     );
@@ -262,8 +276,15 @@ fn run() -> Result<()> {
 
     if let Some(commands) = config.pre_commands() {
         for (name, command) in commands {
+            ctrlc::check().context("Pre-commands interrupted")?;
             report_status(Status::Working, Some(t!("Running step {step_name}", step_name = name)));
+            // Pre-commands bypass Runner. A frozen command must not abort unrelated updates.
+            if !config.krita_updates() && krita_policy::managed_command(command) {
+                println!("{name}: {}", krita_policy::FROZEN);
+                continue;
+            }
             generic::run_custom_command(name, command, &ctx)?;
+            ctrlc::check().context("Pre-commands interrupted")?;
         }
     }
 
@@ -279,6 +300,7 @@ fn run() -> Result<()> {
             }
         })
         .collect();
+    let mut cancelled = false;
     for (step, idx) in steps {
         if let Some(i) = idx {
             set_progress((100 * i / total).try_into().ok());
@@ -292,37 +314,38 @@ fn run() -> Result<()> {
             {
                 println!();
                 debug!("Interrupted (possibly with 'q' during retry prompt). Printing summary.");
+                cancelled = true;
                 break;
             }
             Err(error) => return Err(error),
         }
     }
 
-    if let Some(commands) = config.post_commands() {
+    // Runner acknowledges Ctrl+C before returning Interrupted. Remember
+    // that outcome through the summary even if the global flag was cleared.
+    if !cancelled && let Some(commands) = config.post_commands() {
         for (name, command) in commands {
+            if ctrlc::interrupted() {
+                break;
+            }
             report_status(Status::Working, Some(t!("Running step {step_name}", step_name = name)));
-            let result = generic::run_custom_command(name, command, &ctx);
-            runner.record_post_command(name, result);
+            let (result, facts) = summary::capture(|| generic::run_custom_command(name, command, &ctx));
+            runner.record_post_command(name, result, facts);
         }
     }
 
-    let mut failed = false;
+    cancelled |= ctrlc::interrupted();
+    let mut failed = cancelled;
 
     let report = runner.report();
     if !report.is_empty() {
         print_separator(t!("Summary"));
 
-        let mut skipped_missing_sudo = false;
-
-        for (key, result) in report {
-            if !failed && result.failed() {
-                failed = true;
-            }
-            if let StepResult::SkippedMissingSudo = result {
-                skipped_missing_sudo = true;
-            }
-            print_result(key, result);
-        }
+        failed |= report.iter().any(|(_, result, _)| result.failed());
+        let skipped_missing_sudo = report
+            .iter()
+            .any(|(_, result, _)| matches!(result, StepResult::SkippedMissingSudo));
+        summary::print(report, config.verbose(), config.show_skipped());
 
         if skipped_missing_sudo {
             print_warning(t!(
@@ -364,7 +387,7 @@ fn run() -> Result<()> {
         distribution.show_summary();
     }
 
-    if config.keep_at_end() {
+    if !cancelled && config.keep_at_end() {
         print_info(t!("\n(R)eboot\n(P)oweroff\n(S)hell\n(Q)uit"));
         report_status(Status::Blocked(BlockKind::Question), Some(t!("Choose an action")));
         loop {
@@ -397,9 +420,16 @@ fn run() -> Result<()> {
 
     if should_notify {
         notify_desktop(
-            if report.iter().any(|(_, result)| matches!(result, StepResult::Failure)) {
+            if report
+                .iter()
+                .any(|(_, result, _)| matches!(result, StepResult::Failure))
+            {
                 t!("Topgrade finished with errors")
-            } else if failed || report.iter().any(|(_, result)| matches!(result, StepResult::Ignored)) {
+            } else if failed
+                || report
+                    .iter()
+                    .any(|(_, result, _)| matches!(result, StepResult::Ignored))
+            {
                 t!("Topgrade finished with incomplete steps")
             } else if ctx.run_type().dry() {
                 t!("Topgrade dry run finished")
@@ -451,6 +481,8 @@ fn spawn_sudo_loop(
 }
 
 fn main() {
+    // Only Topgrade's messages use English. Preserve the caller's locale for child tools.
+    rust_i18n::set_locale("en");
     #[cfg(target_os = "macos")]
     if let Some(result) = studio::dispatch() {
         match result {

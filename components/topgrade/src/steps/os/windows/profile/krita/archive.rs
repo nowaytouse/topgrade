@@ -1,6 +1,7 @@
 use super::*;
-use std::io::{Read, Write};
-use zip::{ZipArchive, ZipWriter, write::SimpleFileOptions};
+use crate::maintenance::archive as package;
+use std::io::Write;
+use zip::{ZipWriter, write::SimpleFileOptions};
 
 pub(super) type Files = BTreeMap<String, Vec<u8>>;
 pub(super) const MANIFEST: &str = "META-INF/manifest.xml";
@@ -11,18 +12,7 @@ const NS: &str = "urn:oasis:names:tc:opendocument:xmlns:manifest:1.0";
 pub(super) const MIME: &[u8] = b"application/x-krita-resourcebundle";
 
 pub(super) fn safe(name: &str) -> bool {
-    !name.is_empty()
-        && name.split('/').all(|part| {
-            let stem = part.split('.').next().unwrap_or("").trim_end().to_ascii_uppercase();
-            !part.is_empty()
-                && !part.ends_with(['.', ' '])
-                && !part.contains(['\\', ':', '<', '>', '"', '|', '?', '*'])
-                && !part.chars().any(char::is_control)
-                && !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$")
-                && !((stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && stem[3..].chars().count() == 1
-                    && stem.ends_with(|c: char| c.is_ascii_digit() || "¹²³".contains(c)))
-        })
+    name.split('/').all(studio_core::input::portable_component)
 }
 pub(super) fn unpack(path: &Path, module: &str, out: &Path) -> Result<()> {
     let mut fork = false;
@@ -52,27 +42,16 @@ pub(super) fn unpack(path: &Path, module: &str, out: &Path) -> Result<()> {
 }
 fn read(path: &Path, mut left: u64, mut visit: impl FnMut(&str, Vec<u8>) -> Result<()>) -> Result<()> {
     plain(path)?;
-    let mut zip = ZipArchive::new(fs::File::open(path)?)?;
-    ensure!(zip.len() <= 50000, "Too many ZIP entries");
-    zip.validate_header_consistency()?;
-    let mut seen = BTreeSet::new();
+    let mut zip = package::open(crate::input::open_regular(path)?, 50_000)?;
     for i in 0..zip.len() {
-        let file = zip.by_index(i)?;
-        let raw = std::str::from_utf8(file.name_raw())?;
-        let key = raw.strip_suffix('/').unwrap_or(raw).to_owned();
-        ensure!(
-            safe(&key) && seen.insert(key.to_lowercase()) && !file.is_symlink(),
-            "Unsafe or duplicate archive entry"
-        );
+        let mut file = zip.by_index(i)?;
+        let key = package::inspect(&mut file)?;
+        ensure!(safe(&key), "Unsafe Krita archive entry");
         if file.is_dir() {
             continue;
         }
-        let size = file.size();
-        ensure!(size <= left, "Oversize resource archive");
-        left -= size;
         let mut data = Vec::new();
-        file.take(size + 1).read_to_end(&mut data)?;
-        ensure!(data.len() as u64 == size, "Invalid ZIP size");
+        package::copy(file, &mut data, &mut left, crate::ctrlc::interrupted)?;
         visit(&key, data)?;
     }
     Ok(())

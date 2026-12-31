@@ -11,40 +11,20 @@ pub(super) use tourbox::tourbox_beta;
 pub(super) use xcode_beta::xcode_beta;
 
 use color_eyre::eyre::{Context, ContextCompat, Result, bail, ensure};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde_json::Value;
 use std::{
-    ffi::CString,
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Seek},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{DirBuilderExt, OpenOptionsExt},
-    },
+    fs::{self, File},
     path::{Path, PathBuf},
-    process::{Command, ExitStatus, Stdio},
+    process::{Command, ExitStatus},
     time::{Duration, Instant},
 };
 
-use super::{check_dir, check_file, tool_command, wait_until};
+use super::{PLIST_LIMIT, tool_command};
 use crate::command::CommandExt as _;
 
 const APPLICATIONS: &str = "/Applications";
-const PLIST_LIMIT: u64 = 4 * 1024 * 1024;
 
-fn trusted_https(url: &str, hosts: &[&str]) -> bool {
-    let Some(authority) = url
-        .strip_prefix("https://")
-        .and_then(|rest| rest.split_once('/').map(|(host, _)| host))
-    else {
-        return false;
-    };
-    hosts.contains(&authority)
-        && url.len() <= 2048
-        && url
-            .bytes()
-            .all(|byte| byte.is_ascii_graphic() && !matches!(byte, b'\\' | b'#'))
-}
+use studio_core::network::{checked_redirect, trusted_https};
 
 fn retry_window(max_time: u64) -> u64 {
     (max_time * 2).min(180)
@@ -68,14 +48,50 @@ fn archive_stalls_are_bounded_without_cutting_short_healthy_transfers() {
     assert!(!listing.get_args().any(|arg| arg == "--speed-time"));
 }
 
-fn retry_delay(report: &str, retry: u32) -> Duration {
-    let backoff = Duration::from_secs(1 << retry);
-    let value = report.split('\n').nth(4).unwrap_or_default().trim();
-    let requested = value.parse::<u64>().ok().map(Duration::from_secs).or_else(|| {
-        let date = chrono::DateTime::parse_from_rfc2822(value).ok()?;
-        date.signed_duration_since(chrono::Utc::now()).to_std().ok()
-    });
-    requested.unwrap_or_default().max(backoff)
+fn retry_delay(report: &str, retry: u32) -> Option<Duration> {
+    let backoff = Duration::from_secs(1u64.checked_shl(retry)?);
+    // The single %header field hides a second Retry-After. Curl's
+    // header_json keeps every value and is available in the same versions.
+    let raw = report.splitn(5, '\n').nth(4).unwrap_or_default();
+    if raw.trim().is_empty() && report.starts_with("000\n") {
+        return Some(backoff);
+    }
+    let headers: std::collections::BTreeMap<String, Vec<String>> = studio_core::json::decode(raw.as_bytes()).ok()?;
+    let mut delay = None;
+    for (name, values) in headers {
+        if name.eq_ignore_ascii_case("content-range") || name.eq_ignore_ascii_case("location") {
+            return None;
+        }
+        if name.eq_ignore_ascii_case("retry-after") {
+            let [value] = values.as_slice() else {
+                return None;
+            };
+            if delay.is_some() {
+                return None;
+            }
+            delay = Some(studio_core::https::retry_after(value, std::time::SystemTime::now())?);
+        }
+    }
+    Some(delay.unwrap_or_default().max(backoff))
+}
+
+#[test]
+fn curl_retains_all_server_delay_values() {
+    let check = |json: &str| retry_delay(&format!("503\n0\n\n\n{json}\n"), 1);
+    assert_eq!(check("{}"), Some(Duration::from_secs(2)));
+    assert_eq!(check(r#"{"retry-after":["3"]}"#), Some(Duration::from_secs(3)));
+    for invalid in [
+        "",
+        "{",
+        r#"{"retry-after":["1","3"]}"#,
+        r#"{"Retry-After":["1"],"retry-after":["3"]}"#,
+        r#"{"retry-after":["1"],"retry-after":["3"]}"#,
+        r#"{"retry-after":[]}"#,
+        r#"{"content-range":["bytes 0-1/2"]}"#,
+        r#"{"location":["https://example.invalid"]}"#,
+    ] {
+        assert_eq!(check(invalid), None, "{invalid}");
+    }
 }
 
 // One curl process per attempt. macOS can mask a failure with exit 0, while
@@ -92,6 +108,10 @@ fn preview_transfer(
     loop {
         ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
         let (status, report, diagnostic) = attempt(fallback)?;
+        ensure!(
+            !crate::runner::transport_retry_blocked(&diagnostic),
+            "Preview download rejected at {host}"
+        );
         let mut lines = report.lines();
         let http = lines.next().unwrap_or_default();
         let bytes = lines.next();
@@ -103,7 +123,10 @@ fn preview_transfer(
         });
         ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
         let transient = (code == Some(28) && bytes == Some("0"))
-            || (code.is_none() && matches!(http, "408" | "429" | "500" | "502" | "503" | "504"));
+            || (code.is_none()
+                && http.len() == 3
+                && http.as_bytes().iter().all(u8::is_ascii_digit)
+                && http.parse::<u16>().is_ok_and(studio_core::https::temporary_status));
         let early_transport_failure = http == "000"
             && bytes == Some("0")
             && status.code().is_some()
@@ -114,11 +137,12 @@ fn preview_transfer(
         let retry_fallback = fallback && early_transport_failure && !fallback_retried;
         if ((!fallback && transient && retries < 2) || retry_fallback) && status.code().is_some() {
             let delay = retry_delay(&report, retries);
-            if let Some(next) = Instant::now().checked_add(delay).filter(|t| *t < retry_until) {
-                while let Some(left) = next.checked_duration_since(Instant::now()) {
-                    ensure!(!crate::ctrlc::interrupted(), "Preview download interrupted");
-                    std::thread::sleep(left.min(Duration::from_millis(100)));
-                }
+            if let Some(next) = delay
+                .and_then(|delay| Instant::now().checked_add(delay))
+                .filter(|t| *t < retry_until)
+            {
+                crate::ctrlc::backoff(next.saturating_duration_since(Instant::now()));
+                crate::ctrlc::check()?;
                 if Instant::now() < retry_until {
                     if retry_fallback {
                         fallback_retried = true;
@@ -249,6 +273,8 @@ fn preview_never_retries_certificate_errors_or_partial_downloads() {
 
     for (exit, report, stderr) in [
         (60, "000\n0\n", ""),
+        (35, "000\n0\n", "curl: (35) invalid peer certificate"),
+        (28, "000\n0\n", "curl: (28) forbidden after timeout"),
         (56, "000\n42\n", ""),
         (0, "200\n42\n", "curl: (18) partial file"),
     ] {
@@ -265,7 +291,10 @@ fn preview_never_retries_certificate_errors_or_partial_downloads() {
 #[test]
 fn preview_discards_only_errors_from_separate_failed_attempts() -> Result<()> {
     use std::os::unix::process::ExitStatusExt;
-    for (report, error) in [("000\n0\n\n\n\n", "curl: (28) timed out"), ("503\n0\n\n\n0\n", "")] {
+    for (report, error) in [
+        ("000\n0\n\n\n\n", "curl: (28) timed out"),
+        ("503\n0\n\n\n{\"retry-after\":[\"0\"]}\n", ""),
+    ] {
         let mut calls = 0;
         let result = preview_transfer(
             "example.test",
@@ -290,7 +319,12 @@ fn preview_discards_only_errors_from_separate_failed_attempts() -> Result<()> {
 #[test]
 fn preview_never_exceeds_retry_window_or_restarts_partial_transfers() {
     use std::os::unix::process::ExitStatusExt;
-    for (report, error) in [("200\n42\n\n\n\n", "curl: (28) stalled"), ("503\n0\n\n\n3600\n", "")] {
+    for (report, error) in [
+        ("200\n42\n\n\n\n", "curl: (28) stalled"),
+        ("503\n0\n\n\n{\"retry-after\":[\"3600\"]}\n", ""),
+        ("503\n0\n\n\n{\"retry-after\":[\"later\"]}\n", ""),
+        ("503\n0\n\n\n{\"retry-after\":[\"1,2\"]}\n", ""),
+    ] {
         let mut calls = 0;
         let result = preview_transfer(
             "example.test",
@@ -329,6 +363,8 @@ fn download_to(
         let mut curl = tool_command(Path::new("/usr/bin/curl"))?;
         curl.args([
             "--disable",
+            "--globoff",
+            "--no-location",
             "--silent",
             "--show-error",
             "--proto",
@@ -342,7 +378,7 @@ fn download_to(
         .arg(path)
         .args([
             "--write-out",
-            "%{http_code}\n%{size_download}\n%{redirect_url}\n%header{last-modified}\n%header{retry-after}\n",
+            "%{http_code}\n%{size_download}\n%{redirect_url}\n%header{last-modified}\n%{header_json}\n",
         ]);
         if head {
             // HEAD advertises artifact bytes; limit still bounds the saved header file.
@@ -373,14 +409,10 @@ fn download_to(
         let bytes = lines.next().context("Missing preview transfer size")?.parse::<u64>()?;
         let redirect = lines.next().unwrap_or_default();
         let modified = lines.next().unwrap_or_default();
-        if matches!(status, "301" | "302" | "303" | "307" | "308") {
-            url = redirect.to_owned();
+        if let Some(next) = checked_redirect(status, redirect, hosts)? {
+            url = next.to_owned();
             continue;
         }
-        ensure!(
-            status == "200" && redirect.is_empty(),
-            "Unexpected preview download HTTP status {status}"
-        );
         let downloaded = fs::symlink_metadata(path)?;
         ensure!(
             downloaded.is_file() && downloaded.len() > 0 && downloaded.len() <= limit,
@@ -412,19 +444,7 @@ fn running(app: &Path, executable_suffix: &str) -> Result<bool> {
 }
 
 fn private_path(home: &Path, relative: &str) -> Result<PathBuf> {
-    let mut path = home.to_owned();
-    for component in Path::new(relative).components() {
-        let std::path::Component::Normal(name) = component else {
-            bail!("Invalid preview updater directory");
-        };
-        path.push(name);
-        if let Err(error) = DirBuilder::new().mode(0o700).create(&path)
-            && error.kind() != io::ErrorKind::AlreadyExists
-        {
-            return Err(error.into());
-        }
-        check_dir(&path, false)?;
-    }
+    let path = crate::input::owned_directories(home, Path::new(relative), true)?;
     ensure!(
         path.canonicalize()? == path,
         "Preview updater directory is not canonical"
@@ -434,69 +454,18 @@ fn private_path(home: &Path, relative: &str) -> Result<PathBuf> {
 
 fn lock(home: &Path, name: &str) -> Result<File> {
     let path = private_path(home, ".cache")?.join(name);
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)?;
     // Earlier updaters created these empty lock files with the account's umask.
-    check_file(&file, &path, false, 0)?;
-    file.try_lock().wrap_err("Another preview update is running")?;
-    Ok(file)
+    studio_core::locking::lock_legacy_empty(&path).wrap_err("Cannot acquire the preview update lock")
 }
 
 fn bounded_output(command: &mut Command, timeout: Duration, limit: u64) -> Result<(ExitStatus, String, String)> {
-    let mut stdout = tempfile::tempfile()?;
-    let mut stderr = tempfile::tempfile()?;
-    let mut child = command
-        .stdout(Stdio::from(stdout.try_clone()?))
-        .stderr(Stdio::from(stderr.try_clone()?))
-        .spawn_checked()?;
-    let Some(status) = wait_until(&mut child, Instant::now() + timeout)? else {
-        let _ = child.kill();
-        child.wait().wrap_err("Reap timed-out preview updater probe")?;
-        bail!("Preview updater probe timed out");
-    };
-    let read = |file: &mut File| -> Result<String> {
-        ensure!(
-            file.metadata()?.len() <= limit,
-            "Preview updater output exceeds its limit"
-        );
-        file.rewind()?;
-        let mut bytes = Vec::new();
-        file.take(limit + 1).read_to_end(&mut bytes)?;
-        ensure!(bytes.len() as u64 <= limit, "Preview updater output exceeds its limit");
-        Ok(String::from_utf8(bytes)?)
-    };
-    Ok((status, read(&mut stdout)?, read(&mut stderr)?))
+    let output = super::readback(command, timeout, limit, None)?;
+    Ok((output.status, output.stdout, output.stderr))
 }
 
 fn plist(path: &Path) -> Result<Value> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)?;
-    ensure!(
-        file.metadata()?.is_file() && file.metadata()?.len() <= PLIST_LIMIT && path.canonicalize()? == path,
-        "Unsafe application property list: {}",
-        path.display()
-    );
-    let (status, stdout, _) = bounded_output(
-        tool_command(Path::new("/usr/bin/plutil"))?
-            .args(["-convert", "json", "-o", "-", "--", "-"])
-            .stdin(Stdio::from(file)),
-        Duration::from_secs(15),
-        PLIST_LIMIT,
-    )?;
-    ensure!(
-        status.success(),
-        "Application property list is invalid: {}",
-        path.display()
-    );
-    Ok(serde_json::from_str(&stdout)?)
+    let text = super::plist_output(path, &["-convert", "json", "-o", "-"])?;
+    crate::strict_json::parse(text.as_bytes())
 }
 
 fn field(info: &Value, key: &str) -> Result<String> {
@@ -558,16 +527,4 @@ fn team(app: &Path) -> Result<String> {
     Ok(teams[0].into())
 }
 
-pub(super) fn move_exclusive(source: &Path, target: &Path) -> Result<()> {
-    let source = CString::new(source.as_os_str().as_bytes())?;
-    let target_name = CString::new(target.as_os_str().as_bytes())?;
-    // Both paths are on the same volume, and Darwin commits the no-replace rename atomically.
-    let result = unsafe { nix::libc::renamex_np(source.as_ptr(), target_name.as_ptr(), nix::libc::RENAME_EXCL) };
-    ensure!(
-        result == 0,
-        "Could not move into {}: {}",
-        target.display(),
-        io::Error::last_os_error()
-    );
-    Ok(())
-}
+pub(super) use crate::maintenance::state::move_exclusive;

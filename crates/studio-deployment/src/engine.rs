@@ -1,3 +1,4 @@
+use crate::backup::installed_npm;
 use crate::{
     DeploymentEvent, DeploymentPlan, Detection, Task,
     process::{Invocation, Output, Runner},
@@ -53,18 +54,11 @@ fn invocation(tools: &Tools, task: &Task, inspect: bool) -> Result<Invocation> {
     let (program, args) = match task.kind.as_str() {
         "package" => {
             let id = task.package_id.as_ref().context("Missing package ID")?;
-            let mut args = vec![
-                if inspect { "list" } else { "install" }.into(),
-                "--id".into(),
-                id.clone(),
-                "--exact".into(),
-                "--source".into(),
-                "winget".into(),
-                "--disable-interactivity".into(),
-            ];
-            if !inspect {
-                args.extend(["--silent".into(), "--no-upgrade".into()]);
-            }
+            let args = studio_core::winget::Source::Community
+                .exact(id, !inspect)
+                .into_iter()
+                .map(str::to_owned)
+                .collect();
             (tools.winget.clone().context("WinGet unavailable. Install or register Microsoft's App Installer using https://learn.microsoft.com/windows/package-manager/winget/ ; this app never bootstraps a package manager")?,args)
         }
         "feature" => {
@@ -161,88 +155,30 @@ fn developer_invocation(tools: &Tools, task: &Task, inspect: bool) -> Result<Inv
             let root = tool
                 .cargo_root
                 .context("Missing fixed Cargo install root")?;
-            ensure!(root.is_absolute(), "Cargo install root must be absolute");
-            let mut args = vec![
-                "install".into(),
-                "--root".into(),
-                root.to_string_lossy().into_owned(),
-            ];
             if inspect {
-                args.push("--list".into());
+                crate::cargo_tools::list_args(&root)?
             } else {
-                args.extend([
-                    "--locked".into(),
-                    "--registry".into(),
-                    "crates-io".into(),
-                    id.into(),
-                ]);
+                crate::cargo_tools::install_args(&root, id, None, None)?
             }
-            args
         }
-        "uv" => {
-            let mut args = vec![
-                "tool".into(),
-                if inspect { "list" } else { "install" }.into(),
-                "--no-config".into(),
-                "--no-progress".into(),
-                "--color".into(),
-                "never".into(),
-            ];
-            if !inspect {
-                args.extend(["--no-python-downloads".into(), id.into()]);
-            }
-            args
-        }
+        "uv" if inspect => crate::python_tools::list_args(),
+        "uv" => crate::python_tools::install_args(id, None),
         "npm" => {
             let cli = tool.npm_cli.context("Missing official npm-cli.js")?;
             let prefix = tool.npm_prefix.context("Missing fixed user npm prefix")?;
-            ensure!(
-                cli.is_absolute() && prefix.is_absolute(),
-                "npm CLI and user prefix must be absolute"
-            );
-            let mut args = vec![
-                cli.to_string_lossy().into_owned(),
-                if inspect { "ls" } else { "install" }.into(),
-                "--global".into(),
-                "--prefix".into(),
-                prefix.to_string_lossy().into_owned(),
-                "--registry=https://registry.npmjs.org/".into(),
-                "--userconfig=NUL".into(),
-                // Distinct null-device spellings avoid npm rejecting duplicate config sources.
-                "--globalconfig=NUL.ltsc-global".into(),
-                "--no-audit".into(),
-                "--no-fund".into(),
-                "--no-update-notifier".into(),
-                "--no-progress".into(),
-                "--color=false".into(),
-                "--ignore-scripts".into(),
-            ];
             if inspect {
-                args.extend(["--json".into(), "--depth=0".into(), "--long".into()]);
+                crate::npm_tools::list_args(&cli, &prefix)?
             } else {
-                args.extend(["--".into(), id.into()]);
+                crate::npm_tools::install_args(&cli, &prefix, id, None)?
             }
-            args
         }
         "vscode" => {
             let cli = tool.vscode_cli.context("Missing official VS Code cli.js")?;
-            ensure!(
-                cli.is_absolute(),
-                "VS Code cli.js must have an absolute path"
-            );
-            let mut args = vec![
-                cli.to_string_lossy().into_owned(),
-                if inspect {
-                    "--list-extensions"
-                } else {
-                    "--install-extension"
-                }
-                .into(),
-            ];
-            if !inspect {
-                args.push(id.into());
+            if inspect {
+                crate::vscode_tools::list_args(&cli)?
+            } else {
+                crate::vscode_tools::install_args(&cli, id, None, false)?
             }
-            args
         }
         _ => anyhow::bail!("Unsupported developer provider"),
     };
@@ -258,167 +194,7 @@ fn installed_developer(task: &Task, stdout: &str) -> Result<bool> {
         .package_id
         .as_deref()
         .context("Missing developer package ID")?;
-    let mut found = false;
-    let mut listed_header = false;
-    for raw in stdout.lines().filter(|line| !line.trim().is_empty()) {
-        if task.kind == "vscode" {
-            let id = raw.trim();
-            ensure!(
-                crate::developer_ids::valid("vscode", id),
-                "VS Code returned an unrecognized extension list line"
-            );
-            found |= id.eq_ignore_ascii_case(wanted);
-        } else {
-            if raw.starts_with(char::is_whitespace) || (task.kind == "uv" && raw.starts_with('-')) {
-                ensure!(
-                    listed_header,
-                    "Provider listed an executable without its package identity"
-                );
-                continue;
-            }
-            let line = raw.trim();
-            let Some((id, version)) = line.split_once(" v") else {
-                anyhow::bail!("Provider returned an unrecognized installed-tool list line");
-            };
-            ensure!(
-                crate::developer_ids::valid(&task.kind, id)
-                    && version.as_bytes().first().is_some_and(u8::is_ascii_digit)
-                    && (task.kind != "cargo" || line.ends_with(':')),
-                "Malformed installed-tool identity or version"
-            );
-            listed_header = true;
-            // Cargo crate IDs are exact; Python distribution names normalize [-_.].
-            found |= if task.kind == "uv" {
-                normalize_python(id) == normalize_python(wanted)
-            } else {
-                id == wanted
-            };
-        }
-    }
-    Ok(found)
-}
-#[derive(serde::Deserialize)]
-struct NpmList {
-    path: String,
-    #[serde(default, deserialize_with = "npm_dependencies")]
-    dependencies: std::collections::BTreeMap<String, NpmPackage>,
-    #[serde(default)]
-    problems: Vec<String>,
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    #[serde(default)]
-    invalid: Option<serde_json::Value>,
-    #[serde(default)]
-    missing: bool,
-}
-#[derive(serde::Deserialize)]
-struct NpmPackage {
-    name: String,
-    version: String,
-    path: String,
-    #[serde(default)]
-    resolved: Option<String>,
-    #[serde(default)]
-    link: bool,
-    #[serde(default)]
-    problems: Vec<String>,
-    #[serde(default)]
-    error: Option<serde_json::Value>,
-    #[serde(default)]
-    invalid: Option<serde_json::Value>,
-    #[serde(default)]
-    missing: bool,
-}
-fn npm_dependencies<'de, D: serde::Deserializer<'de>>(
-    deserializer: D,
-) -> std::result::Result<std::collections::BTreeMap<String, NpmPackage>, D::Error> {
-    struct UniquePackages;
-    impl<'de> serde::de::Visitor<'de> for UniquePackages {
-        type Value = std::collections::BTreeMap<String, NpmPackage>;
-        fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            formatter.write_str("an object of unique npm package identities")
-        }
-        fn visit_map<M: serde::de::MapAccess<'de>>(
-            self,
-            mut map: M,
-        ) -> std::result::Result<Self::Value, M::Error> {
-            let mut packages = std::collections::BTreeMap::new();
-            while let Some((name, package)) = map.next_entry::<String, NpmPackage>()? {
-                if packages.insert(name, package).is_some() {
-                    return Err(serde::de::Error::custom("Duplicate npm package identity"));
-                }
-            }
-            Ok(packages)
-        }
-    }
-    deserializer.deserialize_map(UniquePackages)
-}
-fn npm_path_matches(actual: &str, expected: &str) -> bool {
-    actual
-        .replace('\\', "/")
-        .trim_end_matches('/')
-        .eq_ignore_ascii_case(expected.replace('\\', "/").trim_end_matches('/'))
-}
-fn installed_npm(wanted: &str, stdout: &str, prefix: &str) -> Result<bool> {
-    let list: NpmList =
-        serde_json::from_str(stdout).context("Parse complete npm ls --json --long output")?;
-    ensure!(
-        npm_path_matches(&list.path, prefix),
-        "npm inspected a different global prefix"
-    );
-    ensure!(
-        list.error.is_none() && list.invalid.is_none() && !list.missing && list.problems.is_empty(),
-        "npm reported an incomplete or invalid installed-package tree"
-    );
-    for (id, package) in &list.dependencies {
-        ensure!(
-            crate::developer_ids::valid("npm", id)
-                && package.name == *id
-                && !package.version.is_empty()
-                && package.version.len() <= 128
-                && package.version.as_bytes()[0].is_ascii_digit()
-                && package
-                    .version
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || b".+-".contains(&b))
-                && npm_path_matches(
-                    &package.path,
-                    &format!("{}/node_modules/{id}", prefix.trim_end_matches(['/', '\\']))
-                )
-                && !package.link
-                && !package.resolved.as_deref().is_some_and(|resolved| resolved
-                    .starts_with("file:")
-                    || resolved.starts_with("link:"))
-                && package.error.is_none()
-                && package.invalid.is_none()
-                && !package.missing
-                && package.problems.is_empty(),
-            "npm returned an incomplete, invalid or mismatched installed-package identity"
-        );
-    }
-    Ok(list.dependencies.contains_key(wanted))
-}
-pub(crate) fn npm_inventory(stdout: &str, prefix: &str) -> Result<Vec<(String, String)>> {
-    installed_npm("", stdout, prefix)?;
-    let list: NpmList = serde_json::from_str(stdout)?;
-    Ok(list
-        .dependencies
-        .into_iter()
-        .map(|(name, package)| (name, package.version))
-        .collect())
-}
-fn normalize_python(value: &str) -> String {
-    let mut normalized = String::new();
-    for c in value.chars() {
-        if matches!(c, '-' | '_' | '.') {
-            if !normalized.ends_with('-') {
-                normalized.push('-');
-            }
-        } else {
-            normalized.push(c.to_ascii_lowercase());
-        }
-    }
-    normalized
+    crate::backup::installed_developer(&task.kind, wanted, stdout)
 }
 fn complete_output(output: &Output) -> Result<()> {
     ensure!(
@@ -478,6 +254,10 @@ pub(crate) fn detect(
             "Developer provider inspection failed, not an absent tool: {}",
             output.diagnostic()
         );
+        ensure!(
+            crate::process::clean_inventory(&task.kind, &command.args, &output),
+            "Unexpected developer inventory diagnostic"
+        );
         let installed = if task.kind == "npm" {
             let prefix = command
                 .args
@@ -500,25 +280,24 @@ pub(crate) fn detect(
             "not_installed"
         }
     } else if task.kind == "package" {
-        // Microsoft AppInstallerErrors.h: NO_APPLICATIONS_FOUND, not arbitrary nonzero.
-        if output.code == 0x8a150014 {
-            "not_installed"
-        } else {
-            ensure!(
-                output.code == 0,
-                "WinGet list failed (not an absent package): {}",
-                output.diagnostic()
-            );
-            let id = task.package_id.as_deref().context("Missing package ID")?;
-            ensure!(
-                output
-                    .stdout
-                    .lines()
-                    .any(|line| line.split_whitespace().any(|token| token == id)),
-                "WinGet list returned success without the exact package ID; installed state is unverified: {}",
-                output.diagnostic()
-            );
-            "installed"
+        let id = task.package_id.as_deref().context("Missing package ID")?;
+        match studio_core::winget::listed(
+            studio_core::winget::Source::Community,
+            id,
+            output.code,
+            &output.stdout,
+            &output.stderr,
+        )
+        .with_context(|| format!("Could not verify WinGet inventory. {}", output.diagnostic()))?
+        {
+            Some(package) => {
+                ensure!(
+                    package.id.as_str() == id,
+                    "Unexpected WinGet package spelling"
+                );
+                "installed"
+            }
+            None => "not_installed",
         }
     } else {
         ensure!(
@@ -537,8 +316,7 @@ pub(crate) fn detect(
 fn checked_success(task: &Task, output: &Output) -> Result<bool> {
     complete_output(output)?;
     let reboot = completed_with_reboot(task, output.code);
-    let already =
-        task.kind == "package" && matches!(output.code, 0x8a150061 | 0x8a15010d | 0x8a15002b);
+    let already = task.kind == "package" && studio_core::winget::already_installed(output.code);
     ensure!(
         output.code == 0 || reboot || already,
         "Task command failed: {}. No installer/provider agreements are automatically accepted; review the provider prerequisite and recorded output before retrying.",
@@ -625,7 +403,7 @@ pub(crate) fn run_plan(
             };
             log(
                 history,
-                serde_json::json!({"event":"intent","task_id":task.id,"program":command.program,"args":command.args,"environment":if command.vscode_node {"ELECTRON_RUN_AS_NODE=1; VSCODE_DEV and VSCODE_PORTABLE removed"}else if command.npm_node {"NPM_CONFIG_*, NODE_OPTIONS and NODE_PATH removed; user/global npmrc disabled; fixed user prefix and registry; lifecycle scripts disabled"}else if crate::pip::is_invocation(&command) {"PIP_* and PYTHON* removed; PIP_CONFIG_FILE=nul; NETRC=nul; -E -P; user-site enabled; public PyPI wheels only; no Python/pip bootstrap or PATH changes"}else{"inherited"},"warning":"No automatic rollback. OS servicing and installer descendants may continue after cancellation."}),
+                serde_json::json!({"event":"intent","task_id":task.id,"program":studio_core::diagnostics::text(&command.program.to_string_lossy()),"args":studio_core::diagnostics::arguments(&command.args),"environment":if command.vscode_node {"ELECTRON_RUN_AS_NODE=1; VSCODE_DEV and VSCODE_PORTABLE removed"}else if command.npm_node {"NPM_CONFIG_*, NODE_OPTIONS and NODE_PATH removed; user/global npmrc disabled; fixed user prefix and registry; lifecycle scripts disabled"}else if crate::pip::is_invocation(&command) {"PIP_* and PYTHON* removed; PIP_CONFIG_FILE=nul; NETRC=nul; -E -P; user-site enabled; public PyPI wheels only; no Python/pip bootstrap or PATH changes"}else{"inherited"},"warning":"No automatic rollback. OS servicing and installer descendants may continue after cancellation."}),
             )?;
             if cancel.load(Ordering::Acquire) {
                 return Ok((false, "cancelled before command".into()));
@@ -642,7 +420,7 @@ pub(crate) fn run_plan(
                 .run(&command, cancel)
                 .context("Run deployment command; task may have partially changed the system")?;
             outcome.restart_required |= any_reboot_required(task, output.code);
-            // Preserve captured output even for timeout, cancellation and nonzero exit.
+            // Preserve filtered diagnostics even for timeout, cancellation and nonzero exit.
             log(
                 history,
                 serde_json::json!({"event":"command_result","task_id":task.id,"detail":output.diagnostic()}),
@@ -719,7 +497,11 @@ pub(crate) fn run_plan(
             Err(error) => {
                 outcome.cancelled = cancel.load(Ordering::Acquire);
                 outcome.failed = usize::from(!outcome.cancelled);
-                outcome.detail = format!("{}: {error:#}", task.title);
+                outcome.detail = format!(
+                    "{}: {}",
+                    task.title,
+                    studio_core::diagnostics::error_chain(&error)
+                );
                 log(
                     history,
                     serde_json::json!({"event":if outcome.cancelled {"cancelled"}else{"failed"},"task_id":task.id,"detail":outcome.detail,"partial_state_possible":true}),
@@ -885,6 +667,115 @@ mod tests {
         assert!(log.values.iter().any(|v| v["event"] == "intent"));
     }
     #[test]
+    fn deployment_evidence_masks_diagnostics_after_parsing_and_preserves_exit_status() {
+        let p = plan("package");
+        let id = p.tasks[0].package_id.as_ref().unwrap();
+        let mut command = output(0, "安装成功").unwrap();
+        command.stderr = "Authori\x1b[0mzation: Bearer fixture-value".into();
+        let verified = output(
+            0,
+            &format!(
+                "Cookie: fixture-value\nName ID Version Source\n-----------------------\nName {id} 1.0 winget"
+            ),
+        );
+        let mut fake = Fake {
+            outputs: VecDeque::from([output(0x8a150014, ""), Ok(command), verified]),
+            calls: vec![],
+            cancel: None,
+        };
+        let mut log = Log::default();
+        let out = run_plan(
+            &p,
+            &tools(),
+            &mut fake,
+            &mut log,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.completed, 1);
+        let evidence = serde_json::to_string(&log.values).unwrap();
+        assert!(!evidence.contains("fixture-value"));
+        assert!(evidence.contains("安装成功") && evidence.contains("exit=0x00000000"));
+        assert_eq!(evidence.matches("<redacted>").count(), 2);
+        fake.outputs
+            .push_back(Err(anyhow::anyhow!("token=fixture-value")));
+        let out = run_plan(
+            &p,
+            &tools(),
+            &mut fake,
+            &mut log,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(out.failed, 1);
+        assert!(!out.detail.contains("fixture-value"));
+        assert!(
+            !serde_json::to_string(&log.values)
+                .unwrap()
+                .contains("fixture-value")
+        );
+    }
+    #[test]
+    fn extra_inventory_rows_block_prerequisites_without_leaking_their_diagnostics() {
+        let p = plan("package");
+        let id = p.tasks[0].package_id.as_ref().unwrap();
+        let mut fake = Fake {
+            outputs: VecDeque::from([output(
+                0,
+                &format!(
+                    "Name ID Version Source\n-----------------------\nName {id} 1.0 winget\nCookie: fixture-value"
+                ),
+            )]),
+            calls: vec![],
+            cancel: None,
+        };
+        let mut log = Log::default();
+        let result = run_plan(
+            &p,
+            &tools(),
+            &mut fake,
+            &mut log,
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fake.calls.len(), 1);
+        assert_eq!((result.completed, result.failed), (0, 1));
+        assert!(!result.detail.contains("fixture-value"));
+        assert!(
+            !serde_json::to_string(&log.values)
+                .unwrap()
+                .contains("fixture-value")
+        );
+    }
+    #[test]
+    fn ambiguous_package_columns_stop_deployment_before_install() {
+        let p = plan("package");
+        let id = p.tasks[0].package_id.as_ref().unwrap();
+        let table = format!(
+            "Name ID Version Source\n-----------------------\nDemo {id} 9vendor.other 1.2.3 winget"
+        );
+        let mut fake = Fake {
+            outputs: VecDeque::from([output(0, &table)]),
+            calls: vec![],
+            cancel: None,
+        };
+        let result = run_plan(
+            &p,
+            &tools(),
+            &mut fake,
+            &mut Log::default(),
+            &Arc::new(AtomicBool::new(false)),
+            None,
+        )
+        .unwrap();
+        assert_eq!(fake.calls.len(), 1);
+        assert_eq!(fake.calls[0].args[0], "list");
+        assert_eq!((result.completed, result.failed), (0, 1));
+    }
+    #[test]
     fn successful_package_requires_exact_id_and_never_accepts_terms() {
         let p = plan("package");
         let id = p.tasks[0].package_id.as_ref().unwrap();
@@ -892,7 +783,12 @@ mod tests {
             outputs: VecDeque::from([
                 output(0x8a150014, ""),
                 output(0, "done"),
-                output(0, &format!("Name {id} 1.0 winget")),
+                output(
+                    0,
+                    &format!(
+                        "Name ID Version Source\n-----------------------\nName {id} 1.0 winget"
+                    ),
+                ),
             ]),
             calls: vec![],
             cancel: None,
@@ -1192,6 +1088,13 @@ mod tests {
             ]
         );
         assert!(vscode.vscode_node);
+        let list = invocation(
+            &tools(),
+            &developer_task("vscode", "rust-lang.rust-analyzer"),
+            true,
+        )
+        .unwrap();
+        assert_eq!(&list.args[1..], ["--list-extensions", "--show-versions"]);
         for kind in ["cargo", "uv", "vscode"] {
             assert!(invocation(&tools(), &developer_task(kind, "--version"), false).is_err());
         }
@@ -1214,8 +1117,8 @@ mod tests {
             (
                 "vscode",
                 "ms-python.python",
-                "ms-python.python\n",
-                "ms-python.python-debugger\n",
+                "MS-Python.python@1.2.3\n",
+                "ms-python.python-debugger@1.2.3\n",
             ),
         ] {
             let task = developer_task(kind, id);
@@ -1238,6 +1141,56 @@ mod tests {
             );
         }
     }
+    #[test]
+    fn detection_rejects_incomplete_lists_even_when_the_requested_identity_is_present() -> Result<()>
+    {
+        for (kind, id, listed, duplicate, malformed) in [
+            (
+                "vscode",
+                "ms-python.python",
+                "ms-python.python@1.2.3\n",
+                "MS-Python.Python@1.2.3\n",
+                "ms-python.other\n",
+            ),
+            (
+                "cargo",
+                "ripgrep",
+                "ripgrep v14.0.0:\n    rg\n",
+                "ripgrep v14.1.0:\n",
+                "other vunknown1:\n",
+            ),
+            (
+                "uv",
+                "pre-commit",
+                "pre_commit v4.0.0\n- pre-commit\n",
+                "Pre._Commit v1.0\n",
+                "other vunknown1\n",
+            ),
+        ] {
+            let task = developer_task(kind, id);
+            for extra in [duplicate, malformed] {
+                assert!(installed_developer(&task, &format!("{listed}{extra}")).is_err());
+            }
+            let mut result = output(0, listed)?;
+            result.stderr = "private diagnostic".into();
+            let mut runner = Fake {
+                outputs: VecDeque::from([Ok(result)]),
+                calls: vec![],
+                cancel: None,
+            };
+            let err = detect(
+                &task,
+                &tools(),
+                &mut runner,
+                &Arc::new(AtomicBool::new(false)),
+            )
+            .err()
+            .unwrap();
+            assert!(!err.to_string().contains("private"));
+        }
+        Ok(())
+    }
+
     #[test]
     fn developer_zero_exit_requires_readback_and_cancellation_is_partial() {
         for kind in ["cargo", "uv", "vscode"] {
@@ -1316,8 +1269,16 @@ mod tests {
                     "--prefix",
                     npm_prefix.to_str().unwrap(),
                     "--registry=https://registry.npmjs.org/",
-                    "--userconfig=NUL",
-                    "--globalconfig=NUL.ltsc-global",
+                    if cfg!(windows) {
+                        "--userconfig=NUL"
+                    } else {
+                        "--userconfig=/dev/null"
+                    },
+                    if cfg!(windows) {
+                        "--globalconfig=NUL.ltsc-global"
+                    } else {
+                        "--globalconfig=/dev/null.ltsc-global"
+                    },
                     "--no-audit",
                     "--no-fund",
                     "--no-update-notifier",
@@ -1327,9 +1288,21 @@ mod tests {
                 ]
             );
             if inspect {
-                assert_eq!(&command.args[14..], ["--json", "--depth=0", "--long"]);
+                assert_eq!(
+                    &command.args[14..],
+                    [
+                        "--strict-ssl=true",
+                        "--json",
+                        "--depth=0",
+                        "--long",
+                        "--offline"
+                    ]
+                );
             } else {
-                assert_eq!(&command.args[14..], ["--", "@scope/tool"]);
+                assert_eq!(
+                    &command.args[14..],
+                    ["--strict-ssl=true", "--no-save", "--", "@scope/tool"]
+                );
             }
         }
         fn missing(_: &str) -> Result<DeveloperTool> {
@@ -1412,10 +1385,6 @@ mod tests {
         ] {
             assert!(installed_npm("tool", text, "/user/npm").is_err(), "{text}");
         }
-        assert!(npm_path_matches(
-            r"C:\Users\User\AppData\Roaming\npm",
-            "c:/users/user/appdata/roaming/npm/"
-        ));
     }
     #[test]
     fn npm_install_zero_exit_requires_readback_and_existing_tools_are_preserved() {
@@ -1742,7 +1711,13 @@ mod tests {
                 self.calls += 1;
                 if self.calls == 1 {
                     assert_eq!(RESOLVED.load(Ordering::Relaxed), 0);
-                    output(0, &self.package)
+                    output(
+                        0,
+                        &format!(
+                            "Name ID Version Source\n-----------------------\nName {} 1.0 winget",
+                            self.package
+                        ),
+                    )
                 } else {
                     assert!(RESOLVED.load(Ordering::Relaxed) > 0);
                     output(0, "ripgrep v14.1.0:\n    rg\n")

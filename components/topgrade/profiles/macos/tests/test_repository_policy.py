@@ -95,5 +95,35 @@ class RepositoryPolicyTests(unittest.TestCase):
         self.policy.mkdir()
         self.assert_rejected_before_execution()
 
+    def test_cache_and_temp_boundaries_precede_git_discovery_and_snapshots(self):
+        tagged = self.root / "scratch"
+        scratch = self.repo / "builder"
+        cache = self.repo / "custom cache"
+        for parent in (tagged, scratch, cache):
+            nested = parent / "sdists-v11"
+            nested.mkdir(parents=True)
+            (nested / ".git").touch()
+            (nested / "Cargo.lock").touch()
+        tag = "Signature: 8a477f597d28d172789f06886806bc55\\n# synthetic"
+        (tagged / "CACHEDIR.TAG").write_text(tag)
+        project = self.root / "tmp"
+        project.mkdir()
+        (project / ".git").write_text("gitdir: ../control/worktrees/tmp")
+        (project / "CACHEDIR.TAG").write_text("Signature: invalid")
+        with mock.patch.dict(os.environ, UV_CACHE_DIR=str(cache), TMPDIR=str(scratch)):
+            self.assertEqual(rolling.discover_repos([self.root], 4), [project])
+            self.assertEqual(rolling.discover_repos([scratch], 1), [scratch / "sdists-v11"])
+            self.assertEqual(list(rolling.snapshot(self.repo)), ["Cargo.toml"])
+            (self.repo / "uv.lock").touch()
+            self.assertIn("uv.lock", rolling.snapshot(self.repo))
+
+    def test_false_cache_markers_do_not_hide_real_dependency_failures(self):
+        nested = self.repo / "uv-cache"
+        nested.mkdir()
+        (nested / "CACHEDIR.TAG").symlink_to("not-a-marker")
+        (nested / "Cargo.lock").symlink_to("missing")
+        with self.assertRaises(OSError):
+            rolling.snapshot(self.repo)
+
 if __name__=="__main__":
     unittest.main()

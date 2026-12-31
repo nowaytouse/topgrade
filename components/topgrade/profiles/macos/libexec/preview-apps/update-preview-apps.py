@@ -1440,6 +1440,7 @@ def main() -> int:
     ap = argparse.ArgumentParser(description="Official preview macOS applications updater")
     ap.add_argument("--version", action="version", version="Preview Apps Workflow " + VERSION)
     ap.add_argument("--topgrade", action="store_true", help="Update Krita Next only; separate Topgrade commands own TourBox Beta and BetterDisplay")
+    ap.add_argument("--enable-krita-updates", action="store_true", help="Explicitly enable this legacy --topgrade invocation")
     ap.add_argument("--initialize", action="store_true", help="One-time safe Krita bootstrap by matching the installed signed app to official DMG; does not replace a mismatching app")
     ap.add_argument("--check", action="store_true", help="Read-only check (default)")
     ap.add_argument("--apply", action="store_true", help="Install newer Krita Next if previously bootstrapped")
@@ -1466,6 +1467,11 @@ def main() -> int:
         ap.error("--allow-unsigned-krita must be combined with --initialize or --bootstrap-krita")
     if args.topgrade and (args.ack_tourbox or args.apply_tourbox or args.open_tourbox or args.enable_betterdisplay_auto):
         ap.error("--topgrade updates only Krita; use dedicated TourBox/BetterDisplay updater for other apps")
+    if args.enable_krita_updates and not args.topgrade:
+        ap.error("--enable-krita-updates requires --topgrade")
+    if args.topgrade and not args.enable_krita_updates:
+        print("Krita Next: SKIPPED (updates frozen; pass --enable-krita-updates to opt in)")
+        return 0
     if args.enable_betterdisplay_auto and not args.topgrade:
         try:
             betterdisplay_native_auto()

@@ -1,6 +1,6 @@
 # 开发环境重部署（0.10 Unreleased）
 
-重部署先保存明确的安装请求，再执行并回读结果。已有包的观测版本是清单证据；它本身不构成安装锁文件。当前接入 Homebrew、rustup、mise core、uv、macOS 固定来源 Cargo CLI 工具和 Windows 可信部署适配器，并输出对应原生格式。
+重部署先保存明确的安装请求，再执行并回读结果。已有包的观测版本是清单证据；它本身不构成安装锁文件。当前接入 Homebrew、rustup、mise core、uv、三平台固定来源 Cargo CLI 工具和 Windows 可信部署适配器，并输出对应原生格式。
 
 ## Homebrew：补齐、滚动和 HEAD
 
@@ -16,15 +16,21 @@ HEAD Brewfile 使用 `brew "name", args: ["HEAD"]`；不解析或执行外来 Ru
 
 滚动请求会随上游变化；当前仓库元数据及缓存决定可解析版本，不保证捕获到网络上此刻最新提交。--no-upgrade 也不阻止安装所需依赖发生变化。各策略都先保存基线和请求，再记录成功、失败或取消；没有自动回滚，取消后子安装器或部分变更可能仍存在。
 
-## Rust：跨 macOS 与 Windows 的原生渠道重部署
+## macOS、Windows 与 Linux 的本机工具
 
-Rust 请求独立保存为严格验证的 JSON。接受 `stable`、`beta`、`nightly`、精确 `x.y.z` 和有日期的 `nightly-YYYY-MM-DD`；不接受命令、路径、URL、主机后缀或自定义工具链。捕获已安装工具链时仅保存可移植渠道身份，不把本机架构后缀带到另一台机器。
+图形界面的环境配置页在三个系统上均可读取现有 Rustup、uv 与 mise 清单。手动审核并逐项确认后才启动部署。每个工作线程使用与 CLI 相同的维护锁。执行前记录网络策略、清单和请求，结束时核对工具身份和安装结果。工具缺失或记录写入失败时停止。
+
+Linux 使用现有的 `~/.cargo/bin/rustup`，依次在 `~/.local/bin`、`/usr/local/bin`、`/usr/bin` 查找 uv 和 mise。工具必须是当前用户或 root 所有的常规可执行文件，拒绝组或其他用户可写的程序。保留 Windows 已知文件夹、WinGet 和 Mac Homebrew 的定位规则。桌面更新中心与 LTSC 系统变更仍有各自的主机要求。
+
+## Rust 官方渠道重部署
+
+Rust 请求独立保存为严格验证的 JSON。接受 `stable`、`beta`、`nightly`、精确 `x.y.z` 和有日期的 `nightly-YYYY-MM-DD`；不接受命令、路径、URL、主机后缀或自定义工具链。导出时只保存可移植渠道。执行时保留完整主机身份，核对现有默认工具链在安装前后均存在，并要求实际编译器报告的主机与所选渠道的安装清单一致。Linux 接受 x86_64 和 aarch64 的 GNU 与 musl 主机。
 
 执行需要本机标准用户位置已有受支持的 rustup 和已安装的官方默认工具链（避免 rustup 首次安装自动改设默认值）；应用不下载 bootstrap 脚本。流程为：读取安装前清单 → 持久保存请求 → 以 minimal profile 和 --no-self-update 安装 → 重新读取已安装清单 → 显式运行该渠道的 rustc --verbose，核对发布版本、提交及日期并记录结果。失败的持久化或回读不会显示为完成。
 
 这不会更改 rustup 默认渠道、Shell 设置或项目目录覆盖。`stable`、`beta` 和 `nightly` 是滚动请求；精确版本与有日期 nightly 固定请求目标，但不是整个开发环境的字节级锁定。minimal profile 不包含现有自定义组件、额外 targets 或项目依赖；工具链清单也不备份 Cargo 安装的所有构建参数和 Git 来源。
 
-## Python 命令行工具：macOS 与 Windows 的 uv 流程
+## Python 命令行工具的 uv 流程
 
 请求只包含经过验证的 PyPI 包名和逐项精确版本；空版本表示滚动请求。读取沿用备份的 `uv tool list --no-config` 解析器。执行前保存所选清单基线与请求，之后只操作所选工具并再次读取身份/版本；结果、失败或取消写入单独证据。读取本机标准 uv 数据与可执行目录，隔离 `UV_*` 和 XDG 自定义路径覆盖，避免清单与部署落到不同工具目录。
 
@@ -32,35 +38,44 @@ Rust 请求独立保存为严格验证的 JSON。接受 `stable`、`beta`、`nig
 
 执行要求标准位置已有 uv 与系统可用 Python，应用禁用配置文件发现和 uv 自动下载 Python；网络请求采用已启用的应用 Python 源与代理快照。PyPI 包构建后端可能运行第三方代码；中途失败/取消可能留下部分变化，没有通用回滚。pipx 的环境不读取、不卸载，也不自动迁移；清单导入与迁移报告暂缓，避免同时维护两种隔离环境的隐式所有权。Python 项目依赖、虚拟环境及逐字节恢复不在此流程。
 
-## Cargo CLI tools：macOS 固定来源重部署
+## 三平台 Cargo 命令工具重部署
 
 来源仅限八个已审核的 Cargo 包：ripgrep（[BurntSushi/ripgrep](https://github.com/BurntSushi/ripgrep)）、fd-find（[sharkdp/fd](https://github.com/sharkdp/fd)）、bat（[sharkdp/bat](https://github.com/sharkdp/bat)）、eza（[eza-community/eza](https://github.com/eza-community/eza)）、zoxide（[ajeetdsouza/zoxide](https://github.com/ajeetdsouza/zoxide)）、starship（[starship/starship](https://github.com/starship/starship)）、just（[casey/just](https://github.com/casey/just)）和 git-delta（[dandavison/delta](https://github.com/dandavison/delta)）。不接受用户提供的 crate 名、Git URL、分支或提交。
 
-每项可留空版本以跟随审核 Cargo registry 的滚动版本，或输入精确 semver（包括上游发布的 beta 预发布版本）；Git HEAD 选项只读取固定 HTTPS 仓库默认分支，解析一个完整提交 SHA 后以 `--rev` 安装。Cargo home 与子进程工作目录使用私有临时目录，安装根固定为 `~/.cargo`；执行前记录当前安装清单和请求，HEAD 解析结果在任何写入前单独落盘，完成后再次读取清单并核对包身份/精确版本。Git HEAD 报告中的 SHA 证明传给 Cargo 的安装请求，不是从二进制读取的提交指纹。滚动版不构成锁定，构建脚本以当前用户权限执行且没有自动回滚；HEAD 会覆盖同名可执行文件。
+先采集并保存当前平台的清单，在环境配置页选择来源和版本，审核并确认。启动时重新读取保存的清单，文件发生变更就停止。清单和安装请求相互独立。Windows 也保留原有的逐项可信任务，沿用系统部署限制。
 
-Cargo registry 镜像适用于 registry 源和依赖；Git HEAD 保持固定 GitHub HTTPS 地址，仅使用本应用网络方案中的代理设置。Windows 继续使用现有逐项审核的 Cargo 任务。
+- 版本留空时由 crates.io 解析当前版本。精确版本遵循完整 SemVer，可包含预发布号。
+- Git HEAD 只查询固定 HTTPS 仓库的默认分支。每次运行对每个所选仓库解析一次，把完整提交写入 `resolved.json`，之后只使用这一个提交。Cargo 的 registry 镜像用于 registry 及依赖，不能改写已审核仓库。
+- 执行前记录本机清单和请求。核对 `cargo install --list`、`.crates2.json` 和安装根下的程序文件。精确版本或 HEAD 已满足时，检查来源、版本、操作系统目标、默认构建选项、程序名、实际文件和 Git 完整提交，跳过重复安装。两个记录冲突时本次核验失败。Git 与注册表来源不会因包版本相同而互相替代。
+- 安装使用锁文件和独立临时 Cargo home。固定安装根为用户的 `.cargo`。Windows 使用系统已知目录，Git 可在 Git for Windows 或 Scoop 标准安装位置。Mac 使用 Homebrew、Command Line Tools 或 Xcode 的 Git，Linux 依次检查 `~/.local/bin/git`、`/usr/local/bin/git` 和 `/usr/bin/git`。未部署工具时也可审核请求。
 
-## NPM global packages：macOS
+Git 安装可能覆盖同名程序。构建脚本以当前用户权限运行，失败可能已改变本机，不提供自动回滚。安装记录和文件检查不能证明二进制的来源或字节级真实性。应用不启动已安装的程序做验证。
 
-只从完整且已保存的 Mac NPM 清单中逐项选择全局包。渠道留空时恢复清单记录的顶层版本；填写 `latest`、`beta`、`next`、`nightly` 或该包实际发布的 dist-tag 时，所有选中包共用该标签。只接受清单内的包身份，不接受 Git、URL 或本地路径。安装后在同一 Homebrew prefix 回读全局包清单；精确版本必须相同，dist-tag 流程回读包身份并记录实际版本。
+## 三平台的 npm 全局包
 
-执行使用本机 Homebrew Node.js 与 npm CLI，当前只支持 `/opt/homebrew` 或 `/usr/local` 标准位置。任务使用已启用的应用 NPM registry 与代理配置，但不读取用户/全局 `.npmrc` 或认证信息；需要令牌的私有源目前不可用。npm 安装脚本默认关闭，所以依赖 postinstall 等脚本的包可能无法工作。只核对顶层包版本，不锁定传递依赖、二进制或构建结果；已有正确精确版本会跳过安装。
+从当前平台已保存且完整的 npm 清单逐项选择。标签留空时恢复清单中的顶层版本。填写 `latest`、`beta`、`next`、`nightly` 或另一个已发布的 dist-tag 时，同一标签应用到每个选中的包。每个包查询一次名称与标签表，要求包名一致且标签唯一对应语义版本。任一目标无法确定，或无法在 `resolved.json` 中记录全部版本时，整批不会开始安装。安装仅使用确切的包名和版本，已满足的目标跳过。最后用同一程序在同一前缀离线回读一次，核对全部目标。
 
-执行前写入基线、所选请求和网络方案，执行后写入已回读状态与结果。失败或取消会尽力保存部分状态；不会卸载、清理或自动回滚。npm 当前文档说明了全局安装与 dist-tag 行为：[npm install](https://docs.npmjs.com/cli/v11/commands/npm-install/)、[npm dist-tag](https://docs.npmjs.com/cli/v11/commands/npm-dist-tag/)。
+| 系统 | 安装来源及前缀 |
+| --- | --- |
+| macOS | Homebrew 的 Node 与随附 npm，使用 `/opt/homebrew` 或 `/usr/local` |
+| Windows | Program Files 中的 Node.js 与随附 npm，使用当前用户 Roaming AppData 下的 npm |
+| Linux | 从备份支持的位置成对选择 Node 与 npm，只写用户前缀 `~/.local` |
 
-## VS Code extensions：macOS
+安装使用已审核的应用网络方案，隔离缓存并禁用 npm 生命周期脚本。不读取用户或全局 npmrc，也不导入认证信息。需要认证的私有源或依赖 postinstall 的包可能无法使用。顶层版本核验不锁定传递依赖，也不测试安装后的程序。参见 [npm install](https://docs.npmjs.com/cli/v11/commands/npm-install/) 与 [npm dist-tag](https://docs.npmjs.com/cli/v11/commands/npm-dist-tag/)。
 
-只从完整且已保存的 Mac 清单中选择扩展；请求载入不会恢复执行确认，新增备份会清除旧选择。执行复用与备份采集相同的稳定版 Visual Studio Code 应用内置 Electron / `cli.js`，仅使用 `/Applications` 或 `~/Applications` 下的标准应用包，并安装到默认用户配置文件。该面板不切换 VS Code profile，不导入设置、账号或同步状态。
+## 三平台的 VS Code 扩展
 
-保留备份版本会请求官方 CLI 支持的 `publisher.extension@version` 精确版；清空版本表示当前 Marketplace 版本。应用安装前展示扩展 ID、目标版本和权限风险，并要求再次确认，然后运行 `--install-extension … --force`；`--force` 避免无人值守时等待 CLI 提示。完成后从相同默认配置文件运行 `--list-extensions --show-versions`，精确版必须匹配请求版本，滚动版必须能读回扩展身份。前后清单、请求、结果及失败状态写入私有运行证据；失败时尽力重新读取部分变更。
+只使用本平台已保存且完整的稳定版清单。载入请求不会恢复执行确认，也不能增加清单之外的扩展。程序使用备份时支持的本机 Electron 和 `cli.js` 组合，命令针对稳定版的默认用户配置。Mac 检查 Applications 和用户 Applications，Windows 检查标准用户及系统安装目录，Linux 检查 `~/.local/share/code` 和 `/usr/share/code`。
 
-扩展代码运行时享有 VS Code 相同的权限。Marketplace 当前版会变化，精确版本也可能在未来不可用；扩展可能自动更新，失败或取消可能留下已安装部分，本流程没有通用回滚。应用自己的代理与软件源方案不控制 VS Code Marketplace 网络；按 VS Code 自身代理设置访问。NPM 包流程则使用应用内选择的 registry 与代理；VS Code Marketplace 继续按 VS Code 自身代理访问。
+默认使用备份里的确切版本，可改成其他明确版本。留空会请求 Marketplace 当前版本。审核扩展 ID、目标版本和权限后，面板通过 `--install-extension … --force` 安装。已满足的精确版本跳过。`--list-extensions --show-versions` 必须读回同一扩展身份，指定版本也必须匹配。滚动请求仅记录实际读回的版本，不能证明它是某个时刻的最新版本。Windows 可信目录任务继续按原有策略逐项部署。
 
-## mise core：macOS 与 Windows 开发运行时
+扩展可用 VS Code 的权限运行。安装不迁移设置、账号、同步状态或其他配置文件。Marketplace 按 VS Code 自身网络设置访问。npm 和扩展操作都会先写入本机清单、请求与网络策略记录，普通失败后最多查一次状态，取消后停止启动子进程。可能保留部分变更，无法自动回滚。
+
+## mise core 开发运行时
 
 mise 清单读取使用 mise --no-config ls --installed --json --backend core，只记录运行时身份、已安装版本和清理候选状态，不保存安装路径。用户可选择全部显示的已安装版本（或逐项勾选）并保存为 JSON 重部署备份。界面逐项支持九种经本项目核对的 core runtime：Bun、Deno、.NET、Go、Java、Node.js、Python、Ruby、Zig。请求可用 JSON 保存/载入；精确版本、前缀以及 latest、stable、lts、beta、nightly 先由 mise core 解析为具体版本。特定 runtime 不支持的渠道会在锁定/安装前以错误停止。任意 Git URL、HEAD 提交与分支不适用于所有 core runtime，不伪装成通用能力；Rust 继续由 rustup 面板管理。
 
-执行仅用应用生成的 [tools] 清单，并为 macos-arm64、macos-x64、windows-x64 生成 mise.lock，保存清单、锁文件、安装前/后清单与终态结果。每一步忽略继承的 MISE_* 与 XDG 配置/数据路径，使用临时隔离的 global/system 配置根，停用配置环境变量和 hooks，不运行用户任务或插件；运行时仍安装到 mise 标准 per-user 数据目录。安装后重新读取版本并逐项核对。显式 --locked 要求当前平台已有锁定下载 URL；backend 无法提供时失败关闭，不回退到未锁定安装。
+执行仅用应用生成的 [tools] 清单。保留 macos-arm64、macos-x64、windows-x64 锁目标，Linux 本机按架构追加 linux-x64 或 linux-arm64。安装前和回读后均对照原始字节核对清单、非空锁文件和证据副本。待清理的运行时不能作为安装成功的凭据。每一步忽略继承的 MISE_* 与 XDG 配置/数据路径，使用临时隔离的 global/system 配置根，停用配置环境变量和 hooks，不运行用户任务或插件；运行时仍安装到 mise 标准 per-user 数据目录。安装后重新读取版本并逐项核对。显式 --locked 要求当前平台已有锁定下载 URL；backend 无法提供时失败关闭，不回退到未锁定安装。
 
 导出请求清单时保留用户渠道；部署完成后导出的已解析 mise.toml 固定本次具体版本，必须与该结果的 mise.lock 一起使用。安装不会改 Shell activation、全局/项目配置或 PATH；用户可审核并将导出的清单和锁文件放入目标项目。mise.lock 对部分 core backend 记录下载 URL 和可用校验值；它不锁项目依赖、操作系统包、构建输入，也不保证字节级复现。失败或取消可能已安装部分版本，没有自动回滚。
 

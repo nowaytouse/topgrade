@@ -5,14 +5,8 @@ use crate::{
 };
 use anyhow::{Context, Result, ensure};
 use std::{
-    ffi::{OsString, c_void},
-    fs::{self, File, OpenOptions},
-    io::Write,
-    os::windows::{
-        ffi::{OsStrExt, OsStringExt},
-        fs::OpenOptionsExt,
-        io::AsRawHandle,
-    },
+    fs::{self, File},
+    os::windows::ffi::OsStrExt,
     path::{Path, PathBuf},
     sync::{
         Arc,
@@ -26,108 +20,18 @@ use winreg::{
     enums::{HKEY_LOCAL_MACHINE, KEY_READ, KEY_WOW64_64KEY},
 };
 
-#[repr(C)]
-struct Guid {
-    a: u32,
-    b: u16,
-    c: u16,
-    d: [u8; 8],
-}
 #[link(name = "shell32")]
 unsafe extern "system" {
-    fn SHGetKnownFolderPath(
-        folder: *const Guid,
-        flags: u32,
-        token: *mut c_void,
-        path: *mut *mut u16,
-    ) -> i32;
     fn IsUserAnAdmin() -> i32;
-}
-#[link(name = "ole32")]
-unsafe extern "system" {
-    fn CoTaskMemFree(memory: *mut c_void);
 }
 #[link(name = "kernel32")]
 unsafe extern "system" {
-    fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
     fn GetVolumePathNameW(file: *const u16, volume: *mut u16, size: u32) -> i32;
     fn GetVolumeNameForVolumeMountPointW(mount: *const u16, name: *mut u16, size: u32) -> i32;
-    fn DeviceIoControl(
-        handle: *mut c_void,
-        code: u32,
-        input: *const c_void,
-        input_size: u32,
-        output: *mut c_void,
-        output_size: u32,
-        returned: *mut u32,
-        overlapped: *mut c_void,
-    ) -> i32;
 }
-pub(crate) fn local_app_data() -> Result<PathBuf> {
-    const LOCAL: Guid = Guid {
-        a: 0xf1b32785,
-        b: 0x6fba,
-        c: 0x4fcf,
-        d: [0x9d, 0x55, 0x7b, 0x8e, 0x7f, 0x15, 0x70, 0x91],
-    };
-    known_folder(&LOCAL)
-}
-fn roaming_app_data() -> Result<PathBuf> {
-    const ROAMING: Guid = Guid {
-        a: 0x3eb685db,
-        b: 0x65f9,
-        c: 0x4cf6,
-        d: [0xa0, 0x3a, 0xe3, 0xef, 0x65, 0x72, 0x9f, 0x3d],
-    };
-    known_folder(&ROAMING)
-}
-fn user_profile() -> Result<PathBuf> {
-    const PROFILE: Guid = Guid {
-        a: 0x5e6c858f,
-        b: 0x0e22,
-        c: 0x4760,
-        d: [0x9a, 0xfe, 0xea, 0x33, 0x17, 0xb6, 0x71, 0x73],
-    };
-    known_folder(&PROFILE)
-}
-fn known_folder(folder: &Guid) -> Result<PathBuf> {
-    let mut pointer = std::ptr::null_mut();
-    // SAFETY: Windows allocates a nul-terminated string; it is freed exactly once.
-    let result = unsafe { SHGetKnownFolderPath(folder, 0, std::ptr::null_mut(), &mut pointer) };
-    ensure!(
-        result >= 0 && !pointer.is_null(),
-        "Read Windows known folder failed: 0x{result:08X}"
-    );
-    let mut len = 0;
-    while len < 32768 && unsafe { *pointer.add(len) } != 0 {
-        len += 1;
-    }
-    if len == 32768 {
-        unsafe { CoTaskMemFree(pointer.cast()) };
-        anyhow::bail!("Known folder path exceeds limit");
-    }
-    let path = PathBuf::from(OsString::from_wide(unsafe {
-        std::slice::from_raw_parts(pointer, len)
-    }));
-    unsafe { CoTaskMemFree(pointer.cast()) };
-    ensure!(path.is_absolute(), "Windows known folder is not absolute");
-    Ok(path)
-}
-fn windows_directory() -> Result<PathBuf> {
-    let mut buffer = [0u16; 32768];
-    let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
-    ensure!(
-        len > 0 && (len as usize) < buffer.len(),
-        "GetSystemWindowsDirectoryW failed: {}",
-        std::io::Error::last_os_error()
-    );
-    let path = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
-    ensure!(
-        path.is_absolute(),
-        "System Windows directory is not absolute"
-    );
-    Ok(path)
-}
+pub(crate) use studio_platform::local_app_data;
+use studio_platform::{program_files, roaming_app_data, user_profile};
+use studio_platform::{system_tool, windows_directory};
 fn system_volume() -> Result<String> {
     let path: Vec<u16> = windows_directory()?
         .as_os_str()
@@ -165,14 +69,6 @@ fn system_volume() -> Result<String> {
     );
     Ok(volume)
 }
-fn system_tool(name: &str) -> Result<PathBuf> {
-    let program = windows_directory()?.join("System32").join(name);
-    ensure!(
-        program.is_file(),
-        "Native System32 {name} is unavailable; no PATH fallback is allowed"
-    );
-    Ok(program)
-}
 pub(super) fn storage_status(cancel: Arc<AtomicBool>) -> Result<crate::StorageStatus> {
     let detected = studio_platform::host();
     ensure!(
@@ -199,77 +95,10 @@ pub(super) fn storage_status(cancel: Arc<AtomicBool>) -> Result<crate::StorageSt
     };
     crate::storage::inspect_with_runner(&command, &mut runner, &cancel)
 }
-fn program_files() -> Result<PathBuf> {
-    let key = RegKey::predef(HKEY_LOCAL_MACHINE).open_subkey_with_flags(
-        r"SOFTWARE\Microsoft\Windows\CurrentVersion",
-        KEY_READ | KEY_WOW64_64KEY,
-    )?;
-    let path: OsString = key.get_value("ProgramFilesDir")?;
-    let path = PathBuf::from(path);
-    ensure!(path.is_absolute(), "ProgramFilesDir must be absolute");
-    Ok(path)
-}
 pub(crate) fn winget_path() -> Result<PathBuf> {
-    let alias = local_app_data()?.join(r"Microsoft\WindowsApps\winget.exe");
-    // Open the reparse point itself. An ordinary executable at this user-writable
-    // path is rejected; the OS AppExecLink must identify Microsoft's App Installer.
-    let handle = OpenOptions::new()
-        .read(true)
-        .custom_flags(0x00200000 | 0x02000000)
-        .open(&alias)
-        .context("App Installer WinGet execution alias is unavailable")?;
-    let mut bytes = [0u8; 16384];
-    let mut returned = 0u32;
-    let ok = unsafe {
-        DeviceIoControl(
-            handle.as_raw_handle(),
-            0x000900a8,
-            std::ptr::null(),
-            0,
-            bytes.as_mut_ptr().cast(),
-            bytes.len() as u32,
-            &mut returned,
-            std::ptr::null_mut(),
-        )
-    };
-    ensure!(
-        ok != 0 && returned >= 12,
-        "WinGet alias is not an inspectable Windows app execution link: {}",
-        std::io::Error::last_os_error()
-    );
-    ensure!(
-        u32::from_le_bytes(bytes[..4].try_into()?) == 0x8000001b,
-        "Refusing WinGet path that is not an AppExecLink"
-    );
-    let payload = String::from_utf16(
-        &bytes[12..returned as usize]
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect::<Vec<_>>(),
-    )
-    .context("Invalid AppExecLink text")?;
-    let parts: Vec<_> = payload.split('\0').filter(|s| !s.is_empty()).collect();
-    ensure!(parts.iter().any(|s|s.starts_with("Microsoft.DesktopAppInstaller_") && s.contains("8wekyb3d8bbwe")),"WinGet alias is not Microsoft's Desktop App Installer");
-    let protected = program_files()?.join("WindowsApps");
-    ensure!(
-        parts.iter().any(|s| {
-            let path = Path::new(s);
-            path.starts_with(&protected)
-                && path
-                    .file_name()
-                    .is_some_and(|n| n.to_string_lossy().eq_ignore_ascii_case("winget.exe"))
-                && path.parent().and_then(Path::file_name).is_some_and(|n| {
-                    let n = n.to_string_lossy();
-                    n.starts_with("Microsoft.DesktopAppInstaller_")
-                        && n.ends_with("__8wekyb3d8bbwe")
-                })
-        }),
-        "AppExecLink executable is not the protected Microsoft App Installer WinGet"
-    );
-    Ok(alias)
+    Ok(studio_platform::WinGetAlias::required()?.path().to_owned())
 }
+
 pub(super) fn winget_capability() -> Capability {
     match winget_path() {
         Ok(path) => Capability {
@@ -288,7 +117,6 @@ pub(super) fn winget_capability() -> Capability {
     }
 }
 fn installed_file(path: &Path) -> Result<bool> {
-    use std::os::windows::fs::MetadataExt;
     ensure!(
         path.is_absolute(),
         "Installed provider path must be absolute"
@@ -296,7 +124,7 @@ fn installed_file(path: &Path) -> Result<bool> {
     match fs::symlink_metadata(path) {
         Ok(metadata) => {
             ensure!(
-                metadata.file_attributes() & 0x400 == 0 && metadata.is_file(),
+                !studio_core::input::is_link(&metadata) && metadata.is_file(),
                 "Installed provider must be a regular executable, not a reparse point: {}",
                 path.display()
             );
@@ -308,19 +136,8 @@ fn installed_file(path: &Path) -> Result<bool> {
         }
     }
 }
-fn regular_directory_if_present(path: &Path) -> Result<()> {
-    use std::os::windows::fs::MetadataExt;
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => ensure!(
-            metadata.is_dir() && metadata.file_attributes() & 0x400 == 0,
-            "Provider directory must not be a reparse point or file: {}",
-            path.display()
-        ),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error).context("Inspect fixed provider directory"),
-    }
-    Ok(())
-}
+use studio_core::input::regular_directory_if_present;
+
 fn winget_uv(root: &Path) -> Result<Option<PathBuf>> {
     let link = root.join("Links/uv.exe");
     match fs::symlink_metadata(&link) {
@@ -455,6 +272,19 @@ pub(crate) fn pip_layout() -> Result<crate::pip::Layout> {
         "Pip requires registered standard 64-bit CPython 3.11–3.14 with bundled pip. WindowsApps, portable and custom/version-manager installations are not searched; no Python/pip bootstrap was attempted"
     )
 }
+/// Missing known folders are independent. A missing system directory must
+/// not hide a user's supported Git installation.
+pub(crate) fn git_candidates() -> Vec<PathBuf> {
+    [
+        program_files().map(|dir| dir.join("Git/cmd/git.exe")),
+        local_app_data().map(|dir| dir.join("Programs/Git/cmd/git.exe")),
+        user_profile().map(|dir| dir.join("scoop/apps/git/current/cmd/git.exe")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect()
+}
+
 pub(crate) fn developer_tool(kind: &str) -> Result<DeveloperTool> {
     let profile = user_profile()?;
     let missing = || match kind {
@@ -552,21 +382,13 @@ pub(crate) fn developer_tool(kind: &str) -> Result<DeveloperTool> {
             })
         }
         "scoop" => {
-            let root = std::env::var_os("SCOOP")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| profile.join("scoop"));
-            ensure!(root.is_absolute(), "Scoop root must be absolute");
-            let apps = root.join("apps");
-            let scoop = apps.join("scoop");
-            let current = scoop.join("current");
-            let bin = current.join("bin");
-            for directory in [&root, &apps, &scoop, &current, &bin] {
-                regular_directory_if_present(directory)?;
-            }
-            let script = bin.join("scoop.ps1");
-            if !installed_file(&script)? {
+            let root = studio_core::input::scoop_root(
+                std::env::var_os("SCOOP"),
+                Some(profile.as_os_str().to_owned()),
+            )?;
+            let Some(script) = crate::scoop_tools::installed_script(&root)? else {
                 return Err(crate::backup::MissingProvider).context(missing());
-            }
+            };
             Ok(DeveloperTool {
                 program: system_tool("WindowsPowerShell/v1.0/powershell.exe")?,
                 cargo_root: None,
@@ -751,19 +573,12 @@ impl Runner for DeadlineRunner {
 }
 struct FileHistory {
     file: File,
-    bytes: usize,
 }
 impl History for FileHistory {
     fn append(&mut self, value: &serde_json::Value) -> Result<()> {
-        let mut bytes = serde_json::to_vec(value)?;
-        bytes.push(b'\n');
-        ensure!(
-            self.bytes + bytes.len() <= 32 * 1024 * 1024,
-            "Deployment history reached 32 MiB; execution stopped before another command"
-        );
-        self.file.write_all(&bytes)?;
-        self.file.sync_all()?;
-        self.bytes += bytes.len();
+        let bytes = studio_core::json::line(value)?;
+        studio_core::json::append_line(&mut self.file,&bytes,crate::history::MAX_FILE_BYTES)
+            .context("Deployment history write failed or exceeded 32 MiB; execution stopped before another command")?;
         Ok(())
     }
 }
@@ -788,24 +603,18 @@ pub(super) fn execute(
             "Selected features/maintenance require an already elevated administrator process. No elevation was attempted; no task ran."
         );
     }
+    // Match CLI and GUI package operations. Always take the maintenance
+    // lock before the Windows registry/deployment lock.
+    ensure!(
+        !cancel.load(std::sync::atomic::Ordering::Acquire),
+        "Deployment cancelled before acquiring the maintenance lock"
+    );
+    let _maintenance = crate::maintenance::acquire_mutation_lock()?;
     let tools = tools(&plan)?;
     let data = studio_platform::data_directory()?;
     directory(&data)?;
-    let lock_path = data.join("mutation.lock");
-    if lock_path.try_exists()? {
-        ensure!(
-            !fs::symlink_metadata(&lock_path)?.file_type().is_symlink(),
-            "Mutation lock cannot be a symbolic link"
-        );
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(lock_path)?;
-    lock.try_lock()
-        .context("Another registry/deployment/restore operation is running")?;
+    let _lock = studio_core::locking::lock_empty(&data.join("mutation.lock"))
+        .context("Cannot acquire the registry, deployment and restore lock")?;
     let history_dir = data.join("deployment-history");
     directory(&history_dir)?;
     let mut count = 0;
@@ -825,10 +634,10 @@ pub(super) fn execute(
         std::process::id(),
         SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ));
-    let file = File::create_new(&history)
+    let file = studio_core::output::create_log(&history)
         .context("Create deployment history before running any command")?;
     crate::network::record_current(&history.with_extension("network.json"))?;
-    let mut history_store = FileHistory { file, bytes: 0 };
+    let mut history_store = FileHistory { file };
     let mut runner = DeadlineRunner {
         deadline: Instant::now() + TASK_TIMEOUT,
     };

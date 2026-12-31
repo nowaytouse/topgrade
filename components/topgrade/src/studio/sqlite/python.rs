@@ -7,7 +7,6 @@ use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
     fs,
-    io::Write,
     os::unix::{fs::symlink, prelude::PermissionsExt},
     path::{Path, PathBuf},
 };
@@ -136,7 +135,7 @@ impl Profile {
         if !exists(&self.journal)? {
             return Ok(());
         }
-        let journal: Activation = serde_json::from_slice(&read_small(&self.journal, 4096)?)?;
+        let journal: Activation = crate::strict_json::decode(&read_small(&self.journal, 4096)?)?;
         self.release(&journal.candidate)?;
         if let Some(previous) = &journal.previous {
             self.release(previous)?;
@@ -179,12 +178,7 @@ impl Profile {
         if journal.previous.as_deref() == Some(release) && journal.pth_existed {
             return verify();
         }
-        let state = self.journal.parent().context("SQLite Python journal has no parent")?;
-        let mut pending = tempfile::NamedTempFile::new_in(state)?;
-        serde_json::to_writer(&mut pending, &journal)?;
-        pending.as_file().sync_all()?;
-        pending.persist_noclobber(&self.journal)?;
-        sync_dir(state)?;
+        crate::maintenance::state::publish(&self.journal, &serde_json::to_vec(&journal)?, false)?;
         let result = (|| {
             ensure!(
                 self.current()? == journal.previous && self.pth_exists()? == journal.pth_existed,
@@ -194,12 +188,7 @@ impl Profile {
                 self.swap(release)?;
             }
             if !journal.pth_existed {
-                let parent = self.pth.parent().context("SQLite Python .pth has no parent")?;
-                let mut pth = tempfile::NamedTempFile::new_in(parent)?;
-                pth.write_all(&self.content)?;
-                pth.as_file().sync_all()?;
-                pth.persist_noclobber(&self.pth)?;
-                sync_dir(parent)?;
+                crate::maintenance::state::publish(&self.pth, &self.content, false)?;
             }
             verify()?;
             ensure!(
@@ -242,7 +231,8 @@ fn interpreter(home: &Path) -> Result<(PathBuf, PythonAbi)> {
         .env("HOME", home)
         .args(["-B", "-P", "-S", "-c", ABI])
         .output_checked_utf8()?;
-    let abi: PythonAbi = serde_json::from_str(&output.stdout).wrap_err("Invalid Python 3.15 ABI probe")?;
+    let abi: PythonAbi =
+        crate::strict_json::decode(output.stdout.as_bytes()).wrap_err("Invalid Python 3.15 ABI probe")?;
     ensure!(
         abi.version == [3, 15] && abi.site_enabled,
         "Python 3.15 with user site enabled is required"

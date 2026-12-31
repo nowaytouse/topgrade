@@ -15,6 +15,7 @@ pub enum StepResult {
     Success,
     DryRun,
     Partial(String),
+    Deferred(String),
     Failure,
     Ignored,
     SkippedMissingSudo,
@@ -27,9 +28,41 @@ impl StepResult {
 
         match self {
             Success | DryRun | Ignored | Skipped(_) => false,
-            Failure | Partial(_) | SkippedMissingSudo => true,
+            Failure | Partial(_) | Deferred(_) | SkippedMissingSudo => true,
         }
     }
+}
+
+pub(crate) use studio_core::network::transport_retry_blocked;
+
+/// Cargo and uv can retry one transient failure only after proving the
+/// original inputs are still intact. Re-read *after* waiting, not before.
+pub(crate) fn retry_unchanged(
+    available: &mut bool,
+    transient: bool,
+    unchanged: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    if !transient || !std::mem::take(available) {
+        return Ok(false);
+    }
+    retry_after(
+        || {
+            ctrlc::backoff(std::time::Duration::from_secs(1));
+            true
+        },
+        unchanged,
+    )
+}
+
+/// Wait for a provider-specific backoff or a successful connectivity probe.
+/// Cancellation closes both the wait and the final snapshot-check window.
+pub(crate) fn retry_after(ready: impl FnOnce() -> bool, unchanged: impl FnOnce() -> Result<bool>) -> Result<bool> {
+    ctrlc::check()?;
+    let ready = ready();
+    ctrlc::check()?;
+    let safe = ready && unchanged()?;
+    ctrlc::check()?;
+    Ok(safe)
 }
 
 enum RetryDecision {
@@ -38,7 +71,7 @@ enum RetryDecision {
     Continue(StepResult),
 }
 
-type Report<'a> = Vec<(Cow<'a, str>, StepResult)>;
+pub(crate) type Report<'a> = Vec<(Cow<'a, str>, StepResult, crate::summary::Facts)>;
 
 pub struct Runner<'a> {
     ctx: &'a ExecutionContext<'a>,
@@ -75,9 +108,9 @@ impl<'a> Runner<'a> {
         }
     }
 
-    fn push_result(&mut self, key: Cow<'a, str>, result: StepResult) {
-        debug_assert!(!self.report.iter().any(|(k, _)| k == &key), "{key} already reported");
-        self.report.push((key, result));
+    fn push_result(&mut self, key: Cow<'a, str>, result: StepResult, facts: crate::summary::Facts) {
+        debug_assert!(!self.report.iter().any(|(k, ..)| k == &key), "{key} already reported");
+        self.report.push((key, result, facts));
     }
 
     pub fn execute<K, F>(&mut self, step: Step, key: K, func: F) -> Result<()>
@@ -107,28 +140,19 @@ impl<'a> Runner<'a> {
         let mut attempt = 1;
 
         loop {
-            match func() {
-                Ok(()) => {
-                    self.push_result(key, self.completed());
-                    break;
-                }
-                Err(e) if e.downcast_ref::<DryRun>().is_some() => {
-                    self.push_result(key, StepResult::DryRun);
-                    break;
-                }
-                Err(e) if e.downcast_ref::<PartialStep>().is_some() => {
-                    self.push_result(key, StepResult::Partial(format!("{e:#}")));
-                    break;
-                }
-                Err(e) if e.downcast_ref::<MissingSudo>().is_some() => {
-                    print_warning(t!("Skipping step, sudo is required"));
-                    self.push_result(key, StepResult::SkippedMissingSudo);
-                    break;
-                }
-                Err(e) if e.downcast_ref::<SkipStep>().is_some() => {
-                    if self.ctx.config().verbose() || self.ctx.config().show_skipped() {
-                        self.push_result(key, StepResult::Skipped(e.to_string()));
+            // A child may finish successfully after Ctrl+C, or the signal may
+            // arrive between steps. Neither is permission to start more work.
+            if ctrlc::interrupted() {
+                return self.stop(key, None);
+            }
+            let (attempt_result, facts) = crate::summary::capture(func);
+            match self.outcome(attempt_result) {
+                Ok(state) if ctrlc::interrupted() => return self.stop(key, Some(state)),
+                Ok(state) => {
+                    if matches!(state, StepResult::SkippedMissingSudo) {
+                        print_warning(t!("Skipping step, sudo is required"));
                     }
+                    self.push_result(key, state, facts);
                     break;
                 }
                 Err(e) => {
@@ -164,11 +188,11 @@ impl<'a> Runner<'a> {
                                 continue;
                             }
                             RetryDecision::Quit => {
-                                self.push_result(key, StepResult::Failure);
+                                self.push_result(key, StepResult::Failure, facts);
                                 return Err(io::Error::from(io::ErrorKind::Interrupted)).context("Update interrupted");
                             }
                             RetryDecision::Continue(result) => {
-                                self.push_result(key, result);
+                                self.push_result(key, result, facts);
                                 break;
                             }
                         }
@@ -181,6 +205,7 @@ impl<'a> Runner<'a> {
                             } else {
                                 StepResult::Failure
                             },
+                            facts,
                         );
                         break;
                     }
@@ -191,31 +216,67 @@ impl<'a> Runner<'a> {
         Ok(())
     }
 
-    fn completed(&self) -> StepResult {
-        if self.ctx.run_type().dry() {
-            StepResult::DryRun
-        } else {
-            StepResult::Success
-        }
+    fn stop(&mut self, key: Cow<'a, str>, previous: Option<StepResult>) -> Result<()> {
+        ctrlc::unset_interrupted();
+        let reason = match previous {
+            Some(StepResult::Partial(reason) | StepResult::Deferred(reason)) => format!("Update interrupted. {reason}"),
+            _ => "Update interrupted".to_owned(),
+        };
+        self.push_result(key, StepResult::Partial(reason), crate::summary::Facts::default());
+        Err(io::Error::from(io::ErrorKind::Interrupted)).context("Update interrupted")
     }
 
-    pub fn record_post_command(&mut self, name: &str, result: Result<()>) {
-        let key = format!("{}: {name}", rust_i18n::t!("Post-command"));
-        let outcome = match result {
-            Ok(()) => self.completed(),
+    // Normal steps and post-commands share the same completion semantics.
+    // Return operational errors to the caller's retry policy.
+    fn outcome(&self, result: Result<()>) -> Result<StepResult> {
+        Ok(match result {
+            Ok(()) if self.ctx.run_type().dry() => StepResult::DryRun,
+            Ok(()) => StepResult::Success,
             Err(error) if error.downcast_ref::<DryRun>().is_some() => StepResult::DryRun,
+            // Report the specific deferral, not a surrounding batch retry guard.
+            Err(ref error) if let Some(reason) = error.downcast_ref::<crate::error::DeferredStep>() => {
+                StepResult::Deferred(reason.to_string())
+            }
             Err(error) if error.downcast_ref::<PartialStep>().is_some() => StepResult::Partial(format!("{error:#}")),
             Err(error) if error.downcast_ref::<SkipStep>().is_some() => StepResult::Skipped(error.to_string()),
             Err(error) if error.downcast_ref::<MissingSudo>().is_some() => StepResult::SkippedMissingSudo,
+            Err(error) => return Err(error),
+        })
+    }
+
+    pub fn record_post_command(&mut self, name: &str, result: Result<()>, facts: crate::summary::Facts) {
+        let key = format!("{}: {name}", rust_i18n::t!("Post-command"));
+        let outcome = match self.outcome(result) {
+            Ok(StepResult::Success | StepResult::DryRun) if ctrlc::interrupted() => {
+                StepResult::Partial("Update interrupted".to_owned())
+            }
+            Ok(outcome) => outcome,
             Err(error) => {
                 print_error(&key, format!("{error:?}"));
                 StepResult::Failure
             }
         };
-        self.report.push((key.into(), outcome));
+        self.report.push((key.into(), outcome, facts));
     }
 
     pub fn report(&self) -> &Report<'_> {
         &self.report
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_transient_failure_with_unchanged_inputs_can_retry_once() -> Result<()> {
+        for unchanged in [true, false] {
+            let mut available = true;
+            assert!(!retry_unchanged(&mut available, false, || panic!("not transient"))?);
+            assert!(available);
+            assert_eq!(retry_unchanged(&mut available, true, || Ok(unchanged))?, unchanged);
+            assert!(!retry_unchanged(&mut available, true, || panic!("exhausted"))?);
+        }
+        Ok(())
     }
 }

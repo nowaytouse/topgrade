@@ -5,6 +5,8 @@ mod brew;
 mod presentation;
 mod windows;
 
+pub(super) const AVAILABLE: bool = cfg!(any(target_os = "macos", windows, target_os = "linux"));
+
 pub(super) type History = Result<Vec<maintenance::Report>, String>;
 pub(super) type BrewInventory = Result<brew_inventory::Inventory, String>;
 pub(super) type WindowsInventory = Result<windows_inventory::Inventory, String>;
@@ -19,7 +21,7 @@ enum Section {
 
 impl Default for Section {
     fn default() -> Self {
-        if cfg!(windows) {
+        if cfg!(any(windows, target_os = "linux")) {
             Self::Installed
         } else {
             Self::Tasks
@@ -233,7 +235,9 @@ impl UiState {
 
     pub(super) fn accept_brew(&mut self, inventory: BrewInventory, cancelled: bool) -> Notice {
         if cancelled {
-            return cancelled_notice();
+            let notice = cancelled_notice();
+            self.brew.accept(Err(notice.text.clone()));
+            return notice;
         }
         self.brew.accept(inventory)
     }
@@ -307,10 +311,10 @@ impl Studio {
     }
 
     pub(super) fn updates_page(&mut self, ui: &mut egui::Ui) {
-        if !cfg!(any(target_os = "macos", windows)) {
+        if !AVAILABLE {
             ui.label(tx(
-                "更新中心在 macOS 或 Windows 本机可用。",
-                "The update center is available on macOS and Windows.",
+                "更新中心在 macOS、Windows 或 Linux 本机可用。",
+                "The update center is available on macOS, Windows and Linux.",
             ));
             return;
         }
@@ -332,6 +336,11 @@ impl Studio {
         ui.add_space(5.0);
         ui.horizontal_wrapped(|ui| {
             let section = &mut self.updates.section;
+            if cfg!(target_os = "linux") {
+                *section = Section::Installed;
+                ui.strong(tx("已安装", "Installed"));
+                return;
+            }
             let tasks = (
                 Section::Tasks,
                 Icon::Updates,
@@ -1210,6 +1219,120 @@ fn copy_profile_preview(ui: &mut egui::Ui, name: &str, label: &str, busy: bool) 
 mod tests {
     use super::*;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_sidebar_opens_only_the_local_inventory() {
+        let mut app = Studio::new(Some(PathBuf::from("synthetic-preview.png")));
+        assert!(app.page == Page::Environment);
+        assert!(app.updates.section == Section::Installed);
+        let ctx = egui::Context::default();
+        ctx.enable_accesskit();
+        let render = |app: &mut Studio, sidebar: bool| {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(1060., 760.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    if sidebar {
+                        app.rail(ui);
+                    } else {
+                        egui::CentralPanel::default().show(ui, |ui| app.updates_page(ui));
+                    }
+                },
+            );
+            output.textures_delta.clear();
+            output
+                .platform_output
+                .accesskit_update
+                .unwrap()
+                .nodes
+                .into_iter()
+                .filter_map(|(_, node)| node.label().or_else(|| node.value()).map(str::to_owned))
+                .collect::<Vec<_>>()
+        };
+        assert!(
+            render(&mut app, true)
+                .iter()
+                .any(|name| name.contains(Page::Updates.title()))
+        );
+        app.navigate_to(Page::Updates);
+        app.updates.section = Section::Tasks;
+        let labels = render(&mut app, false);
+        assert!(app.updates.section == Section::Installed);
+        assert!(labels.iter().any(|name| name.contains("Homebrew")));
+        for hidden in [
+            tx("更新任务", "Update tasks"),
+            tx("终端维护", "Terminal maintenance"),
+            tx("执行记录", "Run history"),
+        ] {
+            assert!(!labels.iter().any(|name| name.contains(hidden)));
+        }
+        assert!(app.worker.is_none());
+    }
+
+    #[test]
+    fn installed_tabs_expose_their_actual_rows_without_launching_a_provider() {
+        let mut state = UiState::default();
+        let brew = brew_inventory::Inventory {
+            packages: vec![brew_inventory::Package {
+                kind: brew_inventory::Kind::Formula,
+                name: "formula-fixture".into(),
+                versions: vec!["1.2.3".into()],
+                linked_version: None,
+                opt_version: Some("1.2.3".into()),
+                pinned_version: None,
+            }],
+            command: "fixture",
+        };
+        let win = windows_inventory::Inventory {
+            packages: vec![windows_inventory::Package {
+                id: "Vendor.Fixture".into(),
+                source: "winget".into(),
+                version: Some("1.2.3".into()),
+                official_winget: true,
+                can_target: true,
+            }],
+            command: "fixture",
+        };
+        assert!(!state.accept_brew(Ok(brew), false).error);
+        assert!(!state.accept_windows(Ok(win), false).error);
+        for (windows, name) in [(true, "Vendor.Fixture"), (false, "formula-fixture")] {
+            let ctx = egui::Context::default();
+            ctx.enable_accesskit();
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(860., 680.),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        let clicked = if windows {
+                            state.windows.show(ui, true)
+                        } else {
+                            state.brew.show(ui, true)
+                        };
+                        assert!(!clicked);
+                    });
+                },
+            );
+            output.textures_delta.clear();
+            let nodes = output.platform_output.accesskit_update.unwrap().nodes;
+            assert!(
+                nodes
+                    .iter()
+                    .any(|(_, node)| node.label().is_some_and(|label| label.contains(name))),
+                "Missing inventory row {name}"
+            );
+        }
+    }
+
     #[test]
     fn featured_terminal_tasks_only_offer_preview_and_respect_busy_state() {
         let context = egui::Context::default();
@@ -1417,10 +1540,67 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn desktop_worker_blocks_competitors_and_releases_the_cli_lock() -> anyhow::Result<()> {
+        use std::{env, fs, process::Command};
+        const TEST_HOME: &str = "STUDIO_TEST_MUTATION_HOME";
+        let Some(home) = env::var_os(TEST_HOME) else {
+            // Keep the process-wide home override out of other parallel tests.
+            let tmp = tempfile::tempdir()?;
+            let home = tmp.path().join("合成 Studio");
+            fs::create_dir(&home)?;
+            fs::write(home.join(".fixture"), b"lock")?;
+            let mut cmd = Command::new(env::current_exe()?);
+            cmd.current_dir(&home).env_clear();
+            for name in ["SYSTEMROOT", "WINDIR", "SYSTEMDRIVE", "COMSPEC", "PATHEXT"] {
+                if let Some(value) = env::var_os(name) {
+                    cmd.env(name, value);
+                }
+            }
+            for key in [
+                TEST_HOME,
+                "HOME",
+                "USERPROFILE",
+                "LOCALAPPDATA",
+                "XDG_STATE_HOME",
+                "TMP",
+                "TEMP",
+                "TMPDIR",
+            ] {
+                cmd.env(key, &home);
+            }
+            let output=cmd.args(["--exact","gui::updates::tests::desktop_worker_blocks_competitors_and_releases_the_cli_lock","--nocapture"]).output()?;
+            assert!(output.status.success(), "{output:?}");
+            assert_eq!(fs::read(home.join("done"))?, b"unlocked");
+            return Ok(());
+        };
+        let home = std::path::PathBuf::from(home);
+        assert_eq!(env::current_dir()?.canonicalize()?, home.canonicalize()?);
+        assert_eq!(fs::read(home.join(".fixture"))?, b"lock");
+        #[cfg(windows)]
+        let expected = home.join("Topgrade");
+        #[cfg(target_os = "linux")]
+        let expected = studio_core::locking::linux_state(&home, &fs::metadata("/")?);
+        assert_eq!(studio_core::locking::maintenance_dir()?, expected);
+        let guard = studio_core::locking::maintenance(&expected)?;
+        let competing = with_maintenance_lock(|_| panic!("second writer ran"));
+        assert!(competing(Arc::new(AtomicBool::new(false))).is_err());
+        guard.unlock()?;
+        let worker = with_maintenance_lock(|_| {
+            let err = studio_core::locking::maintenance(&expected).unwrap_err();
+            assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+            Ok(WorkerResult::RustInventory(Vec::new()))
+        });
+        worker(Arc::new(AtomicBool::new(false)))?;
+        drop(maintenance::acquire_mutation_lock()?);
+        fs::write(home.join("done"), b"unlocked")?;
+        Ok(())
+    }
+
     #[test]
     fn a_pre_cancelled_mutating_worker_does_not_run_its_operation() {
-        let worker = with_macos_mutation_lock(|_| panic!("Cancelled work must not run"));
+        let worker = with_maintenance_lock(|_| panic!("Cancelled work must not run"));
         let result = worker(Arc::new(AtomicBool::new(true)));
         assert!(result.is_err());
     }

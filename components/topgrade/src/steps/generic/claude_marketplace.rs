@@ -92,28 +92,74 @@ fn retry_targets<'a>(
 
 fn verified_target(stdout: &str, target: &str) -> bool {
     #[derive(Deserialize)]
-    struct RefreshResult<'a> {
-        command: &'a str,
-        outcome: &'a str,
-        marketplace: &'a str,
+    struct RefreshResult {
+        command: String,
+        outcome: String,
+        marketplace: String,
     }
 
     stdout
         .lines()
         .rfind(|line| !line.trim().is_empty())
-        .and_then(|line| serde_json::from_str::<RefreshResult<'_>>(line).ok())
+        .and_then(|line| crate::strict_json::decode::<RefreshResult>(line.as_bytes()).ok())
         .is_some_and(|report| {
             report.command == "marketplace-update" && report.outcome == "ok" && report.marketplace == target
         })
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Plugin {
+    pub(super) id: String,
+    pub(super) scope: String,
+    #[serde(default)]
+    pub(super) project_path: Option<std::path::PathBuf>,
+}
+
+pub(super) fn inventory(ctx: &ExecutionContext, claude: &Path, configured: &HashSet<String>) -> Result<Vec<Plugin>> {
+    use std::io::Seek;
+    crate::ctrlc::check()?;
+    // CLI versions can truncate piped lists at 64 KiB. Keep the same anonymous
+    // file open from creation through validation, including on Windows.
+    // https://github.com/topgrade-rs/topgrade/pull/2062#issuecomment-4703754240
+    let mut file = tempfile::tempfile()?;
+    ctx.execute(claude)
+        .args(["plugin", "list", "--json"])
+        .stdin(std::process::Stdio::null())
+        .stdout(file.try_clone()?)
+        .status_checked()?;
+    crate::ctrlc::check()?;
+    file.rewind()?;
+    let bytes = studio_core::input::read_snapshot(&file, super::INVENTORY_LIMIT)?;
+    let mut plugins: Vec<Plugin> = crate::strict_json::decode(&bytes)?;
+    // Plugins loaded from a local directory have no configured marketplace.
+    plugins.retain(|p| {
+        p.id.rsplit_once('@')
+            .is_some_and(|(_, source)| configured.contains(source))
+    });
+    let mut seen = HashSet::new();
+    for p in &plugins {
+        ensure!(
+            p.id.rsplit_once('@').is_some_and(|(name, _)| !name.is_empty())
+                && [&p.id, &p.scope].into_iter().all(|s| {
+                    !s.is_empty() && !s.starts_with('-') && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+                })
+                && p.project_path.as_ref().is_none_or(|path| path.is_absolute())
+                && seen.insert((&p.id, &p.scope, &p.project_path)),
+            "Ambiguous or invalid Claude plugin target"
+        );
+    }
+    Ok(plugins)
+}
+
 // Return true when the optional built-in directory was skipped. Configured
 // plugin sources may still be updated, but the final summary must be partial.
 pub(super) fn refresh(ctx: &ExecutionContext, claude: &Path, configured: &HashSet<String>) -> Result<bool> {
+    crate::ctrlc::check()?;
     let ExecutorOutput::Wet(output) = ctx
         .execute(claude)
         .args(["plugin", "marketplace", "update"])
-        .output()
+        .bounded_output(std::time::Duration::MAX)
         .wrap_err(NoAutomaticRetry("Could not capture the marketplace refresh".into()))?
     else {
         return Ok(false);
@@ -123,6 +169,7 @@ pub(super) fn refresh(ctx: &ExecutionContext, claude: &Path, configured: &HashSe
     ))?;
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
+    crate::ctrlc::check()?;
     let skipped = directory_skipped(&stdout, &stderr);
     if output.status.success() {
         if reports_configured_incomplete(&stdout, &stderr) {
@@ -135,14 +182,18 @@ pub(super) fn refresh(ctx: &ExecutionContext, claude: &Path, configured: &HashSe
         .ok_or_else(|| NoAutomaticRetry(format!("Claude marketplace refresh failed ({})", output.status)))?;
     let mut failed = Vec::new();
     for target in targets {
+        crate::ctrlc::check()?;
         println!("Retrying Claude marketplace {target} individually");
         match ctx
             .execute(claude)
             .args(["plugin", "marketplace", "update", target, "--json"])
-            .output_checked_utf8()
+            .bounded_output(std::time::Duration::MAX)
+            .and_then(|output| crate::command::Utf8Output::try_from(output.unwrap_wet()))
         {
             Ok(retry)
-                if verified_target(&retry.stdout, target) && !reports_incomplete(&retry.stdout, &retry.stderr) =>
+                if retry.status.success()
+                    && verified_target(&retry.stdout, target)
+                    && !reports_incomplete(&retry.stdout, &retry.stderr) =>
             {
                 println!("Refreshed Claude marketplace {target}");
             }
@@ -150,6 +201,7 @@ pub(super) fn refresh(ctx: &ExecutionContext, claude: &Path, configured: &HashSe
             Err(error) => failed.push(format!("Targeted refresh failed for {target}: {error:#}")),
         }
     }
+    crate::ctrlc::check()?;
     ensure!(failed.is_empty(), NoAutomaticRetry(failed.join("; ")));
     Ok(skipped)
 }
@@ -247,6 +299,10 @@ mod tests {
         assert!(verified_target(&format!("Refreshing…\n{report}\n"), "fixture"));
         assert!(!verified_target(&report.replace("ok", "failed"), "fixture"));
         assert!(!verified_target(report, "other"));
+        assert!(!verified_target(
+            r#"{"command":"marketplace-update","outcome":"ok","marketplace":"fixture","meta":{"x":1,"\u0078":2}}"#,
+            "fixture"
+        ));
         assert!(!verified_target(&format!("{report}\nnot a JSON result"), "fixture"));
     }
 }

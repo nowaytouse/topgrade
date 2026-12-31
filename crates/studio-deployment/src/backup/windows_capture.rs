@@ -1,28 +1,17 @@
 use super::*;
+#[cfg(test)]
+use crate::process::Output;
 use crate::{
     engine::DeveloperTool,
-    process::{Invocation, Output, Runner},
+    process::{Invocation, Runner},
 };
 use std::sync::atomic::Ordering;
 
 #[cfg(windows)]
-struct Native;
-#[cfg(windows)]
-impl Runner for Native {
-    fn run(&mut self, invocation: &Invocation, cancel: &Arc<AtomicBool>) -> Result<Output> {
-        crate::process::run_inventory(invocation, cancel, std::time::Duration::from_secs(60))
-    }
-}
-
-#[cfg(windows)]
 pub(super) fn collect(cancel: Arc<AtomicBool>) -> Result<Snapshot> {
-    let captured_at = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .context("System clock precedes Unix epoch")?
-        .as_secs()
-        .to_string();
+    let captured_at = super::capture::timestamp()?;
     collect_with(
-        &mut Native,
+        &mut super::capture::Native,
         crate::windows::developer_tool,
         crate::windows::pip_layout,
         cancel,
@@ -39,72 +28,26 @@ fn invocation(kind: &str, tool: &DeveloperTool) -> Result<Invocation> {
         return crate::scoop_tools::export_invocation(tool);
     }
     let args = match kind {
-        "cargo" => {
-            let root = tool
-                .cargo_root
-                .as_ref()
-                .context("Missing fixed Cargo root")?;
-            ensure!(root.is_absolute(), "Cargo root must be absolute");
-            vec![
-                "install".into(),
-                "--list".into(),
-                "--root".into(),
-                root.to_string_lossy().into_owned(),
-            ]
-        }
-        "uv" => [
-            "tool",
-            "list",
-            "--no-config",
-            "--no-progress",
-            "--color",
-            "never",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect(),
+        "cargo" => crate::cargo_tools::list_args(
+            tool.cargo_root
+                .as_deref()
+                .context("Missing fixed Cargo root")?,
+        )?,
+        "uv" => crate::python_tools::list_args(),
         "npm" => {
             let cli = tool.npm_cli.as_ref().context("Missing official npm CLI")?;
             let prefix = tool
                 .npm_prefix
                 .as_ref()
                 .context("Missing fixed npm prefix")?;
-            ensure!(
-                cli.is_absolute() && prefix.is_absolute(),
-                "npm paths must be absolute"
-            );
-            vec![
-                cli.to_string_lossy().into_owned(),
-                "ls".into(),
-                "--global".into(),
-                "--prefix".into(),
-                prefix.to_string_lossy().into_owned(),
-                "--registry=https://registry.npmjs.org/".into(),
-                "--userconfig=NUL".into(),
-                "--globalconfig=NUL.ltsc-global".into(),
-                "--no-audit".into(),
-                "--no-fund".into(),
-                "--no-update-notifier".into(),
-                "--no-progress".into(),
-                "--color=false".into(),
-                "--ignore-scripts".into(),
-                "--offline".into(),
-                "--json".into(),
-                "--depth=0".into(),
-                "--long".into(),
-            ]
+            crate::npm_tools::list_args(cli, prefix)?
         }
         "vscode" => {
             let cli = tool
                 .vscode_cli
                 .as_ref()
                 .context("Missing official VS Code CLI")?;
-            ensure!(cli.is_absolute(), "VS Code CLI must be absolute");
-            vec![
-                cli.to_string_lossy().into_owned(),
-                "--list-extensions".into(),
-                "--show-versions".into(),
-            ]
+            crate::vscode_tools::list_args(cli)?
         }
         _ => anyhow::bail!("Unknown inventory provider"),
     };
@@ -129,13 +72,7 @@ fn packages(kind: &str, text: &str, tool: &DeveloperTool) -> Result<(Vec<Package
             .npm_prefix
             .as_ref()
             .context("Missing fixed npm prefix")?;
-        (
-            crate::engine::npm_inventory(text, &prefix.to_string_lossy())?
-                .into_iter()
-                .map(|(name, version)| Package { name, version })
-                .collect(),
-            false,
-        )
+        (crate::npm_tools::parse_inventory(text, prefix)?, false)
     } else {
         let (packages, omitted) = super::capture::parse_packages(kind, text, None)?;
         ensure!(!omitted, "Incomplete inventory");
@@ -199,42 +136,13 @@ fn collect_with(
                 Err(_) => {}
                 Ok(tool) => {
                     let command = invocation(kind, &tool)?;
-                    match runner.run(&command, &cancel) {
-                        Err(_) => {}
-                        Ok(output) => {
-                            ensure!(
-                                !output.cancelled && !cancel.load(Ordering::Acquire),
-                                "Developer environment collection was cancelled"
-                            );
-                            if output.timed_out {
-                                provider.detail = TIMED_OUT.into();
-                            } else if output.code != 0 {
-                                provider.detail = FAILED.into();
-                            } else if !output.stderr.trim().is_empty() {
-                                provider.detail = INVALID.into();
-                            } else {
-                                match packages(kind, &output.stdout, &tool) {
-                                    Err(_) => provider.detail = INVALID.into(),
-                                    Ok((packages, omitted)) => {
-                                        let has_packages = !packages.is_empty();
-                                        provider.packages = packages;
-                                        provider.status = if omitted && has_packages {
-                                            "partial".into()
-                                        } else if omitted {
-                                            "failed".into()
-                                        } else {
-                                            "complete".into()
-                                        };
-                                        provider.detail = if omitted {
-                                            OMITTED.into()
-                                        } else {
-                                            COMPLETE.into()
-                                        };
-                                    }
-                                }
-                            }
-                        }
-                    }
+                    super::capture::collect_command(
+                        runner,
+                        &command,
+                        &cancel,
+                        &mut provider,
+                        |text| packages(kind, text, &tool),
+                    )?;
                 }
             }
         }
@@ -244,22 +152,13 @@ fn collect_with(
         );
         providers.push(provider);
     }
-    let mut warnings = vec![INVENTORY.into(), LOCATIONS.into(), PYTHON_SCOPE.into()];
-    if providers
-        .iter()
-        .any(|provider| provider.status != "complete")
-    {
-        warnings.push(PARTIAL.into());
-    }
-    let snapshot = Snapshot {
-        schema_version: 2,
+    super::capture::finish(
+        "windows",
+        2,
         captured_at,
-        platform: "windows".into(),
         providers,
-        warnings,
-    };
-    validate(&snapshot)?;
-    Ok(snapshot)
+        vec![INVENTORY.into(), LOCATIONS.into(), PYTHON_SCOPE.into()],
+    )
 }
 
 #[cfg(test)]

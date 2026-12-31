@@ -1,12 +1,14 @@
 use super::{env_path, field, legacy, output, scoop_root, sha};
 use crate::execution_context::RunType;
-use color_eyre::eyre::{Result, ensure, eyre};
+use crate::maintenance::python::{ahead, catalog, command};
+use color_eyre::eyre::{Result, ensure};
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
     env, fs,
     path::{Path, PathBuf},
 };
+use studio_core::input::SelectedFile;
 use windows_registry::CURRENT_USER;
 
 pub(super) fn optional<T>(v: windows_registry::Result<T>) -> Result<Option<T>> {
@@ -18,9 +20,7 @@ pub(super) fn optional<T>(v: windows_registry::Result<T>) -> Result<Option<T>> {
 }
 pub(super) fn probe(mode: RunType, path: &Path) -> Result<Value> {
     let script = "import json,sys,ssl,sqlite3,venv,tomllib;print(json.dumps(dict(version=sys.version.split()[0],minor='%d.%d'%sys.version_info[:2],executable=sys.executable,bits=64 if sys.maxsize>2**32 else 32,ssl=ssl.OPENSSL_VERSION,sqlite=sqlite3.sqlite_version)))";
-    Ok(serde_json::from_str(&output(
-        mode.execute(path).args(["-I", "-S", "-B", "-c", script]),
-    )?)?)
+    crate::strict_json::parse(output(mode.execute(path).args(["-I", "-S", "-B", "-c", script]))?.as_bytes())
 }
 struct Managed {
     mode: RunType,
@@ -41,7 +41,8 @@ impl Managed {
         Ok(Self {
             mode,
             // Use the same manager as the uv step. A second Scoop copy can lag its catalog.
-            uv: crate::utils::which("uv")?.unwrap_or_else(|| scoop.join("apps/uv/current/uv.exe")),
+            uv: crate::maintenance::dependencies::find_tool("uv")?
+                .unwrap_or_else(|| scoop.join("apps/uv/current/uv.exe")),
             exe: dir("UV_PYTHON_BIN_DIR", "persist/uv/python/shims")?.join("python.exe"),
             root: dir("UV_PYTHON_INSTALL_DIR", "persist/uv/python/versions")?,
         })
@@ -63,8 +64,21 @@ impl Managed {
         );
         Ok(runtime)
     }
-    fn install(&self, version: &str) -> Result<()> {
-        output(self.mode.execute(&self.uv).args([
+    fn install(&self, uv: &SelectedFile, version: &str) -> Result<()> {
+        // A reviewed official catalog must not authorize installation from a custom mirror.
+        ensure!(
+            [
+                "UV_PYTHON_DOWNLOADS_JSON_URL",
+                "UV_PYTHON_INSTALL_MIRROR",
+                "UV_INSECURE_HOST"
+            ]
+            .iter()
+            .all(|name| env::var_os(name).is_none()),
+            "Custom Python catalogs, mirrors or insecure hosts require manual review"
+        );
+        crate::ctrlc::check()?;
+        uv.check(&self.uv)?;
+        output(command(self.mode, uv).args([
             "python",
             "install",
             version,
@@ -72,7 +86,10 @@ impl Managed {
             "--preview-features",
             "python-install-default",
             "--no-progress",
+            "--no-config",
         ]))?;
+        uv.check(&self.uv)?;
+        crate::ctrlc::check()?;
         Ok(())
     }
     fn registered(&self, version: &str) -> Result<bool> {
@@ -95,11 +112,11 @@ impl Managed {
         Ok(false)
     }
 }
-pub(super) fn launcher(mode: RunType, check: bool) -> Result<Value> {
+pub(super) fn launcher(root: &Path, mode: RunType, check: bool) -> Result<Value> {
     let m = Managed::new(mode)?;
     let package = scoop_root()?.join("apps/python-beta");
     let legacy = if package.join("current/python.exe").try_exists()? {
-        Some(legacy::maintain(mode, &package, check)?)
+        Some(legacy::maintain(root, mode, &package, check)?)
     } else {
         None
     };
@@ -111,75 +128,30 @@ pub(super) fn launcher(mode: RunType, check: bool) -> Result<Value> {
     let version = field(&runtime, "version")?;
     if !m.registered(version)? {
         ensure!(!check, "Astral Python registration requires maintenance");
-        m.install(version)?;
+        let uv = SelectedFile::program(&m.uv)?;
+        m.install(&uv, version)?;
         ensure!(
-            m.registered(version)?,
+            m.registered(version)? && m.runtime()? == runtime,
             "Astral Python registration repair failed verification"
         );
     }
     Ok(json!({"status":"Healthy","runtime":runtime,"legacy":legacy}))
 }
-fn preview_rank(version: &str) -> Option<(u32, u32, u8, u32)> {
-    let re = Regex::new(r"^3\.(\d+)\.(\d+)(a|b|rc)(\d+)$").ok()?;
-    let c = re.captures(version)?;
-    Some((
-        c[1].parse().ok()?,
-        c[2].parse().ok()?,
-        match &c[3] {
-            "a" => 0,
-            "b" => 1,
-            _ => 2,
-        },
-        c[4].parse().ok()?,
-    ))
-}
-
-fn select(list: &Value) -> Result<&Value> {
-    let mut best = None;
-    for item in list.as_array().ok_or_else(|| eyre!("Invalid uv download catalog"))? {
-        if item["implementation"] != "cpython"
-            || item["os"] != "windows"
-            || item["arch"] != "x86_64"
-            || item["variant"] != "default"
-        {
-            continue;
-        }
-        let Some(rank) = preview_rank(field(item, "version")?) else {
-            continue;
-        };
-        if best.is_none_or(|(prior, _)| rank > prior) {
-            best = Some((rank, item));
-        }
-    }
-    let (_, item) = best.ok_or_else(|| eyre!("No compatible Windows x64 preview in uv catalog"))?;
-    let url = field(item, "url")?;
+pub(super) fn preview(root: &Path, mode: RunType, check: bool) -> Result<Value> {
     ensure!(
-        url.starts_with("https://github.com/astral-sh/python-build-standalone/releases/download/")
-            || url.starts_with("https://releases.astral.sh/github/python-build-standalone/releases/download/"),
-        "Unrecognized Python distribution source"
+        cfg!(target_arch = "x86_64"),
+        "This managed launcher requires Windows x64"
     );
-    Ok(item)
-}
-pub(super) fn preview(mode: RunType, check: bool) -> Result<Value> {
     let m = Managed::new(mode)?;
-    let manager = output(mode.execute(&m.uv).arg("--version"))?;
-    let catalog = output(mode.execute(&m.uv).args([
-        "python",
-        "list",
-        "--only-downloads",
-        "--all-versions",
-        "--show-urls",
-        "--output-format",
-        "json",
-    ]))?;
-    let catalog = serde_json::from_str(&catalog)?;
-    let selected = select(&catalog)?;
-    let version = field(selected, "version")?;
+    let uv = SelectedFile::program(&m.uv)?;
+    let target = catalog(mode, &uv, &m.uv)?;
+    let manager = &target.manager;
+    let version = target.version.as_str();
     let previous = if m.exe.try_exists()? { Some(m.runtime()?) } else { None };
     if let Some(installed) = previous.as_ref().and_then(|v| v["version"].as_str())
-        && preview_rank(installed) > preview_rank(version)
+        && ahead(installed, version)?
     {
-        let registration = launcher(mode, true)?;
+        let registration = launcher(root, mode, true)?;
         println!("{manager}: retained verified CPython {installed} (catalog lists {version})");
         return Ok(
             json!({"status":"AheadOfCatalog","manager":manager,"selected_version":installed,"catalog_version":version,"runtime":previous,"launcher":registration}),
@@ -188,46 +160,30 @@ pub(super) fn preview(mode: RunType, check: bool) -> Result<Value> {
     let pending = previous.as_ref().is_none_or(|v| v["version"] != version);
     if check && pending {
         return Ok(
-            json!({"status":"UpdateAvailable","selected_version":version,"previous":previous,"manager":manager}),
+            json!({"status":"UpdateAvailable","selected_version":version,"previous":previous,"manager":manager,"source":target.source,"key":target.key}),
         );
     }
-    if !check && (pending || !m.registered(version)?) {
-        m.install(version)?;
+    if !check {
+        let registered = m.registered(version)?;
+        if pending || !registered {
+            target.install_if_unchanged(
+                || catalog(mode, &uv, &m.uv),
+                || {
+                    let now = if m.exe.try_exists()? { Some(m.runtime()?) } else { None };
+                    Ok(previous == now && m.registered(version)? == registered)
+                },
+                |pin| m.install(&uv, pin),
+            )?;
+        }
     }
     let runtime = m.runtime()?;
     ensure!(
         runtime["version"] == version,
         "uv default runtime differs from selected preview"
     );
-    let registration = launcher(mode, true)?;
+    let registration = launcher(root, mode, true)?;
     println!("{manager}: CPython {version} (x64)");
     Ok(
-        json!({"status":"Current","manager":manager,"source":selected["url"],"selected_version":version,"runtime":runtime,"executable_sha256":sha(Path::new(field(&runtime,"executable")?))?,"launcher":registration}),
+        json!({"status":"Current","manager":manager,"source":target.source,"key":target.key,"selected_version":version,"runtime":runtime,"executable_sha256":sha(Path::new(field(&runtime,"executable")?))?,"launcher":registration}),
     )
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn older_catalog_must_not_downgrade_a_newer_preview() {
-        assert!(preview_rank("3.16.0a3") > preview_rank("3.16.0a2"));
-        assert!(preview_rank("3.16.0b1") > preview_rank("3.16.0a10"));
-        assert!(preview_rank("3.16.0rc1") < preview_rank("3.17.0a1"));
-    }
-    #[test]
-    fn selection_orders_prereleases_and_rejects_untrusted_owner() {
-        let item = |v: &str| json!({"version":v,"implementation":"cpython","os":"windows","arch":"x86_64","variant":"default","url":"https://github.com/astral-sh/python-build-standalone/releases/download/build/python.tar.gz"});
-        let catalog = json!([
-            item("3.16.0a10"),
-            item("3.16.0b2"),
-            item("3.16.0b10"),
-            item("3.15.0rc3"),
-            item("3.16.0")
-        ]);
-        assert_eq!(select(&catalog).unwrap()["version"], "3.16.0b10");
-        let mut invalid = catalog;
-        invalid[2]["url"] = json!("https://github.com/other/python-build-standalone/releases/download/build/x");
-        assert!(select(&invalid).is_err());
-    }
 }

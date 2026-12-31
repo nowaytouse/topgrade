@@ -5,7 +5,7 @@ use thiserror::Error;
 
 use crate::sudo::SudoKind;
 
-#[derive(Error, Debug, PartialEq, Eq)]
+#[derive(Error, PartialEq, Eq)]
 pub enum TopgradeError {
     ProcessFailed(String, ExitStatus),
 
@@ -21,6 +21,12 @@ pub enum TopgradeError {
     FailedGettingPackageManager,
 }
 
+impl std::fmt::Debug for TopgradeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        Display::fmt(self, f)
+    }
+}
+
 impl Display for TopgradeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -30,7 +36,7 @@ impl Display for TopgradeError {
                     "{}",
                     t!(
                         "`{process}` failed: {exit_status}",
-                        process = process,
+                        process = studio_core::diagnostics::text(process),
                         exit_status = exit_status
                     )
                 )
@@ -41,9 +47,9 @@ impl Display for TopgradeError {
                     "{}",
                     t!(
                         "`{process}` failed: {exit_status} with {output}",
-                        process = process,
+                        process = studio_core::diagnostics::text(process),
                         exit_status = exit_status,
-                        output = output
+                        output = studio_core::diagnostics::text(output)
                     )
                 )
             }
@@ -115,13 +121,14 @@ pub struct NoAutomaticRetry(pub String);
 
 /// Refresh sources before entering this boundary. Repeating a package batch
 /// after a failed installer, inventory query or cleanup can repeat real writes.
-#[cfg(any(windows, target_os = "macos", test))]
 pub fn run_package_batch(
     update: impl FnOnce() -> color_eyre::Result<()>,
     finish: impl FnOnce() -> color_eyre::Result<()>,
 ) -> color_eyre::Result<()> {
     use color_eyre::eyre::Context;
+    crate::ctrlc::check()?;
     update().wrap_err(NoAutomaticRetry("Package upgrade may have made changes".into()))?;
+    crate::ctrlc::check().wrap_err(NoAutomaticRetry("Package verification interrupted".into()))?;
     finish().wrap_err(NoAutomaticRetry(
         "Package upgrade finished; verifying the result or running cleanup".into(),
     ))
@@ -130,6 +137,12 @@ pub fn run_package_batch(
 #[derive(Error, Debug)]
 #[error("{0}")]
 pub struct PartialStep(pub String);
+
+/// A provider intentionally held the operation. Like Partial, this must not
+/// trigger an automatic replay or a successful completion notification.
+#[derive(Error, Debug)]
+#[error("{0}")]
+pub struct DeferredStep(pub String);
 
 #[derive(Error, Debug, Clone)]
 pub struct SkipStep(pub String);

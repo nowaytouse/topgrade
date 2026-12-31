@@ -1,11 +1,11 @@
-# macOS / Windows 开发环境备份与配置
+# macOS、Windows 与 Linux 开发环境备份与配置
 
-同一个Rust原生应用提供两端本机清单采集与配置审核。macOS可用Homebrew Bundle配置所选formula/cask；Windows使用既有可信开发工具与软件适配器。Windows系统设置在Mac上继续保持预览。
+同一个 Rust 原生应用提供三平台本机清单采集与配置审核。macOS可用Homebrew Bundle配置所选formula/cask；Windows使用既有可信开发工具与软件适配器。Windows系统设置在Mac上继续保持预览。
 
 ## 实际流程
 
 1. 明确点击采集本机开发环境，读取标准位置工具提供的已安装包清单和版本。启动应用和打开页面不会自动采集。
-2. 检查各来源的状态、包名及版本（Mac六类，Windows当前格式六类），搜索需要的条目。来源默认折叠并显示匹配数/总数，搜索自动展开有匹配的来源；展开列表按可视区域显示，不减少保存或迁移的条目。页面持续统计完整、部分、未找到和失败；不完整仍可保存，但不能当作完整环境。
+2. 检查各来源的状态、包名及版本（Mac 六类，Windows 当前格式六类，Linux 当前格式四类），搜索需要的条目。来源默认折叠并显示匹配数/总数，搜索自动展开有匹配的来源；展开列表按可视区域显示，不减少保存或迁移的条目。页面持续统计完整、部分、未找到和失败；不完整仍可保存，但不能当作完整环境。
 3. 保存为新JSON备份。已有路径不会覆盖；取消或整体采集失败保留当前清单。载入其他备份时先完整校验，失败保留当前数据。
 4. 按页面的平台提示继续：Mac清单在Mac优先进入环境配置，也可进入现有迁移工作台审核Windows映射。其他组合优先审核Windows映射，非Windows设备明确提示只能预览。报告按全部、已映射或其余说明过滤，每页20项；翻页和过滤保留勾选，合并包含整个报告内已勾选的可信请求。新分析初始没有勾选，软件、开发工具、电源和系统设置仍可一起保存和审核。
 
@@ -23,13 +23,23 @@
 
 工具来自支持的标准路径，不从导入文件执行程序或参数。未支持的安装位置会显示未找到，不能据此断言软件没有安装。每条命令有输出、时间和取消上限；进程输出错误、非零或不完整内容不会成为完整清单。原始报错可能包含用户路径或私有内容，因此备份使用固定脱敏诊断，包名与版本也经过格式校验；自定义tap等不支持身份会明确标示遗漏。
 
+## Linux 来源范围
+
+在备份页点击“采集本机开发环境”，或执行 `devenv-studio backup --output /absolute/path/environment-backup.json`。默认导出 Linux 第 2 版清单。第 1 版的 Cargo、uv 两类清单仍可载入。用 `~/.cargo/bin/cargo install --list --root ~/.cargo` 读取默认安装根。uv 依次检查 `~/.local/bin`、`/usr/local/bin` 和 `/usr/bin`，仅执行离线清单命令。不从 PATH 回退到任意同名程序。程序不可信时不会换一个路径冒充成功。
+
+第 2 版增加用户级 npm 全局包和 VS Code 稳定版默认配置的扩展。npm 仅检查 `~/.local` 前缀。Node 与 npm 必须来自同一支持组合，依次查找 `~/.local`、`/usr/local`，最后检查 `/usr/bin/node` 和 `/usr/share/nodejs/npm` 或 `/usr/lib/node_modules/npm`。VS Code 仅检查 `~/.local/share/code` 和 `/usr/share/code`。Flatpak、Snap、Insiders 及远程配置不在范围内。
+
+三个平台都直接运行选定的 Node 或 Electron 和随附的命令行脚本。npm 离线列出顶层包，禁用生命周期脚本，核对实际目录、包名和版本。找不到标准包路径、重复身份、链接包、来源异常和不完整的输出都会阻止该来源标记为完整。VS Code 使用 `--list-extensions --show-versions`，不接受大小写不同的重复标识。运行前后核对解释器和入口脚本，未验证这些程序的全部传递依赖。
+
+三个平台均可载入 Linux 清单。`devenv-studio migrate --target win11-ltsc-2024 --input environment-backup.json` 只生成供审核的映射。只有完整来源中匹配 Windows 可信目录的项目会生成建议，版本只说明 Linux 当时的状态。不会依照导入版本安装或卸载软件。
+
 ## Windows来源范围
 
 Windows采集Cargo、uv、NPM、Pip、VS Code与Scoop六类，复用现有可信路径发现和严格解析器；不运行安装、升级、来源刷新或工具链引导。Pip只覆盖一个选定的已注册标准64位CPython解释器可见的发行包，不包括其他解释器、Conda、虚拟环境或可编辑项目。Scoop保留受支持的官方bucket身份；不支持的状态会标为遗漏或部分，不能据此还原任意自定义bucket。当前不采集Windows软件全集或WinGet安装清单。异常、缺失和失败分别记录，不保存原始路径或命令日志。
 
 ## 原生配置与清单交换
 
-环境配置页提供7个Mac基础候选（Git、rustup、uv、Node.js、Python3.14、CMake、VS Code）与有效Mac备份中完整Homebrew来源的条目。Mac选择独立于Windows工作区，默认全部关闭。勾选后可审核、导出标准Brewfile，已有文件不覆盖。Git 全局配置另有跨 macOS/Windows 的九项白名单档案；它是独立的用户选择性配置迁移，不属于 Mac 软件清单，也不包含凭据、代理或其他 Git 配置。
+环境配置页提供7个Mac基础候选（Git、rustup、uv、Node.js、Python3.14、CMake、VS Code）与有效Mac备份中完整Homebrew来源的条目。Mac选择独立于Windows工作区，默认全部关闭。勾选后可审核、导出标准Brewfile，已有文件不覆盖。Git 全局配置另有跨 macOS、Windows 和 Linux 的九项白名单档案；它是独立的用户选择性配置迁移，不属于 Mac 软件清单，也不包含凭据、代理或其他 Git 配置。
 
 用途准备复用上述候选：Rust基础包含Git、rustup、CMake、VS Code；Python基础包含Git、uv、Python3.14、VS Code；Web基础包含Git、Node.js、VS Code。每个集合完整校验后再与已有选择合并，使用补齐模式，清除旧确认和结果并定位审核区；重复点击不会删除原有选择。忙碌时不改请求，也不改Rust渠道、其他提供程序或Windows工作区。用途只准备基础依赖；运行时、项目依赖、NPM包和编辑器扩展仍需各自审核，不代表完整语言环境已就绪。
 

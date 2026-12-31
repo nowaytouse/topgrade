@@ -1,3 +1,4 @@
+use crate::maintenance::archive;
 use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -16,7 +17,6 @@ use std::{
     sync::LazyLock,
     time::Duration,
 };
-use zip::ZipArchive;
 
 use super::{
     APPLICATIONS, bounded_output, bundle, download_to, field, private_path, running, signature, team, tool_command,
@@ -55,12 +55,7 @@ struct Receipt {
     verification: Option<String>,
 }
 
-fn numbers(version: &str) -> Result<Vec<u32>> {
-    Ok(version
-        .split('.')
-        .map(str::parse)
-        .collect::<std::result::Result<_, _>>()?)
-}
+use crate::revision::version_numbers as numbers;
 
 fn discover(page: &str) -> Result<Release> {
     static ARCHIVE: LazyLock<Regex> = LazyLock::new(|| {
@@ -68,7 +63,7 @@ fn discover(page: &str) -> Result<Release> {
             .expect("valid TourBox archive pattern")
     });
     let page = page.replace("\\/", "/").replace("&#47;", "/").replace("&#x2f;", "/");
-    let mut candidates = Vec::new();
+    let mut candidates = crate::revision::Latest::default();
     for matched in ARCHIVE.captures_iter(&page) {
         let whole = matched.get(1).expect("archive group");
         if page
@@ -78,7 +73,7 @@ fn discover(page: &str) -> Result<Release> {
         {
             continue;
         }
-        candidates.push((
+        candidates.consider(
             (
                 numbers(&matched[2])?,
                 if matched[3].is_empty() {
@@ -93,11 +88,12 @@ fn discover(page: &str) -> Result<Release> {
                 beta: matched[3].into(),
                 url: whole.as_str().into(),
             },
-        ));
+            |a, b| a.url == b.url,
+        );
     }
     candidates
-        .into_iter()
-        .max_by(|left, right| left.0.cmp(&right.0))
+        .finish()
+        .wrap_err("Ambiguous TourBox Beta artifacts")?
         .map(|(_, release)| release)
         .context("Official TourBox page has no ARM64 Beta ZIP")
 }
@@ -134,42 +130,15 @@ fn package_team(report: &str) -> Result<String> {
 }
 
 fn extract_archive(file: impl Read + Seek, root: &Path) -> Result<PathBuf> {
-    let mut archive = ZipArchive::new(file).wrap_err(
-        "Downloaded TourBox package has no readable ZIP directory; installation stopped before opening the installer",
-    )?;
-    ensure!(
-        !archive.is_empty() && archive.len() <= 4096,
-        "Invalid TourBox ZIP entry count"
-    );
-    let mut paths = BTreeSet::new();
+    let mut archive = archive::open(file, 4096)
+        .wrap_err("Downloaded TourBox package failed ZIP validation before opening the installer")?;
     let mut packages = BTreeSet::new();
-    let mut expanded = 0u64;
+    let mut remaining = MAX_ARCHIVE;
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index)?;
-        let name = entry.name()?;
-        let plain = name.trim_end_matches('/');
-        ensure!(
-            !plain.is_empty()
-                && !plain.contains(['\\', ':'])
-                && plain
-                    .split('/')
-                    .all(|part| !part.is_empty() && !matches!(part, "." | ".."))
-                && !plain.chars().any(char::is_control),
-            "Unsafe TourBox ZIP path"
-        );
-        let path = Path::new(plain);
-        ensure!(
-            path.components()
-                .all(|component| matches!(component, Component::Normal(_))),
-            "Unsafe TourBox ZIP path"
-        );
-        ensure!(paths.insert(plain.to_ascii_lowercase()), "Duplicate TourBox ZIP path");
-        let kind = entry.unix_mode().unwrap_or(0) & 0o170000;
+        let plain = archive::inspect(&mut entry)?;
+        let path = Path::new(&plain);
         let directory = entry.is_dir();
-        ensure!(
-            kind == 0 || if directory { kind == 0o040000 } else { kind == 0o100000 },
-            "Unsafe TourBox ZIP entry type"
-        );
         let mut parent = root.to_path_buf();
         for part in path.components() {
             let Component::Normal(part) = part else {
@@ -185,19 +154,13 @@ fn extract_archive(file: impl Read + Seek, root: &Path) -> Result<PathBuf> {
         if directory {
             fs::create_dir_all(target)?;
         } else {
-            let size = entry.size();
-            expanded = expanded.checked_add(size).context("TourBox ZIP size overflow")?;
-            ensure!(expanded <= MAX_ARCHIVE, "Expanded TourBox ZIP exceeds its limit");
             fs::create_dir_all(target.parent().context("Missing TourBox extraction directory")?)?;
             let mut output = OpenOptions::new()
                 .write(true)
                 .create_new(true)
                 .mode(0o600)
                 .open(&target)?;
-            ensure!(
-                io::copy(&mut io::Read::take(&mut entry, size + 1), &mut output)? == size,
-                "TourBox ZIP entry has a wrong length"
-            );
+            archive::copy(entry, &mut output, &mut remaining, crate::ctrlc::interrupted)?;
         }
     }
     ensure!(
@@ -258,15 +221,8 @@ fn validate_executable(app: &Path, info: &Value) -> Result<()> {
         "Unsafe TourBox executable name"
     );
     let path = app.join("Contents/MacOS").join(name);
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path)?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= 256 * 1024 * 1024 && path.canonicalize()? == path,
-        "Unsafe TourBox application executable"
-    );
+    let _file = studio_core::input::open(&path, 256 * 1024 * 1024, studio_core::input::Access::Snapshot)?;
+    ensure!(path.canonicalize()? == path, "Unsafe TourBox application executable");
     Ok(())
 }
 
@@ -391,10 +347,7 @@ fn bundle_digest(app: &Path) -> Result<String> {
             hash_bytes(&mut hash, target.as_os_str().as_bytes());
         } else if entry.kind == b'f' {
             let path = root.join(&entry.relative);
-            let file = OpenOptions::new()
-                .read(true)
-                .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-                .open(&path)?;
+            let file = studio_core::input::open(&path, entry.stamp.length, studio_core::input::Access::Snapshot)?;
             ensure!(
                 TreeStamp::from_metadata(&file.metadata()?) == entry.stamp && path.canonicalize()? == path,
                 "TourBox content changed before hashing"
@@ -500,7 +453,10 @@ pub(in crate::studio) fn tourbox_beta() -> Result<()> {
     let original_bundle = bundle_digest(&app)?;
     let path = private_path(&home, ".local/state")?.join("tourbox-beta.json");
     let original = state(&path)?;
-    let receipt = original.as_deref().map(serde_json::from_slice::<Receipt>).transpose()?;
+    let receipt = original
+        .as_deref()
+        .map(crate::strict_json::decode::<Receipt>)
+        .transpose()?;
     println!(
         "TourBox: installed bundle {version} ({build}), official target {} Beta{}",
         release.version, release.beta
@@ -612,8 +568,6 @@ pub(in crate::studio) fn tourbox_beta() -> Result<()> {
     let installed_digest = bundle_digest(&app)?;
     verify_payload_match(&installed, &payload_info, &installed_digest, &payload_digest)?;
     ensure!(state(&path)? == original, "TourBox receipt changed during the update");
-    let parent = path.parent().context("Missing TourBox receipt directory")?;
-    let mut pending = tempfile::NamedTempFile::new_in(parent)?;
     let receipt = Receipt {
         version: release.version,
         beta: release.beta,
@@ -626,10 +580,12 @@ pub(in crate::studio) fn tourbox_beta() -> Result<()> {
         bundle_sha256: Some(installed_digest),
         verification: Some(BUNDLE_VERIFICATION.into()),
     };
-    serde_json::to_writer_pretty(&mut pending, &receipt)?;
-    pending.as_file().sync_all()?;
-    pending.persist(&path)?;
-    File::open(parent)?.sync_all()?;
+    studio_core::output::publish(
+        &path,
+        &serde_json::to_vec_pretty(&receipt)?,
+        studio_core::output::Policy::Reviewed(original.as_deref()),
+        |_| Ok(()),
+    )?;
     println!(
         "TourBox: {} — official {} Beta{}; exact signed application payload verified (bundle {} / build {})",
         if install {
@@ -663,6 +619,15 @@ mod tests {
         assert_eq!(package_team(signed)?, "ABCDEFGHIJ");
         assert!(package_team(&signed.replace("trusted by the Apple notary service", "not notarized")).is_err());
         Ok(())
+    }
+
+    #[test]
+    fn archive_links_may_repeat_but_conflicting_numeric_aliases_have_no_winner() {
+        let a = "https://cdn.tourboxtech.com/prod/console/TourBoxInstall5.12.0Beta10_arm64_100.zip";
+        assert!(discover(&format!("{a} {a}")).is_ok());
+        let b = a.replace("Beta10", "Beta010");
+        assert!(discover(&format!("{a} {b}")).is_err());
+        assert!(discover(&format!("{b} {a}")).is_err());
     }
 
     #[test]

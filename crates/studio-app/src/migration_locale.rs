@@ -254,6 +254,7 @@ pub fn source(value: &str, language: Language) -> String {
     let (chinese, english) = match value {
         "setup_profile" => ("旧版配置档案", "Legacy setup profile"),
         "macos_inventory" => ("旧版 Mac 工具清单", "Legacy Mac inventory"),
+        "studio_linux_backup" => ("Topgrade Linux 备份", "Topgrade Linux backup"),
         "studio_macos_backup" => ("Topgrade Mac 备份", "Topgrade Mac backup"),
         "studio_windows_backup" => ("Topgrade Windows 备份", "Topgrade Windows backup"),
         "winget_export" => ("WinGet 导出清单", "WinGet export"),
@@ -402,6 +403,7 @@ mod tests {
         for value in [
             "setup_profile",
             "macos_inventory",
+            "studio_linux_backup",
             "studio_macos_backup",
             "studio_windows_backup",
             "winget_export",

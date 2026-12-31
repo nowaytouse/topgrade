@@ -1,46 +1,3 @@
-#[cfg(windows)]
-use std::process::Output;
-
-#[cfg(windows)]
-use color_eyre::eyre::{Result, ensure};
-
-#[cfg(windows)]
-use crate::command::display_output;
-#[cfg(windows)]
-use crate::error::TopgradeError;
-#[cfg(windows)]
-use crate::executor::{Executor, ExecutorOutput};
-
-#[cfg(windows)]
-pub(super) fn run(command: &mut Executor, verbose: bool) -> Result<()> {
-    let ExecutorOutput::Wet(mut output) = command.output()? else {
-        return Ok(());
-    };
-    let result = check_update(&output);
-    compact_notice(&mut output.stderr, !verbose && result.is_ok());
-    display_output(&output)?;
-    result
-}
-
-#[cfg(windows)]
-fn check_update(output: &Output) -> Result<()> {
-    if !output.status.success() {
-        return Err(TopgradeError::ProcessFailed("Cursor --update-extensions".into(), output.status).into());
-    }
-    // Like the macOS CLI, Cursor can report a per-extension failure and still exit zero.
-    for stream in [&output.stdout, &output.stderr] {
-        ensure!(
-            !stream.split(|&byte| byte == b'\n').any(extension_error),
-            "Cursor reported an extension update failure"
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn extension_error(line: &[u8]) -> bool {
-    line.trim_ascii_start().starts_with(b"Error while updating extension ")
-}
-
 pub(super) fn compact_notice(stderr: &mut Vec<u8>, compact: bool) {
     if compact && only_url_notice(stderr) {
         *stderr = b"Cursor CLI uses deprecated url.parse() (DEP0169). Use --verbose for details.\n".to_vec();
@@ -69,10 +26,6 @@ fn only_url_notice(stderr: &[u8]) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    use std::os::windows::process::ExitStatusExt;
-    #[cfg(windows)]
-    use std::process::ExitStatus;
 
     #[test]
     fn recognizes_only_the_standalone_cursor_notice() {
@@ -88,25 +41,5 @@ mod tests {
         assert!(!only_url_notice(notice.replace("Cursor", "Code").as_bytes()));
         assert!(!only_url_notice(notice.replace("DEP0169", "DEP9999").as_bytes()));
         assert!(!only_url_notice(b"\xff"));
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn checks_exit_status_and_both_streams_for_extension_errors() {
-        let mut output = Output {
-            status: ExitStatus::from_raw(0),
-            stdout: b"No extension to update\n".to_vec(),
-            stderr: format!("(node:123) {NOTICE}\n{TRACE}\n").into_bytes(),
-        };
-        assert!(check_update(&output).is_ok());
-        let error = b"progress\r\n  Error while updating extension example.test: aborted\n";
-        output.stdout = error.to_vec();
-        assert!(check_update(&output).is_err());
-        output.stdout.clear();
-        output.stderr = error.to_vec();
-        assert!(check_update(&output).is_err());
-        output.stderr.clear();
-        output.status = ExitStatus::from_raw(1);
-        assert!(check_update(&output).is_err());
     }
 }

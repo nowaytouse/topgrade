@@ -6,6 +6,10 @@
 
 
 [misc]
+# Krita application and resource updates are frozen, including existing profiles
+# and --only. Set this to true to allow the selected updaters to run.
+# krita_updates = false
+
 # On Unix systems, Topgrade should not be run as root, it
 # will run commands with sudo or equivalent where needed.
 # Set this to true to suppress the warning and confirmation
@@ -29,6 +33,9 @@
 
 # Disable specific steps - same options as the command line flag
 # disable = ["system", "emacs"]
+# Skip selected managed rolling-tool updates without skipping other steps.
+# Exact keys: llvm_head, gradle_nightly, dotnet_daily, dotnetup_preview.
+# skip_tool_updates = ["llvm_head"]
 
 # Run these steps before all others
 # first = ["chezmoi"]
@@ -194,7 +201,10 @@
 
 
 [github_cli]
-# macOS Studio-managed Rust verifier, mutually exclusive with skills_updater.
+# Verify absolute installation paths, public GitHub repository URLs and pins
+# before and after the Windows/Linux batch. macOS also verifies ownership and
+# the installed tree. Use the regular or custom updater for other sources.
+# Mutually exclusive with skills_updater.
 # skills_native = true
 # Optional executable for verified skill updates; executed directly, without a shell.
 # Leading ~ is expanded. Leave unset to use the native `gh skill update --all` command.
@@ -202,7 +212,7 @@
 
 
 [helm]
-# macOS Studio-managed Rust verifier, mutually exclusive with repository_updater.
+# Verify repository indexes on macOS, Windows and Linux. Mutually exclusive with repository_updater.
 # repository_native = true
 # Optional executable for verified repository updates; executed directly, without a shell.
 # Leading ~ is expanded. Leave unset to use the native `helm repo update` command.
@@ -558,7 +568,8 @@
 # channels = ["stable"]
 
 [skills]
-# Use the managed macOS skill updater for this step (default: false).
+# On Windows and Linux require a local skills CLI and an explicit completion
+# message. On macOS use the managed updater and ownership policy (default: false).
 # native = false
 
 # Package runner to use to run the `skills` CLI when no local `skills`

@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context;
 use studio_deployment::cargo_tools as native;
 
 #[derive(Default)]
@@ -85,29 +84,14 @@ impl Studio {
     }
 
     fn start_cargo_redeploy(&mut self) {
-        if !cfg!(target_os = "macos") || self.worker.is_some() || !self.backup.cargo_tools.confirmed
+        if !studio_deployment::environment::NATIVE_RUNTIMES
+            || self.worker.is_some()
+            || !self.backup.cargo_tools.confirmed
         {
             return;
         }
         let prepared = (|| -> anyhow::Result<_> {
-            let snapshot = self
-                .backup
-                .snapshot
-                .as_ref()
-                .context("Capture or load a Mac inventory first")?;
-            anyhow::ensure!(
-                snapshot.platform == "macos",
-                "A Mac inventory is required before Cargo deployment"
-            );
-            let path = self
-                .backup
-                .path
-                .as_ref()
-                .context("Save the Mac inventory before Cargo deployment")?;
-            anyhow::ensure!(
-                studio_deployment::backup::load(path)? == *snapshot,
-                "Saved Mac inventory changed; capture or load it again"
-            );
+            self.backup.local_snapshot()?;
             let request = self.backup.cargo_tools.request();
             native::validate(&request)?;
             Ok(request)
@@ -117,7 +101,10 @@ impl Studio {
                 self.backup.cargo_tools.confirmed = false;
                 self.backup.cargo_tools.report = None;
                 self.start_network_mutating_worker(
-                    "正在重部署 Cargo 命令行工具",
+                    tx(
+                        "正在重部署 Cargo 命令行工具",
+                        "Redeploying Cargo command tools",
+                    ),
                     move |cancel| native::configure(request, cancel).map(WorkerResult::CargoTools),
                 );
             }
@@ -131,7 +118,9 @@ impl Studio {
     }
 
     pub(super) fn cargo_tools_page(&mut self, ui: &mut egui::Ui) {
-        ui.label(RichText::new("macOS · crates.io · reviewed Git HEAD").color(palette().muted));
+        ui.label(
+            RichText::new("macOS · Windows · Linux · crates.io · Git HEAD").color(palette().muted),
+        );
         ui.label(tx(
             "只显示审核过来源的常用 Rust CLI 工具。版本留空表示 crates.io 滚动最新版；可填写精确版本（含 beta 预发布号），或选择固定上游仓库的 HEAD。",
             "Only reviewed Rust CLI sources are listed. Leave version blank for the rolling crates.io release, enter an exact version (including a beta prerelease), or choose HEAD from the fixed upstream repository.",
@@ -141,7 +130,7 @@ impl Studio {
             .backup
             .snapshot
             .as_ref()
-            .filter(|snapshot| snapshot.platform == "macos")
+            .filter(|snapshot| snapshot.platform == std::env::consts::OS)
             .and_then(|snapshot| {
                 snapshot
                     .providers
@@ -167,8 +156,8 @@ impl Studio {
             ));
         } else {
             ui.label(RichText::new(tx(
-                "尚无 macOS Cargo 备份记录。先采集并保存 Mac 清单；部署前仍会生成新的本机基线。",
-                "No macOS Cargo inventory is saved yet. Capture and save a Mac inventory first; a fresh local baseline is also recorded before deployment.",
+                "先采集并保存当前平台的工具清单。部署前会重新采集本机 Cargo 清单。",
+                "Capture and save an inventory for this platform first. Cargo will be inspected again before deployment.",
             )).color(palette().muted));
         }
 
@@ -254,8 +243,8 @@ impl Studio {
             });
 
         ui.label(RichText::new(tx(
-            "Git HEAD 会先通过 HTTPS 查询默认分支，再把完整提交号传给 Cargo；会覆盖 ~/.cargo/bin 中同名程序。Cargo 构建脚本以当前用户权限运行，本功能不隔离或回滚这些脚本。",
-            "Git HEAD first resolves the default branch over HTTPS and passes the full commit to Cargo; it overwrites matching binaries in ~/.cargo/bin. Cargo build scripts run with your user privileges and are not sandboxed or rolled back.",
+            "Git HEAD 通过 HTTPS 查询一次默认分支。提交、安装记录和程序一致时跳过重建。更新可能覆盖用户 Cargo 目录下的同名程序。构建脚本使用当前用户权限，不提供隔离或回滚。",
+            "Git HEAD resolves the default branch once over HTTPS. Matching commits, installation records and executables skip a rebuild. Updates can overwrite matching programs in your Cargo directory. Build scripts run with your privileges, without sandboxing or rollback.",
         )).color(palette().danger));
         ui.horizontal_wrapped(|ui| {
             ui.checkbox(&mut self.backup.cargo_tools.confirmed, tx(
@@ -270,10 +259,10 @@ impl Studio {
                 if primary(
                     ui,
                     tx("重部署所选 Cargo 工具", "Redeploy selected Cargo tools"),
-                    cfg!(target_os = "macos")
+                    studio_deployment::environment::NATIVE_RUNTIMES
                         && self.worker.is_none()
                         && self.backup.cargo_tools.confirmed
-                        && self.backup.snapshot.as_ref().is_some_and(|snapshot| snapshot.platform == "macos")
+                        && self.backup.snapshot.as_ref().is_some_and(|snapshot| snapshot.platform == std::env::consts::OS)
                         && self.backup.path.is_some()
                         && result.is_ok(),
                 ).clicked() {
@@ -286,11 +275,14 @@ impl Studio {
                 self.open_file(FileOperation::SaveCargoReport);
             }
         });
-        if !cfg!(target_os = "macos") {
-            ui.label(RichText::new(tx(
-                "Cargo 原生重部署目前仅在 macOS 实机启用；Windows 继续使用可信部署工作区中的 Cargo 任务。",
-                "Native Cargo redeployment is currently enabled on macOS; Windows keeps using the reviewed Cargo tasks in its deployment workspace.",
-            )).color(palette().muted));
+        if !studio_deployment::environment::NATIVE_RUNTIMES {
+            ui.label(
+                RichText::new(tx(
+                    "此平台仅支持审核和导出请求。",
+                    "This platform supports request review and export only.",
+                ))
+                .color(palette().muted),
+            );
         }
         if let Some(report) = &self.backup.cargo_tools.report {
             ui.separator();

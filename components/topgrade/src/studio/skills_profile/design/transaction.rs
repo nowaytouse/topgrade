@@ -39,9 +39,8 @@ fn read(path: &Path) -> Result<Option<FileState>> {
     if !exists(path)? {
         return Ok(None);
     }
-    let file = open_file(path, false, DATA_LIMIT)?;
-    let mode = file.metadata()?.permissions().mode() & 0o777;
-    let payload = bounded(file, DATA_LIMIT)?;
+    let (payload, metadata) = crate::studio::owned_snapshot(path, false, DATA_LIMIT)?;
+    let mode = metadata.permissions().mode() & 0o777;
     Ok(Some(state(payload, mode)))
 }
 
@@ -295,11 +294,8 @@ pub(super) fn sync(home: &Path, root: &Path) -> Result<()> {
     }
     atomic_write(&backup.join("transaction.json"), &serde_json::to_vec(&journal)?, 0o600)?;
     sync_directory(&backup_root)?;
-    let mut marker = tempfile::NamedTempFile::new_in(root)?;
-    writeln!(marker, "{}", backup.strip_prefix(root)?.display())?;
-    marker.as_file().sync_all()?;
-    marker.persist_noclobber(root.join(PENDING))?;
-    sync_directory(root)?;
+    let marker = format!("{}\n", backup.strip_prefix(root)?.display());
+    crate::maintenance::state::publish(&root.join(PENDING), marker.as_bytes(), false)?;
     let applied = (|| {
         ensure!(
             bytes(&lock, DATA_LIMIT)? == lock_before && current(root)? == before,

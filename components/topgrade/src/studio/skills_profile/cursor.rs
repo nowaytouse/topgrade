@@ -6,7 +6,7 @@ use crate::studio::github_skills::ownership::{
 use chrono::Utc;
 use regex::Regex;
 use serde_json::json;
-use std::{collections::BTreeMap, ffi::CString, os::unix::ffi::OsStrExt, sync::LazyLock};
+use std::{collections::BTreeMap, sync::LazyLock};
 use walkdir::WalkDir;
 
 const SHARED: &str = ".agents/skills";
@@ -19,7 +19,6 @@ static MISSING: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^!\s+(.*?)\s+has no GitHub metadata\.").expect("static missing pattern"));
 static SKIPPED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?m)^!\s+Skipping\s+([^:]+):\s*(.+)$").expect("static skipped pattern"));
-static ANSI: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\x1b\[[0-?]*[ -/]*[@-~]").expect("static ANSI pattern"));
 
 #[derive(PartialEq, Eq)]
 pub(in crate::studio) struct Entry {
@@ -45,9 +44,7 @@ pub(in crate::studio) fn tree(root: &Path) -> Result<Tree> {
             continue;
         }
         ensure!(entry.file_type().is_file(), "Unsafe entry inside Cursor skill");
-        let file = open_file(entry.path(), false, MAX_FILE)?;
-        let metadata = file.metadata()?;
-        let content = bounded(file, MAX_FILE)?;
+        let (content, metadata) = crate::studio::owned_snapshot(entry.path(), false, MAX_FILE)?;
         total += content.len() as u64;
         ensure!(total <= MAX_TREE, "Cursor skill tree exceeds its byte limit");
         files.insert(
@@ -87,13 +84,7 @@ fn copy(root: &Path, stage: &Path, path: &Path, entry: &Entry) -> Result<()> {
 }
 
 pub(in crate::studio) fn exchange(left: &Path, right: &Path) -> Result<()> {
-    let left = CString::new(left.as_os_str().as_bytes())?;
-    let right = CString::new(right.as_os_str().as_bytes())?;
-    // One rename keeps the prior installation at the private backup path even on abrupt exit.
-    if unsafe { nix::libc::renamex_np(left.as_ptr(), right.as_ptr(), nix::libc::RENAME_SWAP) } != 0 {
-        return Err(io::Error::last_os_error()).context("Atomically exchange skill and backup");
-    }
-    Ok(())
+    crate::maintenance::state::move_directory(left, right, true).wrap_err("Atomically exchange skill and backup")
 }
 
 fn mirror(native: &Path, shared: &Path, name: &str, backup_dir: &Path) -> Result<&'static str> {
@@ -291,7 +282,7 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
             raw = raw.replace(&secret, "[REDACTED]");
         }
     }
-    let plain = ANSI.replace_all(&raw, "").replace('\r', "\n");
+    let plain = crate::command::diagnostic_lines(&raw);
     let skipped: BTreeMap<_, _> = SKIPPED
         .captures_iter(&plain)
         .map(|m| (m[1].to_owned(), m[2].to_owned()))
@@ -429,19 +420,15 @@ fn audit(home: &Path, native: &Path, shared: &Path) -> Result<()> {
 }
 
 fn sync_lock(home: &Path) -> Result<SkillLock> {
-    use std::os::unix::fs::OpenOptionsExt as _;
     let root = directory(home, Path::new(".local/state/topgrade-cursor-skills"), true)?;
     let path = root.join("sync.lock");
-    let file = fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(nix::libc::O_NOFOLLOW | nix::libc::O_NONBLOCK)
-        .open(&path)?;
-    super::super::check_file(&file, &path, true, 0)?;
-    SkillLock::acquire(file).wrap_err("Another Cursor skill sync is running")
+    match studio_core::locking::lock_empty(&path) {
+        Ok(file) => Ok(SkillLock(file)),
+        Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+            Err(error).wrap_err("Another Cursor skill sync is running")
+        }
+        Err(error) => Err(error).wrap_err("Cannot acquire the Cursor skill lock"),
+    }
 }
 
 pub(in crate::studio) fn repair_before_github(home: &Path, names: &[String]) -> Result<()> {
@@ -525,7 +512,12 @@ fn github_preflight_and_coverage_share_cursor_sync_lock() -> Result<()> {
     let error = run(&home).unwrap_err();
     assert!(format!("{error:#}").contains("Another Cursor skill sync is running"));
     drop(guard);
-    let _next = sync_lock(&home)?;
+    drop(sync_lock(&home)?);
+    let path = home.join(".local/state/topgrade-cursor-skills/sync.lock");
+    fs::write(&path, "unexpected state")?;
+    let error = sync_lock(&home).err().expect("nonempty lock must be rejected");
+    assert!(error.to_string().contains("Cannot acquire the Cursor skill lock"));
+    assert_eq!(fs::read_to_string(&path)?, "unexpected state");
     Ok(())
 }
 

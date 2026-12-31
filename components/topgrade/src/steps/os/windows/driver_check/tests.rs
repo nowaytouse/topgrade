@@ -73,7 +73,16 @@ fn strict_backup_paths_and_digest() {
     fs::write(&file, b"new").unwrap();
     check_backup(&root, &list, &mut report).unwrap();
     assert_eq!(report.reviews, 1);
-    for invalid in [r"..\secret", r"C:\x", r"\\host\file", "file:stream"] {
+    for invalid in [
+        r"..\secret",
+        r"C:\x",
+        r"\\host\file",
+        "file:stream",
+        "nul.ini",
+        "CONOUT$.txt",
+        "COM².dll",
+        "a?b",
+    ] {
         list[0].file = invalid.into();
         assert!(check_backup(&root, &list, &mut report).is_err());
         assert!(!filename(invalid));

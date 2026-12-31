@@ -10,14 +10,19 @@ use std::{
 const BREW: &str = "/opt/homebrew/bin/brew";
 
 fn probe(executable: &Path, args: &[&str]) -> Result<Output> {
-    command(executable)
-        .args(args)
-        .env("HOME", account_home()?)
-        .env("LANG", "C")
-        .env("LC_ALL", "C")
-        .env("HOMEBREW_NO_AUTO_UPDATE", "1")
-        .output_checked_with(|_| Ok(()))
-        .wrap_err_with(|| format!("Run {}", executable.display()))
+    crate::executor::probe(
+        command(executable)
+            .args(args)
+            .env("HOME", account_home()?)
+            .env("LANG", "C")
+            .env("LC_ALL", "C")
+            .env("HOMEBREW_NO_AUTO_UPDATE", "1"),
+        std::time::Duration::from_secs(30),
+        studio_core::process::OUTPUT_LIMIT as u64,
+        None,
+        crate::ctrlc::interrupted,
+    )
+    .wrap_err_with(|| format!("Run {}", executable.display()))
 }
 
 fn linkage_prefix(output: &Output, prefix: &str) -> bool {
@@ -109,100 +114,27 @@ pub(super) fn verify_linkage(output: Output) -> Result<()> {
     Ok(())
 }
 
-type VersionProbe = (&'static str, &'static str, &'static str, &'static str);
+use crate::maintenance::versions::{VERSION_TOOLS, VersionReport, reported};
 
-const VERSION_TOOLS: &[VersionProbe] = &[
-    ("Topgrade", "topgrade", "--version", "topgrade "),
-    ("Rust", "rustc", "--version", "rustc "),
-    ("Cargo", "cargo", "--version", "cargo "),
-    ("uv", "uv", "--version", ""),
-    ("Python", "python3", "--version", "Python "),
-    ("Node.js", "node", "--version", ""),
-    ("npm", "npm", "--version", ""),
-    ("pnpm", "pnpm", "--version", ""),
-    ("Yarn", "yarn", "--version", ""),
-    ("Deno", "deno", "--version", ""),
-    ("Git", "git", "--version", "git version "),
-    ("GitHub CLI", "gh", "--version", "gh version "),
-    ("Claude Code", "claude", "--version", ""),
-    ("Codex", "codex", "--version", "codex-cli "),
-    ("CMake", "cmake", "--version", "cmake version "),
-    ("Ninja", "ninja", "--version", ""),
-    ("Zig", "zig", "version", ""),
-    ("Go", "go", "version", "go version "),
-    ("yt-dlp", "yt-dlp", "--version", ""),
-    ("ExifTool", "exiftool", "-ver", ""),
-    ("ripgrep", "rg", "--version", "ripgrep "),
-    ("sing-box", "sing-box", "version", "sing-box version "),
-];
-
-fn resolve(home: &Path, tool: &str) -> Option<PathBuf> {
+fn resolve(home: &Path, tool: &str) -> Result<Option<PathBuf>> {
     match tool {
-        "topgrade" => std::env::current_exe().ok(),
+        "topgrade" => Ok(Some(std::env::current_exe()?)),
         "codex" => {
             let embedded = PathBuf::from(
                 "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
             );
             if embedded.is_file() {
-                Some(embedded)
+                Ok(Some(embedded))
             } else {
-                which(tool).ok().flatten()
+                which(tool)
             }
         }
-        "rustc" | "cargo" => which(tool).ok().flatten().or_else(|| {
+        "rustc" | "cargo" => Ok(which(tool)?.or_else(|| {
             let shim = home.join(".cargo/bin").join(tool);
             shim.is_file().then_some(shim)
-        }),
-        _ => which(tool).ok().flatten(),
+        })),
+        _ => which(tool),
     }
-}
-
-fn reported_version(path: &Path, arg: &str, prefix: &str, label: &str) -> Result<String> {
-    let result = if arg.is_empty() {
-        probe(path, &[])?
-    } else {
-        probe(path, &[arg])?
-    };
-    ensure!(
-        result.status.success(),
-        "{label} version probe exited with {}",
-        result.status
-    );
-    let stdout = String::from_utf8_lossy(&result.stdout);
-    let stderr = String::from_utf8_lossy(&result.stderr);
-    let line = stdout
-        .lines()
-        .chain(stderr.lines())
-        .find(|line| !line.trim().is_empty())
-        .ok_or_else(|| color_eyre::eyre::eyre!("{label} returned no version"))?;
-    let value = line.strip_prefix(prefix).unwrap_or(line).trim();
-    let value = match label {
-        "Claude Code" => value.strip_suffix(" (Claude Code)").unwrap_or(value),
-        "FFmpeg" | "FFprobe" => value.split(" Copyright (c)").next().unwrap_or(value),
-        _ => value,
-    };
-    let value = if label == "ImageMagick" {
-        let words = value
-            .split_whitespace()
-            .filter(|part| !part.starts_with("https://") && !part.starts_with("http://"))
-            .collect::<Vec<_>>();
-        let value = words.join(" ").replace("(Beta)", "Beta");
-        let (base, embedded) = value.rsplit_once(' ').unwrap_or(("", &value));
-        match embedded.split_once(':') {
-            Some((hash, date))
-                if hash.len() >= 7
-                    && hash.bytes().all(|b| b.is_ascii_hexdigit())
-                    && date.len() == 8
-                    && date.bytes().all(|b| b.is_ascii_digit()) =>
-            {
-                format!("{base} | embedded {hash}@{date}")
-            }
-            _ => value,
-        }
-    } else {
-        value.to_owned()
-    };
-    Ok(value.chars().filter(|c| !c.is_control()).collect())
 }
 
 fn head_revision(value: &str) -> String {
@@ -233,38 +165,76 @@ fn brew_version(formula: &str) -> Option<String> {
     if keg.parent()? != rack {
         return None;
     }
-    Some(head_revision(keg.file_name()?.to_str()?))
+    let version = keg.file_name()?.to_str()?;
+    if version.chars().any(char::is_control) || studio_core::diagnostics::sensitive(version) {
+        return None;
+    }
+    Some(head_revision(version))
 }
 
-pub(super) fn run_versions() -> Result<()> {
+pub(crate) fn run_versions() -> Result<VersionReport> {
     let home = account_home()?;
+    collect_versions(
+        |program, arg| {
+            let Some(path) = resolve(&home, program)? else {
+                return Ok(None);
+            };
+            let args = [arg];
+            probe(&path, if arg.is_empty() { &[] } else { &args }).map(Some)
+        },
+        brew_version,
+    )
+}
+
+fn collect_versions(
+    mut read: impl FnMut(&str, &str) -> Result<Option<Output>>,
+    mut brew_version: impl FnMut(&str) -> Option<String>,
+) -> Result<VersionReport> {
+    let mut versions = VersionReport::default();
     let mut failed = Vec::new();
-    println!("{:<18} Installed / Reported", "Tool");
-    let mut report = |label: &str, program, arg, prefix, formula: Option<&str>, show_absent: bool| {
-        let executable = resolve(&home, program);
-        if executable.is_none() && !show_absent {
-            return;
+    let mut brew = |formula: &str| {
+        if let Some(revision) = versions.homebrew.get(formula) {
+            return Some(revision.clone());
         }
-        let reported = executable
-            .as_ref()
-            .and_then(|path| match reported_version(path, arg, prefix, label) {
-                Ok(value) => Some(value),
+        let revision = brew_version(formula)?;
+        versions.homebrew.insert(formula.to_owned(), revision.clone());
+        Some(revision)
+    };
+    println!("{:<18} Installed / Reported", "Tool");
+    let mut report =
+        |label: &str, program: &str, arg, prefix, formula: Option<&str>, show_absent: bool| -> Result<()> {
+            crate::ctrlc::check()?;
+            let reading = read(program, arg).and_then(|output| {
+                let Some(output) = output else { return Ok(None) };
+                let display = reported(&output, prefix, label)?;
+                // Keep raw CLI prefixes for Rust and Cargo, even when a shim omits them.
+                let value = if matches!(program, "rustc" | "cargo") {
+                    reported(&output, "", label)?
+                } else {
+                    display.clone()
+                };
+                versions.tools.insert(program.to_owned(), value);
+                Ok(Some(display))
+            });
+            let reported = match reading {
+                Ok(None) if !show_absent => return Ok(()),
+                Ok(value) => value,
                 Err(error) => {
                     eprintln!("{error:#}");
                     failed.push(label.to_owned());
                     None
                 }
-            });
-        let brew = formula.and_then(brew_version);
-        let version = match (brew, reported) {
-            (Some(brew), Some(reported)) => format!("{brew} | {reported}"),
-            (Some(value), None) | (None, Some(value)) => value,
-            (None, None) => "—".into(),
+            };
+            let version = match (formula.and_then(&mut brew), reported) {
+                (Some(brew), Some(reported)) => format!("{brew} | {reported}"),
+                (Some(value), None) | (None, Some(value)) => value,
+                (None, None) => "—".into(),
+            };
+            println!("{label:<18} {version}");
+            Ok(())
         };
-        println!("{label:<18} {version}");
-    };
     for &(label, program, arg, prefix) in VERSION_TOOLS {
-        report(label, program, arg, prefix, None, program == "codex");
+        report(label, program, arg, prefix, None, program == "codex")?;
     }
     for (label, program, arg, prefix, formula, show_absent) in [
         ("FFmpeg", "ffmpeg", "-version", "ffmpeg version ", "ffmpeg", false),
@@ -283,21 +253,64 @@ pub(super) fn run_versions() -> Result<()> {
         ("OpenCV", "opencv_version", "", "", "opencv", true),
         ("llama.cpp", "llama-cli", "--version", "version:", "llama.cpp", true),
     ] {
-        report(label, program, arg, prefix, Some(formula), show_absent);
+        report(label, program, arg, prefix, Some(formula), show_absent)?;
     }
-    println!(
-        "{:<18} {}",
-        "libssh2",
-        brew_version("libssh2").as_deref().unwrap_or("—")
-    );
+    println!("{:<18} {}", "libssh2", brew("libssh2").as_deref().unwrap_or("—"));
+    crate::ctrlc::check()?;
     ensure!(failed.is_empty(), "Version probes failed: {}", failed.join(", "));
-    Ok(())
+    Ok(versions)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::{os::unix::process::ExitStatusExt, process::ExitStatus};
+
+    #[test]
+    fn mac_cli_reports_native_probes_and_replaces_stale_success_on_failure() -> Result<()> {
+        use crate::maintenance::profile::{ReportLayout, recorded, supported};
+
+        assert!(supported("cli_versions"));
+        let temp = tempfile::tempdir()?;
+        let path = temp.path().join("cli_versions-latest.json");
+        for status in [0, 42, 0] {
+            let mut media = Vec::new();
+            let result = recorded("cli_versions", &path, false, ReportLayout::Summary, || {
+                collect_versions(
+                    |program, _| {
+                        match program {
+                            "ffmpeg" | "ffprobe" | "cjxl" | "djxl" | "magick" => media.push(program.to_owned()),
+                            "rustc" => (),
+                            _ => return Ok(None),
+                        }
+                        let code = if program == "ffmpeg" { status } else { 0 };
+                        Ok(Some(Output {
+                            status: ExitStatus::from_raw(code << 8),
+                            stdout: format!("{program} 1.2.3").into_bytes(),
+                            stderr: b"private fixture error".to_vec(),
+                        }))
+                    },
+                    |formula| (formula == "ffmpeg").then(|| head_revision("HEAD-1234abcd_2")),
+                )?
+                .into_json()
+            });
+            assert_eq!(media, ["ffmpeg", "ffprobe", "cjxl", "djxl", "magick"]);
+            let bytes = std::fs::read_to_string(&path)?;
+            assert!(!bytes.contains("private fixture error"));
+            let saved: serde_json::Value = serde_json::from_str(&bytes)?;
+            assert_eq!(saved["success"], status == 0);
+            if status == 0 {
+                result?;
+                assert_eq!(saved["result"]["tools"]["rustc"], "rustc 1.2.3");
+                assert_eq!(saved["result"]["tools"]["ffprobe"], "ffprobe 1.2.3");
+                assert_eq!(saved["result"]["homebrew"]["ffmpeg"], "HEAD-1234abcd (rev 2)");
+            } else {
+                assert!(format!("{:#}", result.unwrap_err()).contains("FFmpeg"));
+                assert!(saved.get("result").is_none());
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn brew_linkage_catches_success_with_broken_sections() {

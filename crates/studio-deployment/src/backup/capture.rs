@@ -1,26 +1,68 @@
 use super::*;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows, test))]
 use crate::process::{Invocation, Output, Runner};
-use serde::de::{MapAccess, Visitor};
-use std::collections::BTreeMap;
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+use std::fs;
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 use std::{path::PathBuf, sync::atomic::Ordering};
 
-#[cfg(target_os = "macos")]
-const TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
-#[cfg(target_os = "macos")]
-struct Native;
-#[cfg(target_os = "macos")]
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) struct Native;
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
 impl Runner for Native {
     fn run(&mut self, invocation: &Invocation, cancel: &Arc<AtomicBool>) -> Result<Output> {
-        crate::process::run_bounded(invocation, cancel, TIMEOUT)
+        #[cfg(target_os = "macos")]
+        if invocation
+            .program
+            .file_name()
+            .is_some_and(|name| name == "brew")
+        {
+            return crate::maintenance::brew_inventory::run_list(
+                &crate::maintenance::account_home()?,
+                invocation,
+                cancel,
+                std::time::Duration::from_secs(60),
+            );
+        }
+        crate::process::run_inventory(invocation, cancel, std::time::Duration::from_secs(60))
     }
 }
-#[cfg(any(target_os = "macos", test))]
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
 struct Request {
     kind: &'static str,
     invocation: Option<Invocation>,
 }
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn tool_requests(home: &Path, cargo: Option<PathBuf>, uv: Option<PathBuf>) -> Result<[Request; 2]> {
+    let cargo = if let Some(program) = cargo {
+        Some(Invocation {
+            program,
+            args: crate::cargo_tools::list_args(&home.join(".cargo"))?,
+            vscode_node: false,
+            npm_node: false,
+        })
+    } else {
+        None
+    };
+    let uv = uv.map(|program| Invocation {
+        program,
+        args: crate::python_tools::list_args(),
+        vscode_node: false,
+        npm_node: false,
+    });
+    Ok([
+        Request {
+            kind: "cargo",
+            invocation: cargo,
+        },
+        Request {
+            kind: "uv",
+            invocation: uv,
+        },
+    ])
+}
+
 #[cfg(any(target_os = "macos", test))]
 fn invocation(program: PathBuf, args: &[&str]) -> Invocation {
     Invocation {
@@ -36,8 +78,8 @@ fn first(paths: impl IntoIterator<Item = PathBuf>) -> Option<PathBuf> {
         .into_iter()
         .find(|path| path.is_absolute() && path.is_file())
 }
-#[cfg(any(target_os = "macos", test))]
-pub(super) fn brew_runtime_ready(brew: &Path) -> bool {
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+pub(crate) fn brew_runtime_ready(brew: &Path) -> bool {
     let check = || -> Result<bool> {
         let executable = brew.canonicalize()?;
         let repository = executable
@@ -45,10 +87,10 @@ pub(super) fn brew_runtime_ready(brew: &Path) -> bool {
             .and_then(Path::parent)
             .context("Invalid Homebrew location")?;
         let vendor = repository.join("Library/Homebrew/vendor");
-        let mut version = String::new();
-        File::open(vendor.join("portable-ruby-version"))?
-            .take(65)
-            .read_to_string(&mut version)?;
+        let version = String::from_utf8(studio_core::input::read_regular(
+            &vendor.join("portable-ruby-version"),
+            65,
+        )?)?;
         let version = version.trim();
         ensure!(
             version.len() <= 64 && valid_version(version),
@@ -105,7 +147,7 @@ pub(crate) fn npm_cli_paths() -> Option<(PathBuf, PathBuf, PathBuf)> {
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn requests(home: &Path) -> Vec<Request> {
+fn requests(home: &Path) -> Result<Vec<Request>> {
     let brew = first([
         "/opt/homebrew/bin/brew".into(),
         "/usr/local/bin/brew".into(),
@@ -113,41 +155,9 @@ fn requests(home: &Path) -> Vec<Request> {
     .filter(|path| brew_runtime_ready(path));
     let cargo = first([home.join(".cargo/bin/cargo")]);
     let uv = uv_program(home);
-    let npm = npm_cli_paths().map(|(node, cli, prefix)| {
-        let mut result = invocation(node, &[]);
-        result.npm_node = true;
-        result.args = vec![
-            cli.to_string_lossy().into_owned(),
-            "ls".into(),
-            "--global".into(),
-            "--json".into(),
-            "--depth=0".into(),
-            "--long".into(),
-            "--ignore-scripts".into(),
-            "--offline".into(),
-            "--no-progress".into(),
-            "--color=false".into(),
-            "--no-update-notifier".into(),
-            "--no-audit".into(),
-            "--no-fund".into(),
-            "--userconfig=/dev/null".into(),
-            // npm rejects two sources with the same path; /dev is not user writable.
-            "--globalconfig=/dev/null.ltsc-global".into(),
-            format!("--prefix={}", prefix.display()),
-        ];
-        result
-    });
-    let vscode = vscode_cli_paths(home).map(|(electron, cli)| {
-        let mut result = invocation(electron, &[]);
-        result.vscode_node = true;
-        result.args = vec![
-            cli.to_string_lossy().into_owned(),
-            "--list-extensions".into(),
-            "--show-versions".into(),
-        ];
-        result
-    });
-    vec![
+    let [npm, vscode] = javascript_requests(npm_cli_paths(), vscode_cli_paths(home))?;
+    let [cargo, uv] = tool_requests(home, cargo, uv)?;
+    Ok(vec![
         Request {
             kind: "brew_formula",
             invocation: brew
@@ -158,32 +168,39 @@ fn requests(home: &Path) -> Vec<Request> {
             kind: "brew_cask",
             invocation: brew.map(|p| invocation(p, &["list", "--cask", "--versions"])),
         },
-        Request {
-            kind: "cargo",
-            invocation: cargo.map(|p| {
-                let mut result = invocation(p, &["install", "--list", "--root"]);
-                result
-                    .args
-                    .push(home.join(".cargo").to_string_lossy().into_owned());
-                result
-            }),
-        },
-        Request {
-            kind: "uv",
-            invocation: uv.map(|p| {
-                invocation(
-                    p,
-                    &[
-                        "tool",
-                        "list",
-                        "--no-config",
-                        "--no-progress",
-                        "--color",
-                        "never",
-                    ],
-                )
-            }),
-        },
+        cargo,
+        uv,
+        npm,
+        vscode,
+    ])
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn javascript_requests(
+    npm: Option<(PathBuf, PathBuf, PathBuf)>,
+    vscode: Option<(PathBuf, PathBuf)>,
+) -> Result<[Request; 2]> {
+    let npm = if let Some((program, cli, prefix)) = npm {
+        Some(Invocation {
+            program,
+            args: crate::npm_tools::list_args(&cli, &prefix)?,
+            npm_node: true,
+            vscode_node: false,
+        })
+    } else {
+        None
+    };
+    let vscode = if let Some((program, cli)) = vscode {
+        Some(Invocation {
+            program,
+            args: crate::vscode_tools::list_args(&cli)?,
+            npm_node: false,
+            vscode_node: true,
+        })
+    } else {
+        None
+    };
+    Ok([
         Request {
             kind: "npm",
             invocation: npm,
@@ -192,30 +209,177 @@ fn requests(home: &Path) -> Vec<Request> {
             kind: "vscode",
             invocation: vscode,
         },
-    ]
+    ])
 }
-#[cfg(target_os = "macos")]
-pub(super) fn collect(cancel: Arc<AtomicBool>) -> Result<Snapshot> {
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("macOS home directory is unavailable")?;
-    ensure!(
-        home.is_absolute() && home.is_dir(),
-        "macOS home directory is invalid"
-    );
-    let captured_at = std::time::SystemTime::now()
+
+#[cfg(target_os = "linux")]
+fn linux_pair(
+    pairs: impl IntoIterator<Item = (PathBuf, PathBuf)>,
+) -> Result<Option<(PathBuf, PathBuf)>> {
+    for (program, cli) in pairs {
+        let present = |path: &Path| match path.symlink_metadata() {
+            Ok(_) => Ok(true),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(error) => Err(error),
+        };
+        if present(&program)? && present(&cli)? {
+            // Keep the supported pair together. If it is unsafe the runner
+            // reports a failed capture, without trying an unrelated runtime.
+            return Ok(Some((program, cli)));
+        }
+    }
+    Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_npm_paths(home: &Path) -> Result<Option<(PathBuf, PathBuf, PathBuf)>> {
+    let prefix = home.join(".local");
+    let candidates = [
+        (
+            prefix.join("bin/node"),
+            prefix.join("lib/node_modules/npm/bin/npm-cli.js"),
+        ),
+        (
+            "/usr/local/bin/node".into(),
+            "/usr/local/lib/node_modules/npm/bin/npm-cli.js".into(),
+        ),
+        (
+            "/usr/bin/node".into(),
+            "/usr/share/nodejs/npm/bin/npm-cli.js".into(),
+        ),
+        (
+            "/usr/bin/node".into(),
+            "/usr/lib/node_modules/npm/bin/npm-cli.js".into(),
+        ),
+    ];
+    Ok(linux_pair(candidates)?.map(|(node, cli)| (node, cli, prefix)))
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn linux_vscode_paths(home: &Path) -> Result<Option<(PathBuf, PathBuf)>> {
+    linux_pair(
+        [
+            home.join(".local/share/code"),
+            PathBuf::from("/usr/share/code"),
+        ]
+        .into_iter()
+        .map(|root| (root.join("code"), root.join("resources/app/out/cli.js"))),
+    )
+}
+
+#[cfg(any(windows, target_os = "linux", target_os = "macos"))]
+pub(super) fn timestamp() -> Result<String> {
+    Ok(std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .context("System clock precedes Unix epoch")?
         .as_secs()
-        .to_string();
-    collect_with(&mut Native, requests(&home), cancel, captured_at)
+        .to_string())
 }
-#[cfg(any(target_os = "macos", test))]
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub(super) fn collect(cancel: Arc<AtomicBool>) -> Result<Snapshot> {
+    let home = crate::process::user_home()?;
+    #[cfg(target_os = "macos")]
+    let commands = requests(&home)?;
+    #[cfg(target_os = "linux")]
+    let commands = {
+        let path = home.join(".cargo/bin/cargo");
+        let cargo = match path.symlink_metadata() {
+            Ok(_) => Some(path),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e.into()),
+        };
+        let uv = match super::uv_program() {
+            Ok(path) => Some(path),
+            Err(e) if e.is::<MissingProvider>() => None,
+            Err(e) => return Err(e),
+        };
+        let [cargo, uv] = tool_requests(&home, cargo, uv)?;
+        let [npm, vscode] =
+            javascript_requests(linux_npm_paths(&home)?, linux_vscode_paths(&home)?)?;
+        vec![cargo, uv, npm, vscode]
+    };
+    collect_with(
+        &mut Native,
+        commands,
+        cancel,
+        timestamp()?,
+        std::env::consts::OS,
+    )
+}
+/// All command-backed inventory adapters use the same failure ordering.
+/// The caller still chooses the executable, environment, and package parser.
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+pub(super) fn collect_command(
+    runner: &mut impl crate::process::Runner,
+    command: &crate::process::Invocation,
+    cancel: &Arc<AtomicBool>,
+    provider: &mut ProviderSnapshot,
+    parse: impl FnOnce(&str) -> Result<(Vec<Package>, bool)>,
+) -> Result<()> {
+    crate::process::check_running(cancel)?;
+    provider.status = "failed".into();
+    let output = runner.run(command, cancel);
+    crate::process::check_running(cancel)?;
+    provider.detail = match output {
+        Err(_) => CAPTURE_FAILED,
+        Ok(output) if output.cancelled => {
+            anyhow::bail!("Developer environment collection was cancelled")
+        }
+        Ok(output) if output.timed_out => TIMED_OUT,
+        Ok(output) if output.code != 0 => FAILED,
+        Ok(output) if !crate::process::clean_inventory(&provider.kind, &command.args, &output) => {
+            INVALID
+        }
+        Ok(output) => match parse(&output.stdout) {
+            Err(_) => INVALID,
+            Ok((packages, omitted)) => {
+                provider.packages = packages;
+                if omitted {
+                    if provider.kind == "scoop" && !provider.packages.is_empty() {
+                        provider.status = "partial".into();
+                    }
+                    OMITTED
+                } else {
+                    provider.status = "complete".into();
+                    COMPLETE
+                }
+            }
+        },
+    }
+    .into();
+    Ok(())
+}
+
+#[cfg(any(windows, target_os = "macos", target_os = "linux", test))]
+pub(super) fn finish(
+    platform: &'static str,
+    version: u32,
+    captured_at: String,
+    providers: Vec<ProviderSnapshot>,
+    mut warnings: Vec<String>,
+) -> Result<Snapshot> {
+    if providers.iter().any(|p| p.status != "complete") {
+        warnings.push(PARTIAL.into());
+    }
+    let snapshot = Snapshot {
+        schema_version: version,
+        platform: platform.into(),
+        captured_at,
+        providers,
+        warnings,
+    };
+    validate(&snapshot)?;
+    Ok(snapshot)
+}
+
+#[cfg(any(target_os = "macos", target_os = "linux", test))]
 fn collect_with(
     runner: &mut impl Runner,
     requests: Vec<Request>,
     cancel: Arc<AtomicBool>,
     captured_at: String,
+    platform: &'static str,
 ) -> Result<Snapshot> {
     let mut providers = Vec::new();
     for request in requests {
@@ -235,38 +399,14 @@ fn collect_with(
             .into(),
         };
         if let Some(invocation) = request.invocation {
-            provider.status = "failed".into();
-            match runner.run(&invocation, &cancel) {
-                Err(_) => provider.detail = CAPTURE_FAILED.into(),
-                Ok(output) => {
-                    ensure!(
-                        !output.cancelled && !cancel.load(Ordering::Acquire),
-                        "Developer environment collection was cancelled"
-                    );
-                    if output.timed_out {
-                        provider.detail = TIMED_OUT.into();
-                    } else if output.code != 0 {
-                        provider.detail = FAILED.into();
-                    } else if !output.stderr.trim().is_empty() {
-                        provider.detail = INVALID.into();
-                    } else {
-                        let npm_root = invocation
-                            .args
-                            .iter()
-                            .find_map(|arg| arg.strip_prefix("--prefix="))
-                            .map(|prefix| PathBuf::from(prefix).join("lib"));
-                        match parse_packages(request.kind, &output.stdout, npm_root.as_deref()) {
-                            Ok((packages, omitted)) => {
-                                provider.packages = packages;
-                                provider.status =
-                                    if omitted { "failed" } else { "complete" }.into();
-                                provider.detail = if omitted { OMITTED } else { COMPLETE }.into();
-                            }
-                            Err(_) => provider.detail = INVALID.into(),
-                        }
-                    }
-                }
-            }
+            collect_command(runner, &invocation, &cancel, &mut provider, |text| {
+                let npm_root = invocation
+                    .args
+                    .windows(2)
+                    .find(|pair| pair[0] == "--prefix")
+                    .map(|pair| crate::npm_tools::inventory_root(Path::new(&pair[1])));
+                parse_packages(request.kind, text, npm_root.as_deref())
+            })?;
         }
         providers.push(provider);
     }
@@ -274,19 +414,13 @@ fn collect_with(
         !cancel.load(Ordering::Acquire),
         "Developer environment collection was cancelled"
     );
-    let mut warnings = vec![INVENTORY.into(), LOCATIONS.into()];
-    if providers.iter().any(|p| p.status != "complete") {
-        warnings.push(PARTIAL.into());
-    }
-    let snapshot = Snapshot {
-        schema_version: 1,
+    finish(
+        platform,
+        if platform == "linux" { 2 } else { 1 },
         captured_at,
-        platform: "macos".into(),
         providers,
-        warnings,
-    };
-    validate(&snapshot)?;
-    Ok(snapshot)
+        vec![INVENTORY.into(), LOCATIONS.into()],
+    )
 }
 fn package(kind: &str, name: &str, version: &str) -> Result<Package> {
     ensure!(
@@ -321,84 +455,19 @@ pub(super) fn parse_packages(
                 packages.push(package(kind, fields[0], &fields[1..].join(","))?);
             }
         }
-        "cargo" | "uv" => {
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                if kind == "cargo" && line.starts_with(char::is_whitespace) {
-                    ensure!(
-                        !packages.is_empty(),
-                        "Executable appears before a package header"
-                    );
-                    ensure!(
-                        line.trim()
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-                        "Invalid Cargo executable"
-                    );
-                    continue;
-                }
-                if kind == "uv" && line.starts_with("- ") {
-                    ensure!(
-                        !packages.is_empty(),
-                        "Executable appears before a package header"
-                    );
-                    ensure!(
-                        line[2..]
-                            .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)),
-                        "Invalid uv executable"
-                    );
-                    continue;
-                }
-                let line = if kind == "cargo" {
-                    line.strip_suffix(':')
-                        .context("Missing Cargo package marker")?
-                } else {
-                    line
-                };
-                let fields: Vec<_> = line.split_whitespace().collect();
-                ensure!(fields.len() == 2, "Invalid package header");
-                packages.push(package(
-                    kind,
-                    fields[0],
-                    fields[1]
-                        .strip_prefix('v')
-                        .context("Missing package version")?,
-                )?);
+        "cargo" => return Ok((crate::cargo_tools::parse_inventory(text)?, false)),
+        "uv" => {
+            for (name, version) in studio_core::uv::parse_tools(text)? {
+                // A snapshot must also meet its existing version grammar.
+                packages.push(package(kind, &name, &version)?);
             }
         }
-        "vscode" => {
-            for line in text.lines().filter(|line| !line.trim().is_empty()) {
-                let (name, version) = line.rsplit_once('@').context("Missing extension version")?;
-                packages.push(package(kind, name, version)?);
-            }
-        }
+        "vscode" => return Ok((crate::vscode_tools::parse_inventory(text)?, false)),
         "npm" => {
-            #[derive(Deserialize)]
-            struct Listing {
-                path: String,
-                #[serde(default, deserialize_with = "unique_dependencies")]
-                dependencies: BTreeMap<String, NpmPackage>,
-                #[serde(default)]
-                problems: Vec<serde_json::Value>,
-                #[serde(default)]
-                error: Option<serde_json::Value>,
-            }
-            let listing: Listing = serde_json::from_str(text).context("Invalid npm list JSON")?;
-            ensure!(
-                npm_root.is_some_and(|root| Path::new(&listing.path) == root),
-                "npm root does not match selected standard installation"
-            );
-            ensure!(
-                listing.problems.is_empty() && listing.error.is_none(),
-                "npm reports incomplete metadata"
-            );
-            for (name, entry) in listing.dependencies {
-                ensure!(
-                    !entry.invalid && !entry.missing && entry.problems.is_empty(),
-                    "npm package metadata is incomplete"
-                );
-                packages.push(package(kind, &name, &entry.version)?);
-            }
+            return Ok((
+                crate::npm_tools::parse_inventory(text, npm_root.context("Missing npm root")?)?,
+                false,
+            ));
         }
         _ => anyhow::bail!("Unsupported package provider"),
     }
@@ -416,41 +485,6 @@ pub(super) fn parse_packages(
     }
     Ok((packages, omitted))
 }
-#[derive(Deserialize)]
-struct NpmPackage {
-    version: String,
-    #[serde(default)]
-    invalid: bool,
-    #[serde(default)]
-    missing: bool,
-    #[serde(default)]
-    problems: Vec<serde_json::Value>,
-}
-fn unique_dependencies<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<BTreeMap<String, NpmPackage>, D::Error> {
-    struct Dependencies;
-    impl<'de> Visitor<'de> for Dependencies {
-        type Value = BTreeMap<String, NpmPackage>;
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            f.write_str("unique npm dependencies")
-        }
-        fn visit_map<M: MapAccess<'de>>(
-            self,
-            mut map: M,
-        ) -> std::result::Result<Self::Value, M::Error> {
-            let mut result = BTreeMap::new();
-            while let Some((key, value)) = map.next_entry::<String, NpmPackage>()? {
-                if result.insert(key, value).is_some() {
-                    return Err(serde::de::Error::custom("Duplicate npm identity"));
-                }
-            }
-            Ok(result)
-        }
-    }
-    d.deserialize_map(Dependencies)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -485,6 +519,58 @@ mod tests {
                 invocation: Some(invocation("/trusted/tool".into(), &[])),
             })
             .collect()
+    }
+    #[test]
+    fn native_uv_empty_message_is_not_a_wildcard_for_stderr_or_unsuccessful_lists() -> Result<()> {
+        for (kind, list, code, stdout, stderr, expected) in [
+            ("uv", true, 0, "", "No tools installed\r\n", COMPLETE),
+            ("uv", true, 0, "", "No tools installed\n", COMPLETE),
+            ("uv", true, 0, "", "No tools installed", COMPLETE),
+            ("uv", true, 0, "", "No tools installed\n\n", INVALID),
+            ("uv", true, 0, "", "No tools installed\nprivate", INVALID),
+            (
+                "uv",
+                true,
+                0,
+                "ruff v0.12.0\n",
+                "No tools installed",
+                INVALID,
+            ),
+            ("uv", true, 1, "", "No tools installed", FAILED),
+            ("uv", false, 0, "", "No tools installed", INVALID),
+            ("cargo", true, 0, "", "No tools installed", INVALID),
+        ] {
+            let mut command = invocation("/trusted/tool".into(), &[]);
+            if list {
+                command.args = crate::python_tools::list_args();
+            }
+            let mut provider = ProviderSnapshot {
+                kind: kind.into(),
+                status: String::new(),
+                packages: vec![],
+                detail: String::new(),
+            };
+            let mut fake = Fake {
+                calls: 0,
+                outputs: VecDeque::from([Ok(Output {
+                    code,
+                    stderr: stderr.into(),
+                    ..output(stdout)
+                })]),
+            };
+            collect_command(
+                &mut fake,
+                &command,
+                &Arc::new(AtomicBool::new(false)),
+                &mut provider,
+                |text| parse_packages(kind, text),
+            )?;
+            assert_eq!(provider.detail, expected);
+            assert_eq!(provider.status == "complete", expected == COMPLETE);
+            assert!(provider.packages.is_empty());
+            assert_eq!(fake.calls, 1);
+        }
+        Ok(())
     }
     #[test]
     fn parses_multiple_brew_versions_cargo_uv_and_extensions_without_private_metadata() {
@@ -534,13 +620,15 @@ mod tests {
             ("uv", "tool v1.0.0\nsecret\u{fffd}\n"),
             ("cargo", "    rg\n"),
             ("uv", "- ruff\n"),
+            ("uv", "tool v1.2\n- ../outside\n"),
+            ("uv", "foo-bar v1.0\nFoo._BAR v1.1\n"),
         ] {
             assert!(parse_packages(kind, text).is_err());
         }
     }
     #[test]
     fn npm_requires_versions_unique_names_exact_root_and_no_partial_metadata() {
-        assert_eq!(parse_packages("npm", r#"{"path":"/opt/homebrew/lib","dependencies":{"typescript":{"version":"5.9.2"},"@scope/tool":{"version":"1.2.3"}}}"#).unwrap().0.len(), 2);
+        assert_eq!(parse_packages("npm", r#"{"path":"/opt/homebrew/lib","dependencies":{"typescript":{"name":"typescript","path":"/opt/homebrew/lib/node_modules/typescript","version":"5.9.2"},"@scope/tool":{"name":"@scope/tool","path":"/opt/homebrew/lib/node_modules/@scope/tool","version":"1.2.3"}}}"#).unwrap().0.len(), 2);
         assert!(
             parse_packages("npm", r#"{"path":"/opt/homebrew/lib"}"#)
                 .unwrap()
@@ -587,6 +675,7 @@ mod tests {
             requests,
             Arc::new(AtomicBool::new(false)),
             "123".into(),
+            "macos",
         )
         .unwrap();
         assert_eq!(
@@ -615,7 +704,8 @@ mod tests {
                 &mut runner,
                 fixture_requests(),
                 Arc::new(AtomicBool::new(true)),
-                "123".into()
+                "123".into(),
+                "macos"
             )
             .is_err()
         );
@@ -632,7 +722,8 @@ mod tests {
                 &mut runner,
                 fixture_requests(),
                 Arc::new(AtomicBool::new(false)),
-                "123".into()
+                "123".into(),
+                "macos"
             )
             .is_err()
         );
@@ -671,7 +762,7 @@ mod tests {
     }
     #[test]
     fn discovery_uses_only_fixed_locations_and_never_path_or_shell() {
-        let requests = requests(Path::new("/missing-home-ltsc-fixture"));
+        let requests = requests(Path::new("/missing-home-ltsc-fixture")).unwrap();
         assert_eq!(requests.len(), 6);
         for request in requests {
             if let Some(inv) = request.invocation {

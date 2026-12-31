@@ -1,6 +1,6 @@
 use std::{
     fs::{self, DirBuilder, File, FileTimes, Metadata, OpenOptions},
-    io::{self, Read, Write},
+    io::{self, Write},
     os::{
         fd::AsRawFd,
         unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
@@ -41,8 +41,7 @@ const CMAKE_VENDORED: &str = r#"    source_dir = "."
     system "cmake", "-S", source_dir, "-B", "build", *args, *std_cmake_args"#;
 
 pub(super) fn lock(state: &Path) -> Result<File> {
-    DirBuilder::new().recursive(true).mode(0o700).create(state)?;
-    check_dir(state, false)?;
+    studio_core::output::prepare_user_root(state)?;
     let path = state.join("lock");
     let file = OpenOptions::new()
         .read(true)
@@ -150,13 +149,28 @@ impl Journal {
             let source = String::from_utf8(contents(&snapshot)?)?;
             let updated_source = patch_formula(&source, name)?;
             copy(&snapshot, &updated)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .truncate(true)
-                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-                .open(&updated)?;
+            let mut output = studio_core::input::open_for_update(&updated, MAX_FORMULA)?;
+            check_file(&output, &updated, false, MAX_FORMULA)?;
+            ensure!(
+                updated.canonicalize()? == updated
+                    && studio_core::input::read_named(&updated, &output, MAX_FORMULA)? == source.as_bytes(),
+                "Formula staging changed before patching"
+            );
+            ensure!(
+                updated_source.len() as u64 <= MAX_FORMULA,
+                "Patched formula exceeds its limit"
+            );
+            use std::io::Seek;
+            output.rewind()?;
             output.write_all(updated_source.as_bytes())?;
+            output.set_len(updated_source.len() as u64)?;
             output.sync_all()?;
+            output.rewind()?;
+            ensure!(
+                studio_core::input::read_named(&updated, &output, MAX_FORMULA)? == updated_source.as_bytes(),
+                "Patched formula did not match the staged file"
+            );
+            drop(output);
             syntax_check(&updated)?;
         }
         for &(directory, name) in self.files {
@@ -249,12 +263,7 @@ fn new_file(path: &Path) -> Result<File> {
 }
 
 fn contents(path: &Path) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_file(path, false, MAX_FORMULA)?
-        .take(MAX_FORMULA + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= MAX_FORMULA, "Formula grew while reading");
-    Ok(bytes)
+    crate::studio::read_owned(path, false, MAX_FORMULA)
 }
 
 fn same_metadata(left: &Metadata, right: &Metadata) -> bool {

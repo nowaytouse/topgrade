@@ -176,48 +176,68 @@ def run_capture(cmd, cwd, timeout=20):
         return 127, str(e)
 
 
+def cache_tagged(directory):
+    marker = directory / "CACHEDIR.TAG"
+    signature = b"Signature: 8a477f597d28d172789f06886806bc55"
+    try:
+        if not stat.S_ISREG(marker.lstat().st_mode):
+            return False
+    except FileNotFoundError:
+        return False
+    with os.fdopen(os.open(marker, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        return stat.S_ISREG(os.fstat(source.fileno()).st_mode) and source.read(len(signature)) == signature
+
+
+def inventory(root, max_depth=None):
+    configured = os.environ.get("UV_CACHE_DIR")
+    xdg = Path(os.environ.get("XDG_CACHE_HOME") or "")
+    default = xdg if xdg.is_absolute() else HOME / ".cache"
+    cache = (root / configured if configured else default / "uv").resolve()
+    scratch = Path(os.environ.get("TMPDIR") or "/tmp").resolve()
+
+    def excluded(directory):
+        return (directory.is_relative_to(cache)
+                or (directory == scratch and directory != root)
+                or cache_tagged(directory))
+
+    def failed(error):
+        raise error
+
+    if excluded(root):
+        return
+    for cur, dirs, files in os.walk(root, onerror=failed):
+        directory = Path(cur)
+        if max_depth is not None:
+            if ".git" in dirs or ".git" in files:
+                kind = (directory / ".git").lstat().st_mode
+                if not (stat.S_ISDIR(kind) or stat.S_ISREG(kind)):
+                    raise RuntimeError(f"Invalid Git marker: {directory}")
+                yield directory
+                dirs.clear()
+                continue
+            if len(directory.relative_to(root).parts) >= max_depth:
+                dirs.clear()
+                continue
+        else:
+            yield from (directory / name for name in files)
+        dirs[:] = [
+            name for name in dirs
+            if name not in SKIP_DIRS and not (directory / name).is_symlink()
+            and not excluded(directory / name)
+        ]
+
+
 def discover_repos(roots, max_depth):
     repos = set()
-
     for raw in roots:
         root = Path(os.path.expanduser(raw)).resolve()
-
-        if not root.exists():
-            continue
-
-        if (root / ".git").exists():
-            repos.add(root)
-            continue
-
-        for cur, dirs, _ in os.walk(root):
-            p = Path(cur)
-            depth = len(p.relative_to(root).parts)
-
-            dirs[:] = [
-                d for d in dirs
-                if d not in SKIP_DIRS
-            ]
-
-            if depth > max_depth:
-                dirs[:] = []
-                continue
-
-            if (p / ".git").exists():
-                repos.add(p)
-                dirs[:] = []
-
+        if root.exists():
+            repos.update(inventory(root, max_depth))
     return sorted(repos)
 
 
 def walk_files(repo):
-    for cur, dirs, files in os.walk(repo):
-        dirs[:] = [
-            d for d in dirs
-            if d not in SKIP_DIRS
-        ]
-
-        for name in files:
-            yield Path(cur) / name
+    return inventory(repo)
 
 
 def topmost_dirs(paths):
@@ -279,16 +299,17 @@ def relevant_files(repo):
     return result
 
 
-def digest(path):
-    try:
-        return hashlib.sha256(path.read_bytes()).hexdigest()
-    except Exception:
-        return "<unreadable>"
+def read_dependency(path):
+    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise RuntimeError(f"Dependency is not a regular file: {path}")
+        return info, source.read()
 
 
 def snapshot(repo):
     return {
-        str(p.relative_to(repo)): digest(p)
+        str(p.relative_to(repo)): hashlib.sha256(read_dependency(p)[1]).hexdigest()
         for p in relevant_files(repo)
     }
 
@@ -314,11 +335,7 @@ def backup_dependencies(repo, run_dir):
     for path in sorted(relevant_files(repo)):
         if path.is_symlink() or not path.resolve().is_relative_to(repo.resolve()):
             raise RuntimeError(f"Refusing dependency backup through a symlink: {path}")
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as source:
-            info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode):
-                raise RuntimeError(f"Dependency is not a regular file: {path}")
-            payload = source.read()
+        info, payload = read_dependency(path)
         relative = str(path.relative_to(repo))
         save_backup_file(folder / "files" / relative, payload)
         entries[relative] = {

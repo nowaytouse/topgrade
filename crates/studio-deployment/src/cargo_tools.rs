@@ -1,22 +1,19 @@
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "macos", test))]
-use std::{collections::BTreeMap, sync::atomic::Ordering};
+use std::collections::BTreeMap;
 use std::{
     collections::BTreeSet,
-    fs::{self, OpenOptions},
-    io::Read,
     path::Path,
     sync::{Arc, atomic::AtomicBool},
 };
-#[cfg(target_os = "macos")]
-use std::{path::PathBuf, sync::atomic::AtomicU64, time::Duration};
+use std::{path::PathBuf, time::Duration};
+use studio_core::revision::Revision;
+mod installed;
+use installed::Installed;
 
 const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const MAX_TOOLS: usize = 8;
-#[cfg(target_os = "macos")]
 const CARGO_TIMEOUT: Duration = Duration::from_secs(45 * 60);
-#[cfg(target_os = "macos")]
 const GIT_TIMEOUT: Duration = Duration::from_secs(2 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,19 +124,15 @@ pub fn validate(request: &Request) -> Result<()> {
 }
 
 fn valid_version(version: &str) -> bool {
-    version.len() <= 128
-        && version
-            .as_bytes()
-            .first()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && version
-            .as_bytes()
-            .last()
-            .is_some_and(u8::is_ascii_alphanumeric)
-        && version.bytes().any(|byte| byte.is_ascii_digit())
-        && version
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || b".+-".contains(&byte))
+    version.len() <= 128 && semver::Version::parse(version).is_ok()
+}
+
+fn repository(name: &str) -> Result<&'static str> {
+    TOOLS
+        .iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| tool.repository)
+        .context("Cargo tool is not in the reviewed catalog")
 }
 
 pub fn save(request: &Request, path: &Path) -> Result<()> {
@@ -148,143 +141,72 @@ pub fn save(request: &Request, path: &Path) -> Result<()> {
 }
 
 pub fn load(path: &Path) -> Result<Request> {
-    let metadata = fs::symlink_metadata(path).context("Inspect Cargo tool request")?;
-    ensure!(
-        metadata.file_type().is_file(),
-        "Cargo tool request must be a regular file"
-    );
-    ensure!(
-        metadata.len() <= MAX_REQUEST_BYTES,
-        "Cargo tool request exceeds the 64 KiB limit"
-    );
-    let file = OpenOptions::new()
-        .read(true)
-        .open(path)
-        .context("Open Cargo tool request")?;
-    let mut bytes = Vec::with_capacity(metadata.len() as usize);
-    file.take(MAX_REQUEST_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .context("Read Cargo tool request")?;
-    ensure!(
-        bytes.len() as u64 <= MAX_REQUEST_BYTES,
-        "Cargo tool request exceeds the 64 KiB limit"
-    );
-    let request: Request = serde_json::from_slice(&bytes).context("Parse Cargo tool request")?;
+    let request = studio_core::json::read(path, MAX_REQUEST_BYTES)
+        .context("Read Cargo tool request as JSON within the 64 KiB limit")?;
     validate(&request)?;
     Ok(request)
 }
 
-#[cfg(any(windows, target_os = "macos", test))]
+pub(crate) fn list_args(root: &Path) -> Result<Vec<String>> {
+    ensure!(root.is_absolute(), "Cargo install root must be absolute");
+    let path = root
+        .to_str()
+        .context("Cargo install root cannot be represented as text")?;
+    Ok(vec![
+        "install".into(),
+        "--list".into(),
+        "--root".into(),
+        path.into(),
+    ])
+}
+
 pub fn parse_inventory(text: &str) -> Result<Vec<crate::backup::Package>> {
-    crate::backup::parse_cargo_output(text)
+    installed::parse(text).map(installed::packages)
 }
 
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug)]
-struct Cancelled;
-
-#[cfg(any(target_os = "macos", test))]
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("Cargo tool deployment cancelled")
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl std::error::Error for Cancelled {}
-
-#[cfg(target_os = "macos")]
-struct CargoHome {
-    path: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl CargoHome {
-    fn create() -> Result<Self> {
-        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
-        let root = std::env::temp_dir();
-        ensure!(root.is_absolute(), "Temporary directory must be absolute");
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .context("System clock precedes Unix epoch")?
-            .as_nanos();
-        for _ in 0..32 {
-            let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-            let path = root.join(format!(
-                "devenv-studio-cargo-{}-{now}-{sequence}",
-                std::process::id()
-            ));
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            match builder.create(&path) {
-                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-                result => result.context("Create isolated Cargo home")?,
-            }
-            ensure!(
-                fs::symlink_metadata(&path)?.file_type().is_dir(),
-                "Isolated Cargo home must be a real directory"
-            );
-            return Ok(Self { path });
-        }
-        anyhow::bail!("Unable to create an unused isolated Cargo home")
-    }
-
-    fn cleanup(&mut self) -> Result<()> {
-        match fs::symlink_metadata(&self.path) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error).context("Inspect isolated Cargo home before cleanup"),
-            Ok(metadata) => {
-                ensure!(
-                    metadata.file_type().is_dir(),
-                    "Isolated Cargo home changed type before cleanup"
-                );
-                fs::remove_dir_all(&self.path).context("Remove isolated Cargo cache")?;
-            }
-        }
-        self.path.clear();
-        Ok(())
-    }
-}
-
-#[cfg(target_os = "macos")]
-impl Drop for CargoHome {
-    fn drop(&mut self) {
-        if !self.path.as_os_str().is_empty() {
-            let _ = self.cleanup();
+pub(crate) fn install_args(
+    root: &Path,
+    name: &str,
+    version: Option<&str>,
+    revision: Option<&str>,
+) -> Result<Vec<String>> {
+    ensure!(
+        root.is_absolute() && crate::developer_ids::valid("cargo", name),
+        "Invalid Cargo root or tool name"
+    );
+    let path = root
+        .to_str()
+        .context("Cargo install root cannot be represented as text")?;
+    let mut args = vec![
+        "install".into(),
+        "--root".into(),
+        path.into(),
+        "--locked".into(),
+    ];
+    if let Some(revision) = revision {
+        ensure!(
+            version.is_none(),
+            "Choose a registry version or a Git revision"
+        );
+        Revision::full(revision)?;
+        args.extend([
+            "--force".into(),
+            "--git".into(),
+            repository(name)?.into(),
+            "--rev".into(),
+            revision.into(),
+        ]);
+    } else {
+        args.extend(["--registry".into(), "crates-io".into()]);
+        if let Some(version) = version {
+            ensure!(valid_version(version), "Invalid exact Cargo version");
+            args.extend(["--version".into(), version.into()]);
         }
     }
+    args.push(name.to_owned());
+    Ok(args)
 }
 
-#[cfg(target_os = "macos")]
-struct Native {
-    git: Option<PathBuf>,
-    cargo_home: PathBuf,
-}
-
-#[cfg(target_os = "macos")]
-impl crate::process::Runner for Native {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> Result<crate::process::Output> {
-        if self
-            .git
-            .as_ref()
-            .is_some_and(|git| git == &invocation.program)
-        {
-            crate::process::run_git_tools(invocation, cancel, GIT_TIMEOUT, &self.cargo_home)
-        } else {
-            crate::process::run_cargo_tools(invocation, cancel, CARGO_TIMEOUT, &self.cargo_home)
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
 fn invocation(program: &Path, args: &[String]) -> crate::process::Invocation {
     crate::process::Invocation {
         program: program.to_path_buf(),
@@ -294,53 +216,30 @@ fn invocation(program: &Path, args: &[String]) -> crate::process::Invocation {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn step(
     runner: &mut impl crate::process::Runner,
     program: &Path,
     args: &[String],
     cancel: &Arc<AtomicBool>,
 ) -> Result<crate::process::Output> {
-    ensure!(
-        program.is_absolute(),
-        "Cargo and Git executables must use absolute paths"
-    );
-    if cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    let output = runner.run(&invocation(program, args), cancel)?;
-    if output.cancelled || cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    ensure!(
-        !output.timed_out,
-        "Cargo or Git command timed out; installed state is unverified"
-    );
-    ensure!(
-        output.code == 0,
-        "Cargo or Git command failed (exit code {}); command output was omitted because build scripts can print private data",
-        output.code
-    );
-    Ok(output)
+    crate::process::checked_step(runner, &invocation(program, args), cancel, "Cargo or Git")
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn inventory(
     runner: &mut impl crate::process::Runner,
     cargo: &Path,
     root: &Path,
     cancel: &Arc<AtomicBool>,
-) -> Result<Vec<crate::backup::Package>> {
-    let args = vec![
-        "install".into(),
-        "--list".into(),
-        "--root".into(),
-        root.to_string_lossy().into_owned(),
-    ];
-    parse_inventory(&step(runner, cargo, &args, cancel)?.stdout)
+) -> Result<BTreeMap<String, Installed>> {
+    let args = list_args(root)?;
+    let output = step(runner, cargo, &args, cancel)?;
+    ensure!(
+        crate::process::clean_inventory("cargo", &args, &output),
+        "Unexpected diagnostic in Cargo inventory"
+    );
+    installed::parse(&output.stdout)
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn git_revision(
     runner: &mut impl crate::process::Runner,
     git: &Path,
@@ -353,27 +252,36 @@ fn git_revision(
         repository.into(),
         "HEAD".into(),
     ];
-    let stdout = step(runner, git, &args, cancel)?.stdout;
-    let revisions: Vec<_> = stdout
-        .lines()
-        .filter_map(|line| {
-            let (revision, reference) = line.split_once('\t')?;
-            (reference == "HEAD" && valid_revision(revision)).then_some(revision.to_owned())
-        })
-        .collect();
+    let output = step(runner, git, &args, cancel)?;
     ensure!(
-        revisions.len() == 1,
+        output.stderr.trim().is_empty(),
+        "Unexpected diagnostic while resolving Git HEAD"
+    );
+    let mut lines = output.stdout.lines();
+    let mut line = lines.next().context("No Git HEAD advertised")?;
+    if let Some(reference) = line.strip_prefix("ref: refs/heads/") {
+        ensure!(
+            reference
+                .strip_suffix("\tHEAD")
+                .is_some_and(|branch| !branch.is_empty() && !branch.contains(char::is_whitespace)),
+            "Invalid advertised Git branch"
+        );
+        line = lines.next().context("Missing Git HEAD commit")?;
+    }
+    let revision = line
+        .strip_suffix("\tHEAD")
+        .context("Invalid Git HEAD record")?;
+    ensure!(
+        lines.next().is_none() && valid_revision(revision),
         "Git upstream did not return one full HEAD commit"
     );
-    Ok(revisions[0].clone())
+    Ok(revision.to_owned())
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn valid_revision(value: &str) -> bool {
-    matches!(value.len(), 40 | 64) && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    Revision::full(value).is_ok()
 }
 
-#[cfg(any(target_os = "macos", test))]
 struct RunPaths<'a> {
     cargo: &'a Path,
     git: Option<&'a Path>,
@@ -381,52 +289,37 @@ struct RunPaths<'a> {
     evidence_path: &'a Path,
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn run_recorded(
-    runner: &mut impl crate::process::Runner,
+fn run_recorded<R: crate::process::Runner>(
+    runner: &mut R,
     paths: RunPaths<'_>,
     request: &Request,
     cancel: &Arc<AtomicBool>,
     persist: &mut impl FnMut(&str, &serde_json::Value) -> Result<()>,
-    cleanup: impl FnOnce() -> Result<()>,
+    cleanup: impl FnOnce(&mut R) -> Result<()>,
 ) -> Result<Report> {
     validate(request)?;
     let before = inventory(runner, paths.cargo, paths.root, cancel)?;
-    persist(
-        "before.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "provider": "cargo-install",
-            "tools": before,
+    crate::environment::record_start(
+        persist,
+        "cargo-install",
+        serde_json::json!({
+            "tools": before.values().map(|item|&item.package).collect::<Vec<_>>(),
             "scope": "Standard per-user Cargo install root; package source and build inputs are not a byte-identical environment snapshot."
         }),
-    )
-    .context("Persist Cargo tool baseline before deployment")?;
-    persist(
-        "request.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "started",
-            "provider": "cargo-install",
+        serde_json::json!({
             "request": request,
             "installation_root": paths.root,
-            "automatic_rollback": false,
-            "completion": "Unknown until result.json is present."
         }),
-    )
-    .context("Persist Cargo tool request before deployment")?;
+    )?;
 
-    let deployment: Result<(Vec<crate::backup::Package>, Vec<ToolResult>)> = (|| {
-        let mut revisions = BTreeMap::new();
+    let mut revisions = BTreeMap::new();
+    let mut satisfied = BTreeSet::new();
+    let attempt = (|| {
         for tool in request.tools.iter().filter(|tool| tool.git_head) {
             let git = paths
                 .git
                 .context("Git HEAD requires a local Git executable")?;
-            let repository = TOOLS
-                .iter()
-                .find(|candidate| candidate.name == tool.name)
-                .context("Cargo tool is not in the reviewed catalog")?
-                .repository;
+            let repository = repository(&tool.name)?;
             revisions.insert(
                 tool.name.clone(),
                 git_revision(runner, git, repository, cancel)?,
@@ -438,106 +331,76 @@ fn run_recorded(
         )
         .context("Persist resolved Cargo Git revisions before installation")?;
 
-        let current: BTreeMap<_, _> = before
-            .iter()
-            .map(|item| (item.name.as_str(), item.version.as_str()))
-            .collect();
         for tool in &request.tools {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Cancelled.into());
-            }
-            if tool.version.as_deref().is_some_and(|version| {
-                current
-                    .get(tool.name.as_str())
-                    .is_some_and(|installed| *installed == version)
-            }) {
+            crate::process::check_running(cancel)?;
+            let revision = revisions.get(&tool.name).map(String::as_str);
+            ensure!(
+                tool.git_head == revision.is_some(),
+                "Missing resolved Cargo Git revision"
+            );
+            if let Some(current) = before.get(&tool.name)
+                && current.revision.as_deref() == revision
+                && (tool.git_head
+                    || tool.version.as_deref() == Some(current.package.version.as_str()))
+            {
+                // Never force a rebuild to paper over contradictory local records.
+                current.verify(paths.root)?;
+                satisfied.insert(&tool.name);
                 continue;
             }
-            let mut args = vec![
-                "install".into(),
-                "--locked".into(),
-                "--root".into(),
-                paths.root.to_string_lossy().into_owned(),
-            ];
-            if tool.git_head {
-                let repository = TOOLS
-                    .iter()
-                    .find(|candidate| candidate.name == tool.name)
-                    .context("Cargo tool is not in the reviewed catalog")?
-                    .repository;
-                let revision = revisions
-                    .get(&tool.name)
-                    .context("Resolved Cargo Git revision is missing")?;
-                args.extend([
-                    "--force".into(),
-                    "--git".into(),
-                    repository.into(),
-                    "--rev".into(),
-                    revision.clone(),
-                ]);
-            } else if let Some(version) = &tool.version {
-                args.extend(["--version".into(), version.clone()]);
-            }
-            args.push(tool.name.clone());
+            let args = install_args(paths.root, &tool.name, tool.version.as_deref(), revision)?;
             step(runner, paths.cargo, &args, cancel)
                 .with_context(|| format!("Deploy Cargo tool {}", tool.name))?;
         }
 
-        let installed = inventory(runner, paths.cargo, paths.root, cancel)?;
-        let observed: BTreeMap<_, _> = installed
-            .iter()
-            .map(|item| (item.name.as_str(), item))
-            .collect();
-        let mut tools = Vec::with_capacity(request.tools.len());
-        for tool in &request.tools {
-            let item = observed
-                .get(tool.name.as_str())
-                .context("A selected Cargo tool is missing after deployment")?;
-            if let Some(version) = &tool.version {
-                ensure!(
-                    item.version == *version,
-                    "Installed Cargo tool version does not match the exact request"
-                );
-            }
-            tools.push(ToolResult {
-                name: tool.name.clone(),
-                requested_version: tool.version.clone(),
-                installed_version: item.version.clone(),
-                source_revision: revisions.get(&tool.name).cloned(),
-                action: if tool.git_head {
-                    "installed from pinned upstream HEAD".into()
-                } else if tool.version.is_some() {
-                    "installed exact version".into()
-                } else {
-                    "deployed rolling crates.io request".into()
-                },
-            });
-        }
-        Ok((installed, tools))
+        Ok(())
     })();
-
-    let cancelled = deployment
-        .as_ref()
-        .is_err_and(|error| error.is::<Cancelled>());
-    let mut after_error = None;
-    let after = match &deployment {
-        Ok((installed, _)) => Some(installed.clone()),
-        Err(_) if !cancelled => {
-            match inventory(
-                runner,
-                paths.cargo,
-                paths.root,
-                &Arc::new(AtomicBool::new(false)),
-            ) {
-                Ok(installed) => Some(installed),
-                Err(error) => {
-                    after_error = Some(format!("{error:#}"));
-                    None
+    let (deployment, after) = crate::environment::post_inventory(
+        attempt,
+        cancel,
+        || inventory(runner, paths.cargo, paths.root, cancel),
+        |installed| {
+            let mut tools = Vec::with_capacity(request.tools.len());
+            for tool in &request.tools {
+                crate::process::check_running(cancel)?;
+                let observed = installed
+                    .get(&tool.name)
+                    .context("A selected Cargo tool is missing after deployment")?;
+                ensure!(
+                    observed.revision.as_ref() == revisions.get(&tool.name),
+                    "Installed Cargo source differs from the selected target"
+                );
+                observed.verify(paths.root)?;
+                let item = &observed.package;
+                if let Some(version) = &tool.version {
+                    ensure!(
+                        item.version == *version,
+                        "Installed Cargo tool version does not match the exact request"
+                    );
                 }
+                tools.push(ToolResult {
+                    name: tool.name.clone(),
+                    requested_version: tool.version.clone(),
+                    installed_version: item.version.clone(),
+                    source_revision: observed.revision.clone(),
+                    action: if satisfied.contains(&tool.name) {
+                        "already satisfied".into()
+                    } else if tool.git_head {
+                        "installed from pinned upstream HEAD".into()
+                    } else if tool.version.is_some() {
+                        "installed exact version".into()
+                    } else {
+                        "deployed rolling crates.io request".into()
+                    },
+                });
             }
-        }
-        Err(_) => None,
-    };
+            crate::process::check_running(cancel)?;
+            Ok(tools)
+        },
+    );
+    let cancelled = crate::environment::cancelled(&deployment);
+    let after = after.map(installed::packages);
+    let missing_post_state = after.is_none() && !cancelled;
     if let Some(after) = &after {
         persist(
             "after.json",
@@ -545,9 +408,9 @@ fn run_recorded(
         )
         .context("Persist Cargo tool post-deployment inventory")?;
     }
-    let cleanup_error = cleanup().err().map(|error| format!("{error:#}"));
+    let cleanup_error = cleanup(runner).err().map(|error| format!("{error:#}"));
     let mut detail = if deployment.is_ok() {
-        "Selected package identities were read back after deployment and exact registry versions matched. Rolling releases resolve through the reviewed Cargo registry at run time. Git HEAD commands were pinned to the recorded commit; Cargo's installed-package list exposes package version, not a binary commit fingerprint. Package build scripts ran as the current user; changes are not automatically rolled back.".to_owned()
+        "Cargo listed the requested packages. Local installation records matched their source, version, and executable names. Git targets matched this run's full commit. This check does not authenticate binary contents. Build scripts run with user privileges. Changes are not automatically rolled back.".to_owned()
     } else {
         format!(
             "Deployment did not finish with a verified package state. {}{} No automatic rollback is available.",
@@ -556,10 +419,11 @@ fn run_recorded(
             } else {
                 "Partial changes may remain. "
             },
-            after_error
-                .as_deref()
-                .map(|error| format!("Post-state read failed: {error}. "))
-                .unwrap_or_default()
+            if missing_post_state {
+                "Post-deployment inventory is unavailable. "
+            } else {
+                ""
+            }
         )
     };
     if let Some(error) = cleanup_error {
@@ -567,7 +431,7 @@ fn run_recorded(
     }
     detail.push_str(&format!(" Evidence: {}", paths.evidence_path.display()));
     let report = match &deployment {
-        Ok((_, tools)) => Report {
+        Ok(tools) => Report {
             requested: request.tools.len(),
             verified: true,
             cancelled: false,
@@ -582,62 +446,84 @@ fn run_recorded(
             detail,
         },
     };
-    persist(
-        "result.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "finished",
-            "status": if report.verified { "verified" } else if cancelled { "cancelled" } else { "failed" },
-            "report": report,
-            "failure": deployment.as_ref().err().map(|error| format!("{error:#}")),
-        }),
-    )
-    .context("Terminal Cargo tool evidence could not be persisted; the started record remains unresolved")?;
-    if cancelled {
-        return Ok(report);
-    }
-    deployment?;
-    Ok(report)
+    crate::environment::record_finish(persist, "cargo-install", report, deployment)
 }
 
-#[cfg(target_os = "macos")]
 pub fn configure(request: Request, cancel: Arc<AtomicBool>) -> Result<Report> {
     validate(&request)?;
-    let home = std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .context("macOS home directory is unavailable")?;
-    ensure!(
-        home.is_absolute() && home.is_dir(),
-        "macOS home directory is invalid"
-    );
-    let cargo = home.join(".cargo/bin/cargo");
-    ensure!(
-        cargo.is_file(),
-        "Install a per-user Rust toolchain with Cargo before deploying Cargo tools"
-    );
-    let git = if request.tools.iter().any(|tool| tool.git_head) {
-        [
-            "/opt/homebrew/bin/git",
-            "/usr/local/bin/git",
-            "/Library/Developer/CommandLineTools/usr/bin/git",
-            "/Applications/Xcode.app/Contents/Developer/usr/bin/git",
-        ]
-        .into_iter()
-        .map(PathBuf::from)
-        .find(|path| path.is_file())
-        .context("Git HEAD requires Homebrew Git, Xcode, or Command Line Tools")?
-        .into()
-    } else {
-        None
+    crate::process::check_running(&cancel)?;
+    #[cfg(windows)]
+    let (cargo, root) = {
+        let tool = crate::windows::developer_tool("cargo")?;
+        (
+            tool.program,
+            tool.cargo_root
+                .context("Missing fixed Cargo install root")?,
+        )
     };
-    let root = home.join(".cargo");
-    let history = crate::environment::create_history(&studio_platform::data_directory()?)?;
-    crate::network::record_current(&history.join("network.json"))?;
-    let mut cargo_home = CargoHome::create()?;
+    #[cfg(not(windows))]
+    let (cargo, root) = {
+        let root = crate::process::user_home()?.join(".cargo");
+        (root.join("bin/cargo"), root)
+    };
+    let git = request
+        .tools
+        .iter()
+        .any(|tool| tool.git_head)
+        .then(|| crate::process::git_program(false))
+        .transpose()?;
+    configure_at(cargo, git, root, request, cancel)
+}
+
+struct Native<C, G> {
+    cargo: C,
+    git: Option<(PathBuf, G)>,
+    root: PathBuf,
+    workspace: studio_core::output::Workspace,
+}
+
+impl<C: crate::process::Runner, G: crate::process::Runner> crate::process::Runner for Native<C, G> {
+    fn run(
+        &mut self,
+        command: &crate::process::Invocation,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<crate::process::Output> {
+        self.workspace.verify()?;
+        installed::check_root(&self.root)?;
+        let result = match &mut self.git {
+            Some((path, git)) if *path == command.program => git.run(command, cancel),
+            _ => self.cargo.run(command, cancel),
+        };
+        self.workspace.verify()?;
+        installed::check_root(&self.root)?;
+        result
+    }
+}
+
+pub(crate) fn configure_at(
+    cargo: PathBuf,
+    git: Option<PathBuf>,
+    root: PathBuf,
+    request: Request,
+    cancel: Arc<AtomicBool>,
+) -> Result<Report> {
+    validate(&request)?;
+    crate::process::check_running(&cancel)?;
+    installed::check_root(&root)?;
+    let workspace = studio_core::output::Workspace::new("devenv-studio-cargo-")?;
     let mut runner = Native {
-        git: git.clone(),
-        cargo_home: cargo_home.path.clone(),
+        cargo: crate::process::cargo_runner(&cargo, CARGO_TIMEOUT, workspace.path())?,
+        git: git
+            .as_ref()
+            .map(|path| {
+                crate::process::git_source_runner(path, GIT_TIMEOUT, workspace.path())
+                    .map(|runner| (path.clone(), runner))
+            })
+            .transpose()?,
+        root: root.clone(),
+        workspace,
     };
+    let history = crate::environment::deployment_history(&cancel)?;
     run_recorded(
         &mut runner,
         RunPaths {
@@ -649,14 +535,9 @@ pub fn configure(request: Request, cancel: Arc<AtomicBool>) -> Result<Report> {
         &request,
         &cancel,
         &mut |name, value| studio_core::export_document(value, &history.join(name)),
-        || cargo_home.cleanup()
+        |native| Ok(native.workspace.cleanup()?)
     )
-    .with_context(|| format!("Cargo tool deployment evidence: {}. Selected packages may be partly changed; inspect before retrying.", history.display()))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn configure(_request: Request, _cancel: Arc<AtomicBool>) -> Result<Report> {
-    anyhow::bail!("Native Cargo tool deployment currently requires macOS")
+    .with_context(|| format!("Cargo tool deployment evidence: {}. Selected packages may be partly changed. Inspect the records before retrying.", history.display()))
 }
 
 #[cfg(test)]
@@ -736,7 +617,7 @@ mod tests {
                     .replace("\\t", "\t")
                     .replace("\\n", "\n"),
                 String::new(),
-                "ripgrep v15.2.0:\n    rg\n".into(),
+                pinned_list(revision),
             ]
             .into(),
             ..Default::default()
@@ -751,7 +632,8 @@ mod tests {
         };
         let cancel = Arc::new(AtomicBool::new(false));
         let mut evidence = BTreeMap::new();
-        let root = std::env::temp_dir().join("devenv-studio-cargo-fixture");
+        let workspace = fixture(revision);
+        let root = workspace.path().to_owned();
         let report = run_recorded(
             &mut runner,
             RunPaths {
@@ -766,7 +648,7 @@ mod tests {
                 evidence.insert(name.to_owned(), value.clone());
                 Ok(())
             },
-            || Ok(()),
+            |_| Ok(()),
         )
         .unwrap();
         assert!(report.verified);
@@ -778,5 +660,177 @@ mod tests {
         assert!(evidence.contains_key("resolved.json"));
         assert!(evidence.contains_key("after.json"));
         assert!(evidence.contains_key("result.json"));
+        assert_eq!(
+            evidence["resolved.json"]["git_head_revisions"]["ripgrep"],
+            revision
+        );
+        assert_eq!(evidence["after.json"]["tools"][0]["version"], "15.2.0");
+        assert!(runner.outputs.is_empty());
+        assert_eq!(
+            runner
+                .calls
+                .iter()
+                .filter(|inv| inv.args[0] == "ls-remote")
+                .count(),
+            1
+        );
+    }
+
+    const REV: &str = "0123456789abcdef0123456789abcdef01234567";
+    fn pinned_list(revision: &str) -> String {
+        format!(
+            "ripgrep v15.2.0 ({}?rev={revision}#{}):\n    rg{}\n",
+            TOOLS[0].repository,
+            &revision[..8],
+            std::env::consts::EXE_SUFFIX
+        )
+    }
+
+    fn fixture(revision: &str) -> studio_core::output::Workspace {
+        use std::fs;
+        let temp = studio_core::output::Workspace::new("cargo-verified-test-").unwrap();
+        let root = temp.path();
+        fs::create_dir(root.join("bin")).unwrap();
+        let name = format!("rg{}", std::env::consts::EXE_SUFFIX);
+        let path = root.join("bin").join(&name);
+        fs::write(&path, b"inert").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let key = format!(
+            "ripgrep 15.2.0 (git+{}?rev={revision}#{revision})",
+            TOOLS[0].repository
+        );
+        fs::write(
+            root.join(".crates2.json"),
+            serde_json::to_vec(
+                &serde_json::json!({"installs":{(key):{"bins":[name],"profile":"release","target":crate::toolchains::hosts()[0],"features":[],"all_features":false,"no_default_features":false,"version_req":null,"rustc":"synthetic"}}}),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        temp
+    }
+
+    #[test]
+    fn only_exact_reviewed_sources_are_accepted_and_backup_discards_source_text() -> Result<()> {
+        let valid = pinned_list(REV);
+        let packages = parse_inventory(&valid)?;
+        assert_eq!(packages[0].name, "ripgrep");
+        assert_eq!(packages[0].version, "15.2.0");
+        assert!(!serde_json::to_string(&packages)?.contains("github.com"));
+        for bad in [
+            valid.replace(TOOLS[0].repository, TOOLS[1].repository),
+            valid.replace("github.com", "github.com.example"),
+            valid.replace("https://", "https://user:private@"),
+            valid.replace("?rev=", "?branch=main&rev="),
+            valid.replace("#01234567", "#01234568"),
+            valid.replace(REV, "01234567"),
+            valid.replace("15.2.0", "1.this"),
+            valid.replace("    rg", "    ../rg"),
+            valid.replace("    rg", "    ../dir/rg"),
+            valid.lines().next().unwrap().to_owned(),
+            format!("{valid}{valid}"),
+        ] {
+            let err = parse_inventory(&bad).unwrap_err();
+            assert!(!err.to_string().contains("private"));
+        }
+        for bad in ["1", "1.0", "v2.0.0", "1.2.3-01", "vnext1", "^1.2.3"] {
+            assert!(
+                install_args(std::env::temp_dir().as_path(), "ripgrep", Some(bad), None).is_err()
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn a_matching_version_or_display_hash_alone_cannot_verify_installed_source() -> Result<()> {
+        use std::fs;
+        let temp = fixture(REV);
+        let root = temp.path();
+        let installed = installed::parse(&pinned_list(REV))?;
+        let item = &installed["ripgrep"];
+        item.verify(root)?;
+        let receipt = root.join(".crates2.json");
+        let valid = fs::read_to_string(&receipt)?;
+        let name = format!("rg{}", std::env::consts::EXE_SUFFIX);
+        for bad in [
+            valid.replace(&format!("#{REV}"), &format!("#01234567{}", "a".repeat(32))),
+            valid.replace(TOOLS[0].repository, TOOLS[1].repository),
+            valid.replace("15.2.0", "15.2.1"),
+            valid.replace(crate::toolchains::hosts()[0], "wasm32-unknown-unknown"),
+            valid.replace("release", "dev"),
+            valid.replace("\"features\":[]", "\"features\":[\"unexpected\"]"),
+            valid.replace(&format!("\"{name}\""), "\"../other\""),
+            valid.replace(&format!("\"{name}\""), &format!("\"{name}\",\"{name}\"")),
+            valid.replace("\"installs\":", "\"installs\":{},\"installs\":"),
+        ] {
+            fs::write(&receipt, bad)?;
+            assert!(item.verify(root).is_err());
+        }
+        fs::write(&receipt, valid)?;
+        let path = root.join("bin").join(&name);
+        fs::write(&path, [])?;
+        assert!(item.verify(root).is_err());
+        fs::remove_file(&path)?;
+        assert!(item.verify(root).is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(std::env::current_exe()?, &path)?;
+            assert!(item.verify(root).is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn actual_cargo_lists_a_synthetic_git_receipt_in_an_isolated_install_root() -> Result<()> {
+        let temp = fixture(REV);
+        let root = temp.path();
+        let name = format!("rg{}", std::env::consts::EXE_SUFFIX);
+        let source = format!("git+{}?rev={REV}#{REV}", TOOLS[0].repository);
+        let metadata = format!("[v1]\n\"ripgrep 15.2.0 ({source})\" = [\"{name}\"]\n");
+        std::fs::write(root.join(".crates.toml"), &metadata)?;
+        // Cargo itself is the only external tool. No installation, network
+        // request, user registry or user-owned installation directory.
+        let cargo = Path::new(env!("CARGO"));
+        let work = studio_core::output::Workspace::new("cargo-list-test-")?;
+        let mut runner = crate::process::cargo_runner(cargo, Duration::from_secs(30), work.path())?;
+        let items = inventory(&mut runner, cargo, root, &Arc::new(AtomicBool::new(false)))?;
+        assert_eq!(items.len(), 1);
+        assert_eq!(items["ripgrep"].revision.as_deref(), Some(REV));
+        items["ripgrep"].verify(root)?;
+        assert_eq!(
+            std::fs::read_to_string(root.join(".crates.toml"))?,
+            metadata
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn an_ambiguous_git_response_cannot_authorize_a_build() {
+        for record in [
+            format!("{REV}\tHEAD\n{REV}\tHEAD\n"),
+            format!("unexpected\n{REV}\tHEAD\n"),
+            format!("{REV}\trefs/heads/main\n"),
+            format!("ref: refs/heads/\tHEAD\n{REV}\tHEAD\n"),
+            format!("{}\tHEAD\n", REV.to_ascii_uppercase()),
+        ] {
+            let mut runner = FakeRunner {
+                outputs: [record].into(),
+                ..Default::default()
+            };
+            assert!(
+                git_revision(
+                    &mut runner,
+                    &std::env::temp_dir().join("git"),
+                    TOOLS[0].repository,
+                    &Arc::new(AtomicBool::new(false))
+                )
+                .is_err()
+            );
+            assert_eq!(runner.calls.len(), 1);
+        }
     }
 }

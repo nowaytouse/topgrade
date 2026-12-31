@@ -5,39 +5,23 @@ use windows_inventory::{Inventory, Package};
 #[derive(Default)]
 pub(super) struct View {
     inventory: Option<Inventory>,
-    error: Option<String>,
-    query: String,
-    selected: Option<usize>,
+    list: presentation::InventoryList,
 }
 
 impl View {
     pub(super) fn accept(&mut self, result: WindowsInventory) -> Notice {
-        self.selected = None;
-        match result {
-            Ok(inventory) => {
-                self.inventory = Some(inventory);
-                self.error = None;
-                Notice {
-                    text: tx(
-                        "已读取 WinGet 可识别的软件。",
-                        "Loaded the packages recognized by WinGet.",
-                    )
-                    .into(),
-                    error: false,
-                }
-            }
-            Err(error) => {
-                self.error = Some(error.clone());
-                Notice {
-                    text: error,
-                    error: true,
-                }
-            }
-        }
+        self.list.accept(
+            &mut self.inventory,
+            result,
+            tx(
+                "已读取 WinGet 可识别的软件。",
+                "Loaded the packages recognized by WinGet.",
+            ),
+        )
     }
 
     fn commands(&self, package: &Package) -> Option<TerminalCommands> {
-        if self.error.is_some() {
+        if self.list.stale() {
             return None;
         }
         windows_updates::commands(package)
@@ -59,16 +43,7 @@ impl View {
             self.has_inventory(),
             busy,
         );
-        if let Some(error) = &self.error {
-            ui.colored_label(palette().danger, error);
-            if self.inventory.is_some() {
-                ui.label(tx(
-                    "显示上一次成功读取的清单。刷新成功后可重新生成终端命令。",
-                    "Showing the last successful inventory. Refresh successfully to use terminal commands again.",
-                ));
-            }
-        }
-        let Some(inventory) = &self.inventory else {
+        let Some(inventory) = self.list.current(ui, &self.inventory) else {
             return refresh;
         };
         ui.add_space(8.0);
@@ -77,80 +52,39 @@ impl View {
             "WinGet exported {} packages",
             inventory.packages.len()
         ));
-        let changed = presentation::inventory_search(
+        self.list.search(
             ui,
-            &mut self.query,
             tx(
                 "搜索包 ID、来源或版本",
                 "Search package ID, source, or version",
             ),
+            false,
         );
-        if changed {
-            self.selected = None;
-        }
-        let query = self.query.trim().to_ascii_lowercase();
-        let visible: Vec<_> = inventory
-            .packages
-            .iter()
-            .enumerate()
-            .filter(|(_, package)| {
+        if let Some(package) = self.list.show(
+            ui,
+            "update-winget-packages",
+            &inventory.packages,
+            tx(
+                "WinGet 未导出匹配的软件。",
+                "WinGet exported no matched packages.",
+            ),
+            |package, query| {
                 [
                     &*package.id,
                     &*package.source,
                     package.version.as_deref().unwrap_or_default(),
                 ]
                 .iter()
-                .any(|value| value.to_ascii_lowercase().contains(&query))
-            })
-            .collect();
-        if visible.is_empty() {
-            ui.label(if inventory.packages.is_empty() {
-                tx(
-                    "WinGet 未导出匹配的软件。",
-                    "WinGet exported no matched packages.",
-                )
-            } else {
-                tx("没有符合条件的软件。", "No matching packages.")
-            });
-        } else {
-            let height = ui.spacing().interact_size.y.max(28.0);
-            let mut list = egui::ScrollArea::vertical()
-                .id_salt("update-winget-packages")
-                .max_height(280.0);
-            if changed {
-                list = list.vertical_scroll_offset(0.0);
-            }
-            list.show_rows(ui, height, visible.len(), |ui, range| {
-                for &(index, package) in &visible[range] {
-                    let selected = self.selected == Some(index);
-                    let colors = palette();
-                    let version = package
-                        .version
-                        .as_deref()
-                        .unwrap_or_else(|| tx("版本未知", "Version unknown"));
-                    let summary = format!("{} · {version}", package.source);
-                    let mut button = egui::Button::selectable(
-                        selected,
-                        RichText::new(&package.id).color(colors.ink),
-                    )
-                    .right_text(RichText::new(summary).color(colors.muted))
-                    .truncate();
-                    if selected {
-                        button = button.fill(colors.wash);
-                    }
-                    if ui
-                        .add_sized([ui.available_width(), height], button)
-                        .clicked()
-                    {
-                        self.selected = Some(index);
-                    }
-                }
-            });
-        }
-        if let Some(package) = self
-            .selected
-            .and_then(|index| inventory.packages.get(index))
-        {
+                .any(|value| value.to_ascii_lowercase().contains(query))
+            },
+            |package| {
+                let version = package
+                    .version
+                    .as_deref()
+                    .unwrap_or_else(|| tx("版本未知", "Version unknown"));
+                (&package.id, format!("{} · {version}", package.source))
+            },
+        ) {
             ui.add_space(8.0);
             surface_frame().show(ui, |ui| {
                 ui.set_width(ui.available_width());
@@ -170,7 +104,7 @@ impl View {
                     ));
                     command_row(ui, &commands.check, tx("复制核对命令", "Copy check command"), busy);
                     command_row(ui, &commands.upgrade, tx("复制单包升级命令", "Copy package upgrade command"), busy);
-                } else if self.error.is_none() {
+                } else if !self.list.stale() {
                     ui.label(tx(
                         "只有来源和身份明确的官方 WinGet 社区包可生成单包命令。",
                         "Per-package commands are available for unambiguous packages from the official WinGet community source.",

@@ -8,7 +8,7 @@ mod specialized;
 use std::{
     collections::BTreeSet,
     fs::{File, OpenOptions},
-    io::Write,
+    io::{Seek, SeekFrom, Write},
     os::unix::fs::OpenOptionsExt,
     path::{Path, PathBuf},
     sync::Mutex,
@@ -62,7 +62,7 @@ impl Config {
     fn read(home: &Path) -> Result<Self> {
         let path = home.join(".config/project-deps.json");
         let config: Self = if super::exists(&path)? {
-            serde_json::from_slice(&files::read(&path, 32 * 1024)?.bytes)
+            crate::strict_json::decode(&files::read(&path, 32 * 1024)?.bytes)
                 .wrap_err("Invalid project-deps.json configuration")?
         } else {
             Self::default()
@@ -161,10 +161,8 @@ impl Record<'_> {
         let mut history = history
             .lock()
             .map_err(|_| color_eyre::eyre::eyre!("Rolling history lock was poisoned"))?;
-        let mut entry = serde_json::to_vec(self)?;
-        entry.push(b'\n');
-        history.write_all(&entry)?;
-        history.sync_data()?;
+        let entry = studio_core::json::line(self)?;
+        studio_core::json::append_line(&mut history, &entry, u64::MAX)?;
         Ok(())
     }
 }
@@ -174,39 +172,18 @@ fn swift_dependencies_empty(manifest: &str) -> bool {
     struct Manifest {
         dependencies: Vec<serde_json::Value>,
     }
-    serde_json::from_str::<Manifest>(manifest).is_ok_and(|parsed| parsed.dependencies.is_empty())
+    crate::strict_json::decode::<Manifest>(manifest.as_bytes()).is_ok_and(|parsed| parsed.dependencies.is_empty())
 }
 
-// Persist classifications, never raw Cargo diagnostics (which can contain registry credentials).
 fn cargo_failure(output: &process::Output) -> (Status, &'static str) {
-    if output.contains_any(&["failed to select a version", "could not resolve this conflict"]) {
-        (Status::Breaking, "dependency resolution conflict")
-    } else if output.contains_any(&[
-        "certificate",
-        "invalid peer",
-        "unauthorized",
-        "forbidden",
-        "authentication failed",
-        "checksum",
-    ]) {
-        (Status::Failed, "registry trust, authentication or integrity failure")
-    } else if output.contains_any(&["failed to parse manifest", "invalid manifest", "invalid type:"]) {
-        (Status::Failed, "invalid manifest")
-    } else if output.contains_any(&[
-        "timed out",
-        "timeout was reached",
-        "connection reset",
-        "unexpected eof",
-        "could not resolve host",
-        "temporary failure",
-        "502 bad gateway",
-        "503 service unavailable",
-        "504 gateway timeout",
-    ]) {
-        (Status::Retryable, "transient registry or Git transport failure")
-    } else {
-        (Status::Failed, "unclassified Cargo error")
-    }
+    use crate::maintenance::dependencies::{self, CargoFailure};
+    let (class, reason) = dependencies::cargo_failure(&output.stdout, &output.stderr);
+    let status = match class {
+        CargoFailure::Conflict => Status::Breaking,
+        CargoFailure::Fatal => Status::Failed,
+        CargoFailure::Transient => Status::Retryable,
+    };
+    (status, reason)
 }
 
 fn run_cargo(
@@ -219,8 +196,9 @@ fn run_cargo(
     let _guard = CARGO_LOCK
         .lock()
         .map_err(|_| color_eyre::eyre::eyre!("Cargo update lock was poisoned"))?;
-    let mut retried = false;
+    let mut can_retry = true;
     loop {
+        crate::ctrlc::check()?;
         let mut child = process::command(executable, root);
         child.args(args);
         let output = process::capture(child, process::UPDATE_TIMEOUT)?;
@@ -230,14 +208,10 @@ fn run_cargo(
         }
         let (status, reason) = cargo_failure(&output);
         eprintln!("Cargo: {reason} ({})", output.status);
-        if status == Status::Retryable && !retried {
-            thread::sleep(std::time::Duration::from_secs(1));
-            if !crate::ctrlc::interrupted() && unchanged()? {
-                writeln!(log, "{reason}, retrying unchanged Cargo command once")?;
-                log.sync_data()?;
-                retried = true;
-                continue;
-            }
+        if crate::runner::retry_unchanged(&mut can_retry, status == Status::Retryable, &unchanged)? {
+            writeln!(log, "{reason}, retrying unchanged Cargo command once")?;
+            log.sync_data()?;
+            continue;
         }
         return Ok(Some((status, format!("{reason} → {}", output.status))));
     }
@@ -247,7 +221,7 @@ fn execute(surface: &Surface, log: &mut File, unchanged: impl Fn() -> Result<boo
     match &surface.action {
         Action::Commands(commands) => {
             for args in commands {
-                let pretty = shell_words::join(args);
+                let pretty = crate::command::display_arguments(args);
                 writeln!(log, "$ {pretty}")?;
                 let Some(executable) = process::find_tool(&args[0])? else {
                     return Ok((Status::Skipped, vec![format!("missing command: {}", args[0])]));
@@ -381,7 +355,7 @@ fn process_repo(
                 && files::git_status(repo, "before Cargo retry")?.is_empty()
                 && files::snapshot(repo)? == current)
         })
-        .unwrap_or_else(|error| (Status::Failed, vec![format!("{error:#}")]));
+        .unwrap_or_else(|error| (Status::Failed, vec![crate::maintenance::profile::failure(&error)]));
         let after = files::snapshot(repo)?;
         let changed = files::changed(&current, &after);
         current = after;
@@ -435,6 +409,20 @@ fn process_repo(
 }
 
 pub(super) fn cleanup_repos() -> Result<Vec<PathBuf>> {
+    // The HEAD-sync child runs under the real uid even in an isolated HOME.
+    // Never discover the account's projects from the mock cleanup command.
+    #[cfg(test)]
+    let home = {
+        use color_eyre::eyre::ContextCompat;
+        let root = std::env::var_os("TEST_ROOT").context("Missing HEAD-sync fixture root")?;
+        let path = PathBuf::from(root).join("home");
+        ensure!(
+            path.is_absolute() && std::env::var_os("HOME").as_deref() == Some(path.as_os_str()),
+            "Expected an isolated HEAD-sync fixture home"
+        );
+        path
+    };
+    #[cfg(not(test))]
     let home = super::account_home()?;
     Config::read(&home)?.repos(&home)
 }
@@ -452,7 +440,7 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
                 println!("{} / {}: DRY-RUN [{}]", repo.display(), surface.name, surface.level);
                 if let Action::Commands(commands) = &surface.action {
                     for command in commands {
-                        println!("  {}", shell_words::join(command));
+                        println!("  {}", crate::command::display_arguments(command));
                     }
                 }
             }
@@ -466,25 +454,16 @@ pub(super) fn run(dry_run: bool) -> Result<()> {
 
     let cache = files::cache_dir(&home)?;
     let lock_path = cache.join("native.lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&lock_path)?;
-    super::check_file(&lock, &lock_path, true, 0)?;
-    lock.try_lock()
-        .wrap_err("Another rolling dependency update is active")?;
+    let _lock = studio_core::locking::lock_empty(&lock_path).wrap_err("Cannot acquire the rolling dependency lock")?;
     let history_path = cache.join("history.jsonl");
-    let history = OpenOptions::new()
+    let mut history = OpenOptions::new()
         .append(true)
         .create(true)
         .mode(0o600)
         .custom_flags(O_NOFOLLOW | O_NONBLOCK)
         .open(&history_path)?;
     super::check_file(&history, &history_path, false, u64::MAX)?;
+    history.seek(SeekFrom::End(0))?;
     let history = Mutex::new(history);
     let run_id = format!("{}-{}", Local::now().format("%Y%m%d-%H%M%S"), std::process::id());
     let run = cache.join(&run_id);

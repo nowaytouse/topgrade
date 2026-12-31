@@ -140,7 +140,7 @@ impl Studio {
     }
 
     fn start_mise_inventory(&mut self) {
-        if !cfg!(any(target_os = "macos", windows)) || self.worker.is_some() {
+        if !studio_deployment::environment::NATIVE_RUNTIMES || self.worker.is_some() {
             return;
         }
         self.start_worker("正在读取 mise 核心运行时", |cancel| {
@@ -149,7 +149,7 @@ impl Studio {
     }
 
     fn start_mise_redeployment(&mut self) {
-        if !cfg!(any(target_os = "macos", windows))
+        if !studio_deployment::environment::NATIVE_RUNTIMES
             || self.worker.is_some()
             || !self.backup.mise_tools.confirmed
         {
@@ -172,13 +172,13 @@ impl Studio {
 
     pub(super) fn mise_tools_page(&mut self, ui: &mut egui::Ui) {
         ui.label(tx(
-            "逐项选择 mise 内置核心运行时；固定版本、前缀和受支持渠道会先解析为具体版本，再生成跨 macOS / Windows 锁文件。",
-            "Choose mise built-in core runtimes individually. Exact versions, prefixes and supported channels resolve to concrete versions before a macOS / Windows lockfile is generated.",
+            "逐项选择 mise 内置核心运行时；固定版本、前缀和受支持渠道会先解析为具体版本，再为受支持的平台生成锁文件。",
+            "Choose mise built-in core runtimes individually. Exact versions, prefixes and supported channels resolve to concrete versions before generating a lockfile for the supported targets.",
         ));
         ui.horizontal_wrapped(|ui| {
             if ui
                 .add_enabled(
-                    cfg!(any(target_os = "macos", windows)) && self.worker.is_none(),
+                    studio_deployment::environment::NATIVE_RUNTIMES && self.worker.is_none(),
                     egui::Button::new(tx("读取已安装运行时", "Read installed runtimes")),
                 )
                 .clicked()
@@ -194,7 +194,7 @@ impl Studio {
             {
                 self.open_file(FileOperation::LoadMiseRuntimeRequest);
             }
-            ui.label(RichText::new("macOS · Windows · mise core").color(palette().muted));
+            ui.label(RichText::new("macOS · Windows · Linux · mise core").color(palette().muted));
         });
 
         if let Some(inventory) = self.backup.mise_tools.inventory.clone() {
@@ -447,7 +447,7 @@ impl Studio {
         if primary(
             ui,
             tx("重部署所选运行时", "Redeploy selected runtimes"),
-            cfg!(any(target_os = "macos", windows))
+            studio_deployment::environment::NATIVE_RUNTIMES
                 && self.worker.is_none()
                 && validation.is_ok()
                 && self.backup.mise_tools.confirmed,

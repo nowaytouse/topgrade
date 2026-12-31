@@ -5,15 +5,17 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeSet,
     fs::{self, File, Metadata, OpenOptions},
-    io::{Read, Write},
+    io::Write,
     path::{Component, Path, PathBuf},
-    sync::atomic::{AtomicU64, Ordering},
 };
 
 const MAX_FILES: usize = 128;
 const MAX_FILE_BYTES: usize = 256 * 1024;
 const MAX_TOTAL_BYTES: usize = 512 * 1024;
 const MAX_PROFILE_BYTES: usize = 1024 * 1024;
+#[cfg(test)]
+use std::sync::atomic::{AtomicU64, Ordering};
+#[cfg(test)]
 static SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -187,48 +189,28 @@ pub fn save(profile: &Profile, path: &Path) -> Result<()> {
         inspect_path(parent)?.is_some_and(|metadata| metadata.is_dir()),
         "Topgrade archive parent does not exist"
     );
-    let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let staging = parent.join(format!(
-        ".topgrade-export-{}-{sequence}.tmp",
-        std::process::id()
-    ));
     let mut bytes = serde_json::to_vec_pretty(profile)?;
     bytes.push(b'\n');
-    let mut file = create_private(&staging)?;
-    let result = (|| -> Result<()> {
-        file.write_all(&bytes).context("Write Topgrade archive")?;
-        file.sync_all().context("Flush Topgrade archive")?;
-        ensure!(
-            read_regular(&staging, MAX_PROFILE_BYTES)?.0 == bytes,
-            "Topgrade archive staging readback failed"
-        );
-        fs::hard_link(&staging, path)
-            .context("Publish Topgrade archive; existing files are never replaced")?;
-        ensure!(
-            read_regular(path, MAX_PROFILE_BYTES)?.0 == bytes,
-            "Topgrade archive readback failed"
-        );
-        #[cfg(unix)]
-        File::open(parent)?
-            .sync_all()
-            .context("Flush Topgrade archive directory")?;
+    ensure!(
+        bytes.len() <= MAX_PROFILE_BYTES,
+        "Topgrade archive too large"
+    );
+    studio_core::output::publish(path, &bytes, studio_core::output::Policy::Export, |stage| {
+        inspect_path(stage).map_err(std::io::Error::other)?;
         Ok(())
-    })();
-    drop(file);
-    let cleanup = fs::remove_file(&staging).context("Remove Topgrade archive staging file");
-    match (result, cleanup) {
-        (Ok(()), cleanup) => cleanup,
-        (Err(error), Ok(())) => Err(error),
-        (Err(error), Err(cleanup)) => Err(error.context(format!(
-            "Topgrade archive staging cleanup failed: {cleanup}"
-        ))),
-    }
+    })
+    .context("Publish Topgrade archive; existing files are never replaced")?;
+    ensure!(
+        read_regular(path, MAX_PROFILE_BYTES)?.0 == bytes,
+        "Topgrade archive readback failed"
+    );
+    Ok(())
 }
 
 pub fn load(path: &Path) -> Result<Profile> {
     validate_absolute(path)?;
     let (bytes, _) = read_regular(path, MAX_PROFILE_BYTES)?;
-    let profile: Profile = serde_json::from_slice(&bytes)
+    let profile: Profile = studio_core::json::decode(&bytes)
         .map_err(|_| anyhow::anyhow!("Invalid Topgrade archive JSON"))?;
     profile.validate()?;
     Ok(profile)
@@ -279,6 +261,7 @@ pub fn restore(profile: &Profile, selected: &BTreeSet<String>, destination: &Pat
             file.write_all(entry.contents.as_bytes())
                 .context("Write Topgrade review file")?;
             file.sync_all().context("Flush Topgrade review file")?;
+            drop(file);
             ensure!(
                 read_regular(&path, MAX_FILE_BYTES)?.0 == entry.contents.as_bytes(),
                 "Topgrade review file readback failed"
@@ -318,35 +301,11 @@ fn validate_absolute(path: &Path) -> Result<()> {
 
 fn validate_relative(path: &str) -> Result<()> {
     ensure!(
-        !path.is_empty()
-            && path.len() <= 512
-            && !path.starts_with('/')
-            && !path.contains(['\\', ':', '<', '>', '\"', '|', '?', '*'])
-            && !path.chars().any(char::is_control),
+        path.len() <= 512
+            && path.split('/').all(|component| component.len() <= 128
+                && studio_core::input::portable_component(component)),
         "Invalid Topgrade archive path"
     );
-    for component in path.split('/') {
-        ensure!(
-            !component.is_empty()
-                && component != "."
-                && component != ".."
-                && component.len() <= 128
-                && !component.ends_with(['.', ' ']),
-            "Invalid Topgrade archive path component"
-        );
-        let stem = component
-            .split('.')
-            .next()
-            .unwrap_or_default()
-            .to_ascii_uppercase();
-        ensure!(
-            !matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
-                && !(stem.len() == 4
-                    && (stem.starts_with("COM") || stem.starts_with("LPT"))
-                    && matches!(stem.as_bytes()[3], b'1'..=b'9')),
-            "Reserved Topgrade archive path component"
-        );
-    }
     Ok(())
 }
 
@@ -366,18 +325,9 @@ fn inspect_path(path: &Path) -> Result<Option<Metadata>> {
             Err(error) => return Err(error).context("Inspect Topgrade path"),
         };
         ensure!(
-            !metadata.file_type().is_symlink(),
-            "Topgrade paths cannot contain symlinks"
+            !studio_core::input::is_link(&metadata),
+            "Topgrade paths cannot contain symlinks or reparse points"
         );
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            ensure!(
-                // FILE_ATTRIBUTE_REPARSE_POINT includes directory junctions.
-                metadata.file_attributes() & 0x400 == 0,
-                "Topgrade paths cannot contain reparse points"
-            );
-        }
         last = Some(metadata);
     }
     Ok(last)
@@ -389,16 +339,8 @@ fn read_regular(path: &Path, limit: usize) -> Result<(Vec<u8>, Metadata)> {
         before.is_file() && before.len() <= limit as u64,
         "Topgrade file must be a bounded regular file"
     );
-    let file = File::open(path).context("Open Topgrade file")?;
-    let opened = file.metadata()?;
-    ensure!(
-        opened.is_file() && same_file(&before, &opened),
-        "Topgrade file changed while opening"
-    );
-    let mut bytes = Vec::new();
-    file.take(limit as u64 + 1)
-        .read_to_end(&mut bytes)
-        .context("Read Topgrade file")?;
+    let bytes =
+        studio_core::input::read_regular(path, limit as u64).context("Read Topgrade file")?;
     let after = inspect_path(path)?.context("Topgrade file disappeared while reading")?;
     ensure!(
         bytes.len() <= limit

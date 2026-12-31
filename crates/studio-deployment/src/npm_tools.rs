@@ -1,29 +1,24 @@
 use crate::backup::{self, Package};
-#[cfg(any(target_os = "macos", test))]
 use anyhow::Context;
 use anyhow::ensure;
 use serde::{Deserialize, Serialize};
-#[cfg(any(target_os = "macos", test))]
-use std::{collections::BTreeMap, path::Path, sync::atomic::Ordering};
+use std::{collections::BTreeMap, path::Path};
 use std::{
     collections::BTreeSet,
     sync::{Arc, atomic::AtomicBool},
 };
 
-#[cfg(target_os = "macos")]
 use std::time::Duration;
 
 const MAX_REQUEST_BYTES: usize = 1024 * 1024;
 
-#[cfg(target_os = "macos")]
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(30 * 60);
-#[cfg(any(target_os = "macos", test))]
 const REGISTRY: &str = "https://registry.npmjs.org/";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Request {
-    /// Packages must come from a complete, saved Mac inventory.
+    /// Packages must come from a complete, saved local inventory.
     pub packages: Vec<Package>,
     /// An empty value restores the recorded versions; a value selects an npm dist-tag.
     pub tag: Option<String>,
@@ -48,20 +43,6 @@ pub struct Report {
     pub detail: String,
 }
 
-#[cfg(any(target_os = "macos", test))]
-#[derive(Debug)]
-struct Cancelled;
-
-#[cfg(any(target_os = "macos", test))]
-impl std::fmt::Display for Cancelled {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("npm global package redeployment was cancelled")
-    }
-}
-
-#[cfg(any(target_os = "macos", test))]
-impl std::error::Error for Cancelled {}
-
 pub fn validate(request: &Request) -> anyhow::Result<()> {
     ensure!(
         !request.packages.is_empty() && request.packages.len() <= backup::MAX_PACKAGES,
@@ -71,7 +52,7 @@ pub fn validate(request: &Request) -> anyhow::Result<()> {
     let mut names = BTreeSet::new();
     for package in &request.packages {
         ensure!(
-            backup::valid_name("npm", &package.name) && backup::valid_version(&package.version),
+            backup::valid_name("npm", &package.name) && valid_version(&package.version),
             "Invalid npm package identity or version"
         );
         ensure!(
@@ -99,25 +80,178 @@ fn valid_tag(tag: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || b"._-".contains(&byte))
 }
 
-#[cfg(any(target_os = "macos", test))]
-fn base_args(cli: &Path, prefix: &Path) -> Vec<String> {
-    vec![
-        cli.to_string_lossy().into_owned(),
-        format!("--prefix={}", prefix.display()),
+#[derive(serde::Deserialize)]
+struct NpmList {
+    path: String,
+    #[serde(default)]
+    dependencies: BTreeMap<String, NpmPackage>,
+    #[serde(default)]
+    problems: Vec<String>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    invalid: Option<serde_json::Value>,
+    #[serde(default)]
+    missing: bool,
+}
+#[derive(serde::Deserialize)]
+struct NpmPackage {
+    name: String,
+    version: String,
+    path: String,
+    #[serde(default)]
+    resolved: Option<String>,
+    #[serde(default)]
+    link: bool,
+    #[serde(default)]
+    problems: Vec<String>,
+    #[serde(default)]
+    error: Option<serde_json::Value>,
+    #[serde(default)]
+    invalid: Option<serde_json::Value>,
+    #[serde(default)]
+    missing: bool,
+}
+
+fn path_matches(actual: &str, expected: &str, windows: bool) -> bool {
+    if windows {
+        actual
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .eq_ignore_ascii_case(expected.replace('\\', "/").trim_end_matches('/'))
+    } else {
+        actual.trim_end_matches('/') == expected.trim_end_matches('/')
+    }
+}
+
+pub(crate) fn parse_inventory(text: &str, root: &Path) -> anyhow::Result<Vec<Package>> {
+    ensure!(
+        text.len() <= 1024 * 1024 && !text.contains('\u{fffd}'),
+        "Incomplete npm inventory"
+    );
+    let root = root.to_str().context("npm requires a Unicode prefix")?;
+    let list: NpmList = studio_core::json::decode(text.as_bytes())
+        .context("Parse complete npm ls --json --long output")?;
+    ensure!(
+        path_matches(&list.path, root, cfg!(windows)),
+        "npm inspected a different global prefix"
+    );
+    ensure!(
+        list.error.is_none()
+            && list.invalid.is_none()
+            && !list.missing
+            && list.problems.is_empty()
+            && list.dependencies.len() <= backup::MAX_PACKAGES,
+        "npm reported an incomplete or invalid installed-package tree"
+    );
+    let mut packages = Vec::with_capacity(list.dependencies.len());
+    for (id, package) in list.dependencies {
+        ensure!(
+            backup::valid_name("npm", &id)
+                && package.name == id
+                && valid_version(&package.version)
+                && path_matches(
+                    &package.path,
+                    &format!("{}/node_modules/{id}", root.trim_end_matches('/')),
+                    cfg!(windows)
+                )
+                && !package.link
+                && package
+                    .resolved
+                    .as_deref()
+                    .is_none_or(|url| url.starts_with("https://"))
+                && package.error.is_none()
+                && package.invalid.is_none()
+                && !package.missing
+                && package.problems.is_empty(),
+            "npm returned an incomplete, invalid or mismatched installed-package identity"
+        );
+        packages.push(Package {
+            name: id,
+            version: package.version,
+        });
+    }
+    Ok(packages)
+}
+
+fn valid_version(value: &str) -> bool {
+    value.len() <= 128 && semver::Version::parse(value).is_ok()
+}
+
+pub(crate) fn inventory_root(prefix: &Path) -> std::path::PathBuf {
+    if cfg!(windows) {
+        prefix.to_path_buf()
+    } else {
+        prefix.join("lib")
+    }
+}
+
+pub fn check_prefix(prefix: &Path) -> anyhow::Result<()> {
+    use studio_core::input::regular_directory_if_present;
+    ensure!(prefix.is_absolute(), "Expected an absolute npm prefix");
+    regular_directory_if_present(prefix)?;
+    if !cfg!(windows) {
+        regular_directory_if_present(&prefix.join("bin"))?;
+        regular_directory_if_present(&prefix.join("lib"))?;
+    }
+    regular_directory_if_present(&inventory_root(prefix).join("node_modules"))?;
+    Ok(())
+}
+
+fn base_args(cli: &Path, prefix: &Path, command: &str) -> anyhow::Result<Vec<String>> {
+    ensure!(
+        cli.is_absolute() && prefix.is_absolute(),
+        "npm CLI and user prefix must be absolute"
+    );
+    // npm rejects two config sources with the same path.
+    let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+    Ok(vec![
+        cli.to_str().context("npm CLI path must be Unicode")?.into(),
+        command.into(),
+        "--global".into(),
+        "--prefix".into(),
+        prefix
+            .to_str()
+            .context("npm prefix must be Unicode")?
+            .into(),
         format!("--registry={REGISTRY}"),
-        "--userconfig=/dev/null".into(),
-        "--globalconfig=/dev/null.ltsc-global".into(),
-        "--strict-ssl=true".into(),
+        format!("--userconfig={null}"),
+        format!("--globalconfig={null}.ltsc-global"),
         "--no-audit".into(),
         "--no-fund".into(),
         "--no-update-notifier".into(),
         "--no-progress".into(),
         "--color=false".into(),
         "--ignore-scripts".into(),
-    ]
+        "--strict-ssl=true".into(),
+    ])
 }
 
-#[cfg(any(target_os = "macos", test))]
+pub(crate) fn list_args(cli: &Path, prefix: &Path) -> anyhow::Result<Vec<String>> {
+    let mut args = base_args(cli, prefix, "ls")?;
+    args.extend(["--json", "--depth=0", "--long", "--offline"].map(str::to_owned));
+    Ok(args)
+}
+
+pub(crate) fn install_args(
+    cli: &Path,
+    prefix: &Path,
+    id: &str,
+    version: Option<&str>,
+) -> anyhow::Result<Vec<String>> {
+    ensure!(
+        backup::valid_name("npm", id) && version.is_none_or(valid_version),
+        "Invalid npm target"
+    );
+    let mut args = base_args(cli, prefix, "install")?;
+    args.extend([
+        "--no-save".into(),
+        "--".into(),
+        version.map_or_else(|| id.into(), |v| format!("{id}@{v}")),
+    ]);
+    Ok(args)
+}
+
 fn invocation(node: &Path, args: Vec<String>) -> crate::process::Invocation {
     crate::process::Invocation {
         program: node.to_path_buf(),
@@ -127,7 +261,6 @@ fn invocation(node: &Path, args: Vec<String>) -> crate::process::Invocation {
     }
 }
 
-#[cfg(any(target_os = "macos", test))]
 #[derive(Clone, Copy)]
 struct NpmPaths<'a> {
     node: &'a Path,
@@ -135,7 +268,6 @@ struct NpmPaths<'a> {
     prefix: &'a Path,
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn step(
     runner: &mut impl crate::process::Runner,
     node: &Path,
@@ -148,26 +280,9 @@ fn step(
         node.is_absolute() && cli.is_absolute() && prefix.is_absolute(),
         "npm paths must be absolute"
     );
-    if cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    let output = runner.run(&invocation(node, args), cancel)?;
-    if output.cancelled || cancel.load(Ordering::Acquire) {
-        return Err(Cancelled.into());
-    }
-    ensure!(
-        !output.timed_out,
-        "npm command timed out; installed state is unverified"
-    );
-    ensure!(
-        output.code == 0,
-        "npm command failed (exit code {}); output was omitted",
-        output.code
-    );
-    Ok(output)
+    crate::process::checked_step(runner, &invocation(node, args), cancel, "npm")
 }
 
-#[cfg(any(target_os = "macos", test))]
 fn inventory(
     runner: &mut impl crate::process::Runner,
     node: &Path,
@@ -175,28 +290,83 @@ fn inventory(
     prefix: &Path,
     cancel: &Arc<AtomicBool>,
 ) -> anyhow::Result<Vec<Package>> {
-    let mut args = base_args(cli, prefix);
-    args.extend(
-        [
-            "ls",
-            "--global",
-            "--json",
-            "--depth=0",
-            "--long",
-            "--offline",
-        ]
-        .into_iter()
-        .map(str::to_owned),
-    );
+    let args = list_args(cli, prefix)?;
     let output = step(runner, node, cli, prefix, args, cancel)?;
     ensure!(
         output.stderr.trim().is_empty(),
         "npm emitted diagnostics; installed package state is incomplete"
     );
-    backup::parse_npm_inventory(&output.stdout, &prefix.join("lib"))
+    parse_inventory(&output.stdout, &inventory_root(prefix))
 }
 
-#[cfg(any(target_os = "macos", test))]
+/// npm 11 may emit an object, while npm 12 may wrap one record in a
+/// list. In both cases require the exact identity and a single tag map.
+fn tagged_version(text: &str, id: &str, tag: &str) -> anyhow::Result<String> {
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Metadata {
+        name: String,
+        #[serde(rename = "dist-tags")]
+        tags: BTreeMap<String, String>,
+    }
+    ensure!(
+        text.len() <= 1024 * 1024 && !text.contains('\u{fffd}'),
+        "Incomplete npm dist-tag metadata"
+    );
+    let data = studio_core::json::parse::<4096>(text.as_bytes())
+        .map_err(|_| anyhow::anyhow!("Invalid npm metadata"))?;
+    let value = match data {
+        serde_json::Value::Array(mut entries) if entries.len() == 1 => entries.pop().unwrap(),
+        other => other,
+    };
+    let doc: Metadata = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("Expected one npm dist-tag record"))?;
+    ensure!(doc.name == id, "npm returned a different package identity");
+    let selected = doc
+        .tags
+        .get(tag)
+        .context("The selected npm dist-tag is unavailable")?;
+    ensure!(valid_version(selected), "Invalid npm dist-tag version");
+    Ok(selected.clone())
+}
+
+fn resolve(
+    runner: &mut impl crate::process::Runner,
+    paths: NpmPaths<'_>,
+    id: &str,
+    tag: &str,
+    cancel: &Arc<AtomicBool>,
+) -> anyhow::Result<String> {
+    let mut args = base_args(paths.cli, paths.prefix, "view")?;
+    args.extend(["--json", "--", id, "name", "dist-tags"].map(str::to_owned));
+    let output = step(runner, paths.node, paths.cli, paths.prefix, args, cancel)?;
+    ensure!(
+        output.stderr.trim().is_empty(),
+        "Unexpected npm registry diagnostic"
+    );
+    tagged_version(&output.stdout, id, tag)
+}
+
+/// Global installs may replace their own command-line entry point. Refuse
+/// that target before changing any package in the selected batch.
+fn check_target(paths: NpmPaths<'_>, id: &str) -> anyhow::Result<()> {
+    ensure!(backup::valid_name("npm", id), "Invalid npm identity");
+    check_prefix(paths.prefix)?;
+    let modules = inventory_root(paths.prefix).join("node_modules");
+    if let Some((scope, _)) = id.split_once('/') {
+        studio_core::input::regular_directory_if_present(&modules.join(scope))?;
+    }
+    let package = modules.join(id);
+    studio_core::input::regular_directory_if_present(&package)?;
+    ensure!(
+        !paths.cli.starts_with(&package)
+            && !paths.node.starts_with(&package)
+            && !(id == "node" && paths.node.starts_with(paths.prefix.join("bin"))),
+        "Cannot replace the active Node or npm runtime during a package deployment"
+    );
+    Ok(())
+}
+
 fn run_recorded(
     runner: &mut impl crate::process::Runner,
     paths: NpmPaths<'_>,
@@ -208,91 +378,83 @@ fn run_recorded(
     let NpmPaths { node, cli, prefix } = paths;
     validate(request)?;
     let before = inventory(runner, node, cli, prefix, cancel)?;
-    persist(
-        "before.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "provider": "npm-global",
+    crate::environment::record_start(
+        persist,
+        "npm-global",
+        serde_json::json!({
             "prefix": prefix,
             "packages": before,
-            "scope": "The active Homebrew npm prefix only. Packages and binaries are not byte-identical backups."
+            "scope": "The selected local npm prefix only. Packages and binaries are not byte-identical backups."
         }),
-    )
-    .context("Persist npm global package baseline before deployment")?;
-    persist(
-        "request.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "started",
-            "provider": "npm-global",
+        serde_json::json!({
             "request": request,
             "install_scripts": "disabled",
-            "automatic_rollback": false,
-            "completion": "Unknown until result.json is present."
         }),
-    )
-    .context("Persist npm global package request before deployment")?;
+    )?;
 
     let existing: BTreeMap<_, _> = before
         .iter()
         .map(|package| (package.name.as_str(), package.version.as_str()))
         .collect();
-    let deployment = (|| {
+    let mut targets = BTreeMap::new();
+    let attempt = (|| {
         for package in &request.packages {
-            if cancel.load(Ordering::Acquire) {
-                return Err(Cancelled.into());
+            crate::process::check_running(cancel)?;
+            let version = match request.tag.as_deref() {
+                Some(tag) => resolve(runner, paths, &package.name, tag, cancel)?,
+                None => package.version.clone(),
+            };
+            if existing
+                .get(package.name.as_str())
+                .is_none_or(|current| *current != version)
+            {
+                check_target(paths, &package.name)?;
             }
-            if request.tag.is_none()
-                && existing
-                    .get(package.name.as_str())
-                    .is_some_and(|version| *version == package.version)
+            targets.insert(package.name.clone(), version);
+        }
+        persist("resolved.json",&serde_json::json!({"schema_version":1,"provider":"npm-global","tag":request.tag,"versions":targets}))
+            .context("Persist selected npm versions before installation")?;
+        for package in &request.packages {
+            crate::process::check_running(cancel)?;
+            let pinned = targets.get(&package.name).context("Missing npm target")?;
+            if existing
+                .get(package.name.as_str())
+                .is_some_and(|v| *v == pinned)
             {
                 continue;
             }
-            let target = format!(
-                "{}@{}",
-                package.name,
-                request.tag.as_deref().unwrap_or(&package.version)
-            );
-            let mut args = base_args(cli, prefix);
-            args.extend(["install", "--global", "--no-save", "--"].map(str::to_owned));
-            args.push(target);
+            check_target(paths, &package.name)?;
+            let args = install_args(cli, prefix, &package.name, Some(pinned))?;
             step(runner, node, cli, prefix, args, cancel)
                 .with_context(|| format!("Install selected npm package {}", package.name))?;
         }
-        let installed = inventory(runner, node, cli, prefix, cancel)?;
-        let observed: BTreeMap<_, _> = installed
-            .iter()
-            .map(|package| (package.name.as_str(), package.version.as_str()))
-            .collect();
-        for package in &request.packages {
-            let version = observed
-                .get(package.name.as_str())
-                .context("A selected npm package is missing after deployment")?;
-            if request.tag.is_none() {
+        Ok(())
+    })();
+    let (deployment, after) = crate::environment::post_inventory(
+        attempt,
+        cancel,
+        || inventory(runner, node, cli, prefix, cancel),
+        |installed| {
+            let observed: BTreeMap<_, _> = installed
+                .iter()
+                .map(|package| (package.name.as_str(), package.version.as_str()))
+                .collect();
+            for package in &request.packages {
+                let version = observed
+                    .get(package.name.as_str())
+                    .context("A selected npm package is missing after deployment")?;
                 ensure!(
-                    *version == package.version,
-                    "Installed npm package version does not match the saved version"
+                    targets
+                        .get(&package.name)
+                        .is_some_and(|target| *version == target),
+                    "Installed npm package version does not match this deployment's target"
                 );
             }
-        }
-        Ok(installed)
-    })();
-
-    let cancelled = deployment
-        .as_ref()
-        .is_err_and(|error: &anyhow::Error| error.is::<Cancelled>());
-    let mut after_error = None;
-    let after = match &deployment {
-        Ok(packages) => Some(packages.clone()),
-        Err(_) => match inventory(runner, node, cli, prefix, &Arc::new(AtomicBool::new(false))) {
-            Ok(packages) => Some(packages),
-            Err(error) => {
-                after_error = Some(format!("{error:#}"));
-                None
-            }
+            Ok(())
         },
-    };
+    );
+    let cancelled = crate::environment::cancelled(&deployment);
+    let missing_post_state = after.is_none() && !cancelled;
     if let Some(packages) = &after {
         persist(
             "after.json",
@@ -322,20 +484,23 @@ fn run_recorded(
                 .tag
                 .clone()
                 .unwrap_or_else(|| package.version.clone());
-            let action = match (&installed, request.tag.is_some()) {
+            let action = match (&installed, targets.get(&package.name)) {
+                _ if after.is_none() => "not verified",
                 (None, _) => "not installed",
-                (Some(version), false) if version == &package.version => {
+                (_, None) => "unresolved",
+                (Some(version), Some(target)) if version == target => {
                     if existing
                         .get(package.name.as_str())
-                        .is_some_and(|before| *before == package.version)
+                        .is_some_and(|before| *before == target)
                     {
                         "already satisfied"
+                    } else if deployment.is_err() {
+                        "observed after failure"
                     } else {
                         "installed exact version"
                     }
                 }
-                (Some(_), true) => "resolved npm dist-tag",
-                (Some(_), false) => "version mismatch",
+                _ => "version mismatch",
             };
             PackageResult {
                 name: package.name.clone(),
@@ -348,23 +513,24 @@ fn run_recorded(
     let mut detail = if deployment.is_ok() {
         if let Some(tag) = &request.tag {
             format!(
-                "Selected package identities were read back from the active Homebrew npm prefix after resolving the {tag} dist-tag. "
+                "Selected package identities and pinned versions matched the {tag} dist-tag snapshot in the local npm prefix. "
             )
         } else {
-            "Selected package identities and exact saved versions were read back from the active Homebrew npm prefix. ".into()
+            "Selected package identities and exact saved versions were read back from the selected local npm prefix. ".into()
         }
     } else {
         format!(
             "Deployment did not finish with a verified package state. Partial changes may remain. {}{}",
             if cancelled {
-                "The operation was cancelled. "
+                "The operation was cancelled. No post-state was collected. "
             } else {
                 ""
             },
-            after_error
-                .as_deref()
-                .map(|error| format!("Post-state read failed: {error}. "))
-                .unwrap_or_default()
+            if missing_post_state {
+                "Post-deployment inventory is unavailable. "
+            } else {
+                ""
+            }
         )
     };
     detail.push_str(
@@ -378,76 +544,38 @@ fn run_recorded(
         packages,
         detail,
     };
-    persist(
-        "result.json",
-        &serde_json::json!({
-            "schema_version": 1,
-            "event": "finished",
-            "status": if report.verified { "verified" } else if cancelled { "cancelled" } else { "failed" },
-            "report": report,
-            "failure": deployment.as_ref().err().map(|error| format!("{error:#}")),
-        }),
-    )
-    .context("Terminal npm evidence could not be persisted; the started record remains unresolved")?;
-    if cancelled {
-        return Ok(report);
-    }
-    deployment?;
-    Ok(report)
-}
-
-#[cfg(target_os = "macos")]
-struct Native;
-
-#[cfg(target_os = "macos")]
-impl crate::process::Runner for Native {
-    fn run(
-        &mut self,
-        invocation: &crate::process::Invocation,
-        cancel: &Arc<AtomicBool>,
-    ) -> anyhow::Result<crate::process::Output> {
-        crate::process::run_bounded(invocation, cancel, COMMAND_TIMEOUT)
-    }
+    crate::environment::record_finish(persist, "npm-global", report, deployment)
 }
 
 pub fn configure(request: Request, cancel: Arc<AtomicBool>) -> anyhow::Result<Report> {
     validate(&request)?;
-    #[cfg(target_os = "macos")]
-    {
-        let (node, cli, prefix) = backup::npm_cli_paths().context(
-            "Install Node.js and npm with Homebrew before restoring npm global packages",
-        )?;
-        let paths = NpmPaths {
-            node: &node,
-            cli: &cli,
-            prefix: &prefix,
-        };
-        let history = crate::environment::create_history(&studio_platform::data_directory()?)?;
-        let profile = crate::network::load_current()?;
-        crate::network::with_profile(&profile, || {
-            crate::network::record_current(&history.join("network.json"))?;
-            let mut runner = Native;
-            run_recorded(
-                &mut runner,
-                paths,
-                &request,
-                &cancel,
-                &history,
-                &mut |name, value| studio_core::export_document(value, &history.join(name)),
-            )
-        })
-        .with_context(|| {
-            format!(
-                "npm redeployment evidence: {}. Selected packages may be partly changed; inspect before retrying.",
-                history.display()
-            )
-        })
-    }
-    #[cfg(not(target_os = "macos"))]
-    {
-        let _ = cancel;
-        anyhow::bail!("Native npm global package deployment currently requires macOS")
-    }
+    crate::process::check_running(&cancel)?;
+    let (node, cli, prefix) = backup::npm_cli_paths()?;
+    configure_at(&node, &cli, &prefix, request, cancel)
+}
+
+pub(crate) fn configure_at(
+    node: &Path,
+    cli: &Path,
+    prefix: &Path,
+    request: Request,
+    cancel: Arc<AtomicBool>,
+) -> anyhow::Result<Report> {
+    ensure!(
+        crate::environment::NATIVE_RUNTIMES,
+        "Unsupported npm deployment host"
+    );
+    validate(&request)?;
+    crate::process::check_running(&cancel)?;
+    let work = studio_core::output::Workspace::new("studio-npm-")?;
+    let mut runner = crate::process::javascript_runner(node, cli, COMMAND_TIMEOUT, &work, false)?;
+    let profile = crate::network::active_profile().map_or_else(crate::network::load_current, Ok)?;
+    crate::network::with_profile(&profile, || {
+        let history = crate::environment::deployment_history(&cancel)?;
+        run_recorded(&mut runner,NpmPaths{node,cli,prefix},&request,&cancel,&history,
+            &mut |name,value|studio_core::export_document(value,&history.join(name)))
+            .with_context(||format!("npm redeployment evidence: {}. Selected packages may be partly changed. Inspect before retrying.",history.display()))
+    })
 }
 
 #[cfg(test)]
@@ -506,12 +634,12 @@ mod tests {
             .map(|(name, version)| {
                 (
                     (*name).to_owned(),
-                    serde_json::json!({ "version": version }),
+                    serde_json::json!({ "name": name,"version": version,"path":inventory_root(prefix).join("node_modules").join(name) }),
                 )
             })
             .collect();
         serde_json::json!({
-            "path": prefix.join("lib").display().to_string(),
+            "path":inventory_root(prefix),
             "dependencies": dependencies,
         })
         .to_string()
@@ -525,6 +653,40 @@ mod tests {
             }],
             tag: tag.map(str::to_owned),
         }
+    }
+
+    #[test]
+    fn inventory_uses_host_path_rules_and_rejects_nested_duplicate_fields() {
+        assert!(path_matches(
+            r"C:\Users\User\AppData\Roaming\npm",
+            "c:/users/user/appdata/roaming/npm/",
+            true
+        ));
+        assert!(!path_matches("/users/Foo", "/users/foo", false));
+        assert!(!path_matches(r"/users\Foo", "/users/Foo", false));
+        let root = std::env::temp_dir().join("NPM Root");
+        let valid = listing(&root, &[("@scope/tool", "1.2.3-beta.1")]);
+        let check = |text: &str| parse_inventory(text, &inventory_root(&root));
+        assert!(check(&valid).is_ok());
+        let mut document: serde_json::Value = serde_json::from_str(&valid).unwrap();
+        for (key, value) in [
+            ("version", "1.2"),
+            ("version", "01.0.0"),
+            ("name", "another"),
+            ("path", "/wrong/node_modules/tool"),
+            ("resolved", "../local"),
+            ("resolved", "link:../local"),
+            ("resolved", "file:///private"),
+        ] {
+            let mut changed = document.clone();
+            changed["dependencies"]["@scope/tool"][key] = value.into();
+            assert!(check(&changed.to_string()).is_err(), "{key}");
+        }
+        document["dependencies"]["@scope/tool"]["hidden"] = serde_json::json!({"x":1});
+        let repeated = document
+            .to_string()
+            .replace(r#""x":1"#, r#""x":1,"\u0078":2"#);
+        assert!(check(&repeated).is_err());
     }
 
     #[test]
@@ -583,6 +745,10 @@ mod tests {
         let mut runner = FakeRunner {
             outputs: [
                 result(0, before),
+                result(
+                    0,
+                    r#"[{"name":"@scope/tool","dist-tags":{"beta":"2.0.0-beta.1"}}]"#.into(),
+                ),
                 result(0, String::new()),
                 result(0, after),
             ]
@@ -604,14 +770,132 @@ mod tests {
             report.packages[0].installed.as_deref(),
             Some("2.0.0-beta.1")
         );
-        let args = &runner.calls[1].args;
+        assert_eq!(runner.calls.len(), 4);
+        assert_eq!(runner.calls[1].args[1], "view");
+        let args = &runner.calls[2].args;
         assert!(args.iter().any(|arg| arg == "--ignore-scripts"));
         assert!(
             args.iter()
                 .any(|arg| arg == "--registry=https://registry.npmjs.org/")
         );
-        assert!(args.iter().any(|arg| arg == "@scope/tool@beta"));
+        assert!(args.iter().any(|arg| arg == "@scope/tool@2.0.0-beta.1"));
         assert!(args.iter().any(|arg| arg == "--"));
+    }
+
+    #[test]
+    fn tag_metadata_must_be_unique_and_for_the_requested_package() {
+        let parse = |text: &str| tagged_version(text, "@scope/tool", "beta");
+        let valid = r#"{"name":"@scope/tool","dist-tags":{"beta":"1.2.3","latest":"2.0.1"}}"#;
+        assert_eq!(parse(valid).unwrap(), "1.2.3");
+        assert_eq!(parse(&format!("[{valid}]")).unwrap(), "1.2.3");
+        for bad in [
+            format!("[{valid},{valid}]"),
+            valid.replace("tool", "other"),
+            valid.replace("beta", "Beta"),
+            valid.replace("1.2.3", "latest"),
+            valid.replace("1.2.3", "git+ssh://private"),
+            valid.replace("latest", "beta"),
+            valid.replace("latest", r#"b\u0065ta"#),
+            valid.replace("dist-tags", "versions"),
+            "[]".into(),
+        ] {
+            assert!(parse(&bad).is_err());
+        }
+    }
+
+    #[test]
+    fn active_tools_and_linked_package_destinations_cannot_be_overwritten() -> anyhow::Result<()> {
+        let work = studio_core::output::Workspace::new("npm-target-")?;
+        let prefix = work.path();
+        let root = inventory_root(prefix).join("node_modules");
+        let cli = root.join("npm/bin/npm-cli.js");
+        let node = prefix.join("bin/node");
+        let paths = NpmPaths {
+            node: &node,
+            cli: &cli,
+            prefix,
+        };
+        assert!(check_target(paths, "npm").is_err());
+        assert!(check_target(paths, "node").is_err());
+        assert!(check_target(paths, "typescript").is_ok());
+        std::fs::create_dir_all(&root)?;
+        std::fs::write(root.join("invalid"), b"fixture")?;
+        assert!(check_target(paths, "invalid").is_err());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(prefix, root.join("@scope"))?;
+            assert!(check_target(paths, "@scope/tool").is_err());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_selected_tag_and_its_record_are_required_before_installation() {
+        let prefix = std::env::temp_dir().join("npm-batch");
+        for reject_record in [false, true] {
+            let mut selected = request(Some("beta"));
+            selected.packages.push(Package {
+                name: "second".into(),
+                version: "1.0.0".into(),
+            });
+            let mut runner = FakeRunner {
+                calls: vec![],
+                outputs: [
+                    result(0, listing(&prefix, &[])),
+                    result(
+                        0,
+                        r#"{"name":"@scope/tool","dist-tags":{"beta":"3.0.0"}}"#.into(),
+                    ),
+                    result(
+                        0,
+                        if reject_record {
+                            r#"{"name":"second","dist-tags":{"beta":"2.0.0"}}"#
+                        } else {
+                            r#"{"name":"second","dist-tags":{"latest":"1.2.0"}}"#
+                        }
+                        .into(),
+                    ),
+                    result(0, listing(&prefix, &[])),
+                ]
+                .into_iter()
+                .collect(),
+            };
+            let mut events = Vec::new();
+            let attempt = run_recorded(
+                &mut runner,
+                test_paths(&prefix),
+                &selected,
+                &Arc::new(AtomicBool::new(false)),
+                &prefix,
+                &mut |name, value| {
+                    events.push(name.to_owned());
+                    if name == "resolved.json" {
+                        assert!(reject_record);
+                        assert_eq!(value["versions"]["@scope/tool"], "3.0.0");
+                        assert_eq!(value["versions"]["second"], "2.0.0");
+                        anyhow::bail!("cannot publish");
+                    }
+                    if name == "result.json" {
+                        assert_eq!(value["status"], "failed");
+                    }
+                    Ok(())
+                },
+            );
+            assert!(attempt.is_err());
+            assert_eq!(events.last().unwrap(), "result.json");
+            assert_eq!(
+                events.iter().any(|name| name == "resolved.json"),
+                reject_record
+            );
+            assert_eq!(
+                runner
+                    .calls
+                    .iter()
+                    .map(|cmd| cmd.args[1].as_str())
+                    .collect::<Vec<_>>(),
+                ["ls", "view", "view", "ls"]
+            );
+        }
     }
 
     #[test]
@@ -622,6 +906,10 @@ mod tests {
         let mut runner = FakeRunner {
             outputs: [
                 result(0, inventory.clone()),
+                result(
+                    0,
+                    r#"{"name":"@scope/tool","dist-tags":{"next":"1.3.0"}}"#.into(),
+                ),
                 result(1, String::new()),
                 result(0, inventory),
             ]

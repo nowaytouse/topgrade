@@ -181,8 +181,7 @@ pub fn configure_brew_with_policy(
             .context("Homebrew and its local runtime are required")?;
         let manifest = PrivateBundle::create(&text)?;
         let result: Result<BundleReport> = (|| {
-            let history = create_history(&studio_platform::data_directory()?)?;
-            crate::network::record_current(&history.join("network.json"))?;
+            let history = deployment_history(&cancel)?;
             let before = crate::backup::collect(Arc::clone(&cancel))?;
             save_baseline(&before, &history.join("before.json"))?;
             let mut report = run_recorded_bundle(
@@ -235,6 +234,207 @@ fn save_baseline(snapshot: &Snapshot, path: &Path) -> Result<()> {
         .context("Persist the native inventory before configuration")
 }
 
+/// The GUI and the backend must agree even on a preview-only host.
+pub const NATIVE_RUNTIMES: bool = cfg!(any(windows, target_os = "macos", target_os = "linux"));
+
+/// Both records must be durably published before launching an installer.
+/// The rustup v1 protocol predates the other providers and keeps its original keys.
+pub(crate) fn record_start(
+    persist: &mut impl FnMut(&str, &serde_json::Value) -> Result<()>,
+    provider: &'static str,
+    mut before: serde_json::Value,
+    mut request: serde_json::Value,
+) -> Result<()> {
+    for record in [&mut before, &mut request] {
+        record["schema_version"] = 1.into();
+        record["provider"] = provider.into();
+    }
+    request["event"] = "started".into();
+    if provider == "rustup" {
+        request["completion"] =
+            "Unknown until result.json is present. No automatic rollback is available.".into();
+    } else {
+        request["automatic_rollback"] = false.into();
+        request["completion"] = "Unknown until result.json is present.".into();
+    }
+    persist("before.json", &before)
+        .with_context(|| format!("Persist {provider} baseline before deployment"))?;
+    persist("request.json", &request)
+        .with_context(|| format!("Persist {provider} request before deployment"))
+}
+
+pub(crate) fn cancelled<T>(result: &Result<T>) -> bool {
+    result
+        .as_ref()
+        .is_err_and(|err| err.is::<crate::process::Cancelled>())
+}
+
+/// Obtain one post-state for both verification and evidence. Rechecking a
+/// mismatch could record a different result. A successful read never erases
+/// an installer failure, and cancellation must not start another process.
+pub(crate) fn post_inventory<I, T>(
+    attempt: Result<()>,
+    cancel: &AtomicBool,
+    read: impl FnOnce() -> Result<I>,
+    verify: impl FnOnce(&I) -> Result<T>,
+) -> (Result<T>, Option<I>) {
+    if cancelled(&attempt) || cancel.load(std::sync::atomic::Ordering::Acquire) {
+        return (Err(crate::process::Cancelled.into()), None);
+    }
+    let state = match read() {
+        Ok(state) => state,
+        Err(error) => return (Err(attempt.err().unwrap_or(error)), None),
+    };
+    let result = attempt.and_then(|()| {
+        crate::process::check_running(cancel)?;
+        let verified = verify(&state)?;
+        crate::process::check_running(cancel)?;
+        Ok(verified)
+    });
+    (result, Some(state))
+}
+
+#[test]
+fn one_post_state_is_both_the_evidence_and_the_verification_input() {
+    let cancel = AtomicBool::new(false);
+    let (status, after) = post_inventory(
+        Ok(()),
+        &cancel,
+        || Ok(42),
+        |value| {
+            ensure!(*value == 41, "Wrong target");
+            Ok(())
+        },
+    );
+    assert!(status.is_err());
+    assert_eq!(after, Some(42));
+    let (status, after) = post_inventory(
+        Err(anyhow::anyhow!("installer failed")),
+        &cancel,
+        || Ok(41),
+        |_| -> Result<()> { panic!("failed installer must stay failed") },
+    );
+    assert!(status.is_err());
+    assert_eq!(after, Some(41));
+    let (status, after) = post_inventory(
+        Ok(()),
+        &cancel,
+        || Err(anyhow::anyhow!("bad readback")),
+        |_: &u32| Ok(()),
+    );
+    assert!(status.is_err() && after.is_none());
+    let (status, after) = post_inventory(
+        Ok(()),
+        &cancel,
+        || {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+            Ok(41)
+        },
+        |_| -> Result<()> { panic!("cancelled") },
+    );
+    assert!(cancelled(&status));
+    assert_eq!(after, Some(41));
+    let (status, after) = post_inventory(Ok(()), &cancel, || panic!("cancelled"), |_: &u32| Ok(()));
+    assert!(cancelled(&status) && after.is_none());
+}
+
+/// Failure to publish terminal evidence takes priority over an in-memory
+/// success. The started record must remain visible for manual inspection.
+pub(crate) fn record_finish<T: serde::Serialize, R>(
+    persist: &mut impl FnMut(&str, &serde_json::Value) -> Result<()>,
+    provider: &'static str,
+    report: T,
+    result: Result<R>,
+) -> Result<T> {
+    let cancelled = cancelled(&result);
+    let mut terminal = serde_json::json!({
+        "schema_version":1,"event":"finished",
+        "status":if result.is_ok(){"verified"}else if cancelled{"cancelled"}else{"failed"},
+        "report":report,
+    });
+    ensure!(
+        terminal["report"]["verified"] == result.is_ok()
+            && terminal["report"]["cancelled"] == cancelled,
+        "Inconsistent {provider} report. The started record remains unresolved."
+    );
+    if provider != "rustup" {
+        terminal["failure"] = serde_json::json!(
+            result
+                .as_ref()
+                .err()
+                .map(studio_core::diagnostics::error_chain)
+        );
+    }
+    persist("result.json",&terminal).with_context(||format!("Terminal {provider} evidence could not be persisted. The started record remains unresolved."))?;
+    if !cancelled {
+        result?;
+    }
+    Ok(report)
+}
+
+#[test]
+fn recorded_status_cannot_disagree_with_installer_result_or_erase_rustup_v1_fields() -> Result<()> {
+    let mut values = std::collections::BTreeMap::new();
+    let mut save = |name: &str, value: &serde_json::Value| {
+        values.insert(name.to_owned(), value.clone());
+        Ok(())
+    };
+    record_start(
+        &mut save,
+        "rustup",
+        serde_json::json!({"default":"stable"}),
+        serde_json::json!({"requested":{"channel":"nightly"},"self_update":false}),
+    )?;
+    let report = serde_json::json!({"cancelled":false,"verified":true});
+    assert!(
+        record_finish(
+            &mut save,
+            "rustup",
+            &report,
+            Err::<(), _>(anyhow::anyhow!("failed"))
+        )
+        .is_err()
+    );
+    assert!(!values.contains_key("result.json"));
+    assert_eq!(values["request.json"]["requested"]["channel"], "nightly");
+    assert!(values["request.json"].get("request").is_none());
+    assert!(values["request.json"].get("automatic_rollback").is_none());
+    record_finish(
+        &mut |name, value| {
+            values.insert(name.to_owned(), value.clone());
+            Ok(())
+        },
+        "rustup",
+        report,
+        Ok(()),
+    )?;
+    assert_eq!(values["result.json"]["status"], "verified");
+    assert!(values["result.json"].get("failure").is_none());
+    let mut retained = serde_json::Value::Null;
+    let err = record_finish(
+        &mut |_, doc| {
+            retained = doc.clone();
+            Ok(())
+        },
+        "npm",
+        serde_json::json!({"verified":false,"cancelled":false}),
+        Err::<(), _>(anyhow::anyhow!("password=fixture-value")),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("fixture-value"));
+    assert_eq!(retained["failure"], "<redacted>");
+    assert_eq!(retained["status"], "failed");
+    Ok(())
+}
+
+/// Publish the exact network policy before the first installer probe.
+pub(crate) fn deployment_history(cancel: &AtomicBool) -> Result<std::path::PathBuf> {
+    crate::process::check_running(cancel)?;
+    let history = create_history(&studio_platform::data_directory()?)?;
+    crate::network::record_current(&history.join("network.json"))?;
+    Ok(history)
+}
+
 pub(crate) fn create_history(data: &Path) -> Result<std::path::PathBuf> {
     use std::{
         fs,
@@ -245,8 +445,9 @@ pub(crate) fn create_history(data: &Path) -> Result<std::path::PathBuf> {
         "Application data directory must be absolute"
     );
     fs::create_dir_all(data).context("Create application data directory before configuration")?;
+    let metadata = fs::symlink_metadata(data)?;
     ensure!(
-        fs::symlink_metadata(data)?.is_dir(),
+        metadata.is_dir() && !studio_core::input::is_link(&metadata),
         "Application data must be a real directory"
     );
     let root = data.join("environment-history");
@@ -261,16 +462,17 @@ pub(crate) fn create_history(data: &Path) -> Result<std::path::PathBuf> {
     }
     match builder.create(&root) {
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-        result => result.context("Create Mac configuration history directory")?,
+        result => result.context("Create configuration history directory")?,
     }
+    let metadata = fs::symlink_metadata(&root)?;
     ensure!(
-        fs::symlink_metadata(&root)?.is_dir(),
-        "Mac configuration history must be a real directory"
+        metadata.is_dir() && !studio_core::input::is_link(&metadata),
+        "configuration history must be a real directory"
     );
     #[cfg(unix)]
     fs::File::open(data)?
         .sync_all()
-        .context("Flush Mac configuration history location")?;
+        .context("Flush configuration history location")?;
     static SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let now = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
     for _ in 0..32 {
@@ -278,7 +480,7 @@ pub(crate) fn create_history(data: &Path) -> Result<std::path::PathBuf> {
         let path = root.join(format!("{now}-{}-{sequence}", std::process::id()));
         match builder.create(&path) {
             Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => continue,
-            result => result.context("Create private Mac configuration run directory")?,
+            result => result.context("Create private configuration run directory")?,
         }
         #[cfg(unix)]
         fs::File::open(&root)?
@@ -286,7 +488,7 @@ pub(crate) fn create_history(data: &Path) -> Result<std::path::PathBuf> {
             .context("Flush configuration history directory")?;
         return Ok(path);
     }
-    anyhow::bail!("No unused Mac configuration history directory")
+    anyhow::bail!("No unused configuration history directory")
 }
 
 #[cfg(any(target_os = "macos", test))]
@@ -393,8 +595,13 @@ fn run_bundle(
 }
 
 #[cfg(any(target_os = "macos", test))]
-fn head_inventory(text: &str, entries: &[BrewEntry]) -> Result<Vec<crate::backup::Package>> {
-    let value: serde_json::Value = serde_json::from_str(text).context("Invalid Homebrew JSON")?;
+fn head_inventory(
+    text: &str,
+    entries: &[BrewEntry],
+    require_linked: bool,
+) -> Result<Vec<crate::backup::Package>> {
+    let value = studio_core::json::parse::<{ usize::MAX }>(text.as_bytes())
+        .context("Invalid Homebrew JSON")?;
     let rows = value["formulae"]
         .as_array()
         .context("Missing formula inventory")?;
@@ -413,6 +620,7 @@ fn head_inventory(text: &str, entries: &[BrewEntry]) -> Result<Vec<crate::backup
                 .is_some_and(|v| !v.is_empty()),
             "Selected formula has no supported HEAD source: {name}"
         );
+        let first = installed.len();
         for keg in row["installed"]
             .as_array()
             .context("Missing installed kegs")?
@@ -433,6 +641,16 @@ fn head_inventory(text: &str, entries: &[BrewEntry]) -> Result<Vec<crate::backup
                     version: version.into(),
                 });
             }
+        }
+        if require_linked && installed.len() > first {
+            ensure!(
+                row["linked_keg"]
+                    .as_str()
+                    .is_some_and(|linked| installed[first..]
+                        .iter()
+                        .any(|package| package.version == linked)),
+                "Existing HEAD is not provably linked: {name}. Review stable/HEAD or keg-only opt links manually before updating; no forced switch was attempted"
+            );
         }
     }
     Ok(installed)
@@ -476,25 +694,7 @@ fn run_head(
     let mut info = vec!["info".into(), "--json=v2".into(), "--formula".into()];
     info.extend(entries.iter().map(|e| e.name.clone()));
     let before_text = invoke(runner, info.clone())?.stdout;
-    let before = head_inventory(&before_text, entries)?;
-    let value: serde_json::Value = serde_json::from_str(&before_text)?;
-    for row in value["formulae"]
-        .as_array()
-        .context("Missing HEAD inventory")?
-    {
-        if let Some(package) = before
-            .iter()
-            .find(|p| row["name"].as_str() == Some(p.name.as_str()))
-        {
-            ensure!(
-                row["linked_keg"].as_str().is_some_and(|linked| before
-                    .iter()
-                    .any(|p| p.name == package.name && p.version == linked)),
-                "Existing HEAD is not provably linked: {}. Review stable/HEAD or keg-only opt links manually before updating; no forced switch was attempted",
-                package.name
-            );
-        }
-    }
+    let before = head_inventory(&before_text, entries, true)?;
     for entry in entries {
         let args = if before.iter().any(|p| p.name == entry.name) {
             vec![
@@ -514,7 +714,7 @@ fn run_head(
         };
         invoke(runner, args)?;
     }
-    let installed = head_inventory(&invoke(runner, info)?.stdout, entries)?;
+    let installed = head_inventory(&invoke(runner, info)?.stdout, entries, false)?;
     ensure!(
         entries
             .iter()
@@ -765,11 +965,13 @@ mod tests {
     fn head_preflight_rejects_unknown_duplicate_missing_or_unsupported_formulae() {
         for text in [
             r#"{"formulae":[]}"#,
+            r#"{"formulae":[{"name":"git","versions":{"head":null,"he\u0061d":"HEAD"},"installed":[]}]}"#,
+            r#"{"formulae":[{"name":"git","versions":{"head":"HEAD"},"installed":[],"metadata":{"x":1,"\u0078":2}}]}"#,
             r#"{"formulae":[{"name":"other","versions":{"head":"HEAD"},"installed":[]}]}"#,
             r#"{"formulae":[{"name":"git","versions":{"head":null},"installed":[]}]}"#,
             r#"{"formulae":[{"name":"git","versions":{"head":"HEAD"},"installed":[{"version":"HEAD-/private"}]}]}"#,
         ] {
-            assert!(head_inventory(text, &entries()).is_err());
+            assert!(head_inventory(text, &entries(), true).is_err());
         }
     }
 

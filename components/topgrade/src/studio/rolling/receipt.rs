@@ -1,8 +1,7 @@
 use std::{
     collections::BTreeMap,
     fs::{self, File},
-    io::{Read, Write},
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
 };
 
 use color_eyre::eyre::{ContextCompat, Result, ensure};
@@ -40,11 +39,7 @@ fn receipt_path(run: &Path, stem: &str) -> PathBuf {
 }
 
 fn read(path: &Path) -> Result<Vec<u8>> {
-    let file = super::super::open_file(path, true, LIMIT)?;
-    let mut data = Vec::new();
-    file.take(LIMIT + 1).read_to_end(&mut data)?;
-    ensure!(data.len() as u64 <= LIMIT, "Rolling receipt exceeds its size limit");
-    Ok(data)
+    crate::studio::read_owned(path, true, LIMIT)
 }
 
 pub(super) fn invalidate(run: &Path, stem: &str) -> Result<()> {
@@ -59,22 +54,22 @@ pub(super) fn invalidate(run: &Path, stem: &str) -> Result<()> {
 
 impl Receipt {
     fn matches_status(&self, status: &str) -> bool {
-        let Some(status) = status.strip_suffix('\0') else {
-            return false;
-        };
-        !self.changes.is_empty()
-            && status.split('\0').count() == self.changes.len()
-            && status.split('\0').all(|record| {
-                let Some(path) = record.get(3..).map(Path::new) else {
-                    return false;
-                };
-                !record.contains('\u{fffd}')
-                    && path.components().all(|part| matches!(part, Component::Normal(_)))
-                    && self.changes.get(path).is_some_and(|change| {
-                        (change.before.is_some() && change.after.is_some() && record.starts_with(" M "))
-                            || (change.before.is_some() && change.after.is_none() && record.starts_with(" D "))
-                    })
-            })
+        use crate::project_cache::{git_records, new_git_path};
+        let Ok(records) = git_records(status) else { return false };
+        let mut seen = std::collections::BTreeSet::new();
+        for record in records {
+            let Some(name) = record.get(3..) else { return false };
+            if !new_git_path(name, &mut seen)
+                || !self.changes.get(Path::new(name)).is_some_and(|change| {
+                    change.before.is_some()
+                        && ((change.after.is_some() && record.starts_with(" M "))
+                            || (change.after.is_none() && record.starts_with(" D ")))
+                })
+            {
+                return false;
+            }
+        }
+        !seen.is_empty() && seen.len() == self.changes.len()
     }
 }
 
@@ -97,7 +92,7 @@ pub(super) fn pending(repo: &Path, run: &Path, stem: &str, status: &str) -> Resu
     if !super::super::exists(&path)? {
         return Ok(None);
     }
-    let receipt: Receipt = serde_json::from_slice(&read(&path)?)?;
+    let receipt: Receipt = crate::strict_json::decode(&read(&path)?)?;
     if receipt.repo != repo
         || !receipt.eligible
         || !receipt.matches_status(status)
@@ -157,18 +152,35 @@ pub(super) fn save(
     receipt.eligible = verified && receipt.matches_status(status);
     let payload = serde_json::to_vec_pretty(&receipt)?;
     ensure!(payload.len() as u64 <= LIMIT, "Rolling receipt exceeds its size limit");
-    let mut out = super::super::create_file(&receipt_path(run, stem))?;
-    out.write_all(&payload)?;
-    out.sync_all()?;
-    File::open(run)?.sync_all()?;
+    crate::maintenance::state::publish(&receipt_path(run, stem), &payload, false)?;
     if receipt.eligible {
         let marker = marker(run, stem)?;
-        let parent = marker.parent().context("Missing rolling cache")?;
-        let mut file = tempfile::NamedTempFile::new_in(parent)?;
-        file.write_all(run.file_name().context("Missing rolling run name")?.as_encoded_bytes())?;
-        file.as_file().sync_all()?;
-        file.persist_noclobber(&marker)?;
-        File::open(parent)?.sync_all()?;
+        let name = run.file_name().context("Missing rolling run name")?.as_encoded_bytes();
+        crate::maintenance::state::publish(&marker, name, false)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn a_repeated_status_cannot_hide_an_unreported_rolling_change() -> Result<()> {
+    let digest = serde_json::json!({"mode":420,"sha256":"a".repeat(64)});
+    let receipt: Receipt = serde_json::from_value(serde_json::json!({
+        "repo":"/fixture","baseline":"a".repeat(40),"eligible":true,
+        "changes":{
+            "Cargo.lock":{"before":digest,"after":digest},
+            "nested/项目.lock":{"before":digest,"after":null}
+        }
+    }))?;
+    assert!(receipt.matches_status(" M Cargo.lock\0 D nested/项目.lock\0"));
+    for status in [
+        " M Cargo.lock\0 M Cargo.lock\0",
+        " M Cargo.lock\0 D nested/./项目.lock\0",
+        " M Cargo.lock\0 D nested/项目.lock",
+        " M Cargo.lock\0 M nested/项目.lock\0",
+        " M Cargo.lock\0 D ../nested/项目.lock\0",
+        " M Cargo.lock\0 D nested/项目.lock\0\0",
+    ] {
+        assert!(!receipt.matches_status(status));
     }
     Ok(())
 }

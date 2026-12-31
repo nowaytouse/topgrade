@@ -43,22 +43,7 @@ impl Studio {
             return;
         }
         let prepared = (|| -> anyhow::Result<_> {
-            let snapshot = self.backup.snapshot.as_ref().ok_or_else(|| {
-                anyhow::anyhow!("Load or capture and save a reviewed Mac backup first")
-            })?;
-            anyhow::ensure!(
-                snapshot.platform == "macos",
-                "A Mac backup is required before configuring this Mac"
-            );
-            let path = self
-                .backup
-                .path
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("Save the backup before configuration"))?;
-            anyhow::ensure!(
-                &studio_deployment::backup::load(path)? == snapshot,
-                "Saved backup changed; capture or load it again"
-            );
+            let snapshot = self.backup.local_snapshot()?;
             let entries = native::selected_brew(Some(snapshot), &self.backup.brew_selected)?;
             native::brewfile_with_policy(&entries, self.backup.brew_policy)?;
             Ok(entries)
@@ -401,12 +386,16 @@ impl Studio {
                     if primary(ui, tx("一键准备基础工具", "Prepare starter tools"), self.worker.is_none()).clicked() {
                         self.select_mac_starter_tools();
                     }
+                } else if cfg!(target_os="linux") {
+                    ui.label(tx("可在下方逐项检查 Rust、Cargo、uv 和 mise。","Review Rust, Cargo, uv and mise below."));
                 } else if primary(ui, tx("按用途选择 Windows 方案", "Choose a Windows recipe"), true).clicked() {
                     self.navigate_to(Page::Recipes);
                 }
             });
             ui.label(RichText::new(if cfg!(target_os = "macos") {
                 tx("加入常用开发工具，并选用补齐模式。保留已有选择，不会开始安装。", "Add common developer tools in missing-only mode. Existing choices stay selected; installation does not start.")
+            } else if cfg!(target_os="linux") {
+                tx("Linux 使用已安装的管理工具。Windows 方案仅供预览。","Linux uses existing tool managers. Windows plans are preview-only.")
             } else {
                 tx("选择日常、Rust、Python 或 Web 等用途，再加入待审方案。", "Choose everyday, Rust, Python or Web tools, then add them to your plan.")
             }).color(palette().muted));
@@ -446,8 +435,8 @@ impl Studio {
             ui.add_space(8.0);
             ui.strong(tx("3  核对后再配置", "3  Review before installing"));
             ui.label(tx(
-                if cfg!(target_os = "macos") { "在下方检查工具和安装方式，确认后再开始。需要 Homebrew；安装可能改变依赖。" } else { "Windows 系统方案在变更方案中审核；Rust、uv 等工具在各自面板核对条件并确认执行。" },
-                if cfg!(target_os = "macos") { "Review the tools and install policy below, then confirm. Homebrew is required; dependencies may change." } else { "Review Windows system plans on Change plan. For Rust, uv and other tools, review requirements and confirm in each tool panel." },
+                if cfg!(target_os="linux") { "请在每个工具面板核对要求并单独确认。"} else if cfg!(target_os = "macos") { "在下方检查工具和安装方式，确认后再开始。需要 Homebrew；安装可能改变依赖。" } else { "Windows 系统方案在变更方案中审核；Rust、uv 等工具在各自面板核对条件并确认执行。" },
+                if cfg!(target_os="linux") { "Review requirements and confirm each tool separately." } else if cfg!(target_os = "macos") { "Review the tools and install policy below, then confirm. Homebrew is required; dependencies may change." } else { "Review Windows system plans on Change plan. For Rust, uv and other tools, review requirements and confirm in each tool panel." },
             ));
             if cfg!(target_os = "macos")
                 && ui.small_button(tx("查看 Windows 方案预览", "Preview Windows recipes")).clicked()
@@ -539,7 +528,9 @@ impl Studio {
                 .id_salt("environment-rust-section")
                 .default_open(has_content || self.backup.rust.report.is_some())
                 .show(ui, |ui| {
-                    ui.label(RichText::new("macOS · Windows · rustup").color(palette().muted));
+                    ui.label(
+                        RichText::new("macOS · Windows · Linux · rustup").color(palette().muted),
+                    );
                     ui.add_space(8.0);
                     self.rust_toolchains_page(ui);
                 });
@@ -568,7 +559,7 @@ impl Studio {
                 .id_salt("environment-python-section")
                 .default_open(has_content || self.backup.python_tools.report.is_some())
                 .show(ui, |ui| {
-                    ui.label(RichText::new("macOS · Windows · uv").color(palette().muted));
+                    ui.label(RichText::new("macOS · Windows · Linux · uv").color(palette().muted));
                     ui.add_space(8.0);
                     self.python_tools_page(ui);
                 });
@@ -604,13 +595,13 @@ impl Studio {
         surface_frame().show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.heading(tx(
-                "从 Mac 清单恢复开发工具",
-                "Restore developer tools from a Mac inventory",
+                "从本机清单恢复开发工具",
+                "Restore developer tools from a local inventory",
             ));
             ui.label(
                 RichText::new(tx(
-                    "仅对已保存且审核过的 macOS 清单开放。",
-                    "Available only for a saved and reviewed macOS inventory.",
+                    "恢复 npm 和 VS Code 扩展需要当前平台已保存且审核过的完整来源。",
+                    "Restoring npm packages or VS Code extensions requires a complete source in a saved, reviewed inventory for this platform.",
                 ))
                 .size(12.0)
                 .color(palette().muted),

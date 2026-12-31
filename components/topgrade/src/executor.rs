@@ -22,6 +22,39 @@ pub enum Executor {
     Dry(DryCommand),
 }
 
+fn captured<E: std::fmt::Display>(result: std::result::Result<studio_core::process::Capture, E>) -> Result<Output> {
+    let result = result.map_err(|error| color_eyre::eyre::eyre!("Maintenance command failed: {error:#}"))?;
+    if result.cancelled {
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "Update interrupted").into());
+    }
+    color_eyre::eyre::ensure!(!result.timed_out, "Maintenance probe timed out");
+    Ok(Output {
+        status: result
+            .status
+            .ok_or_else(|| color_eyre::eyre::eyre!("Missing maintenance probe status"))?,
+        stdout: result.stdout,
+        stderr: result.stderr,
+    })
+}
+
+/// Shared with private Studio commands whose environment and optional
+/// file input have already been prepared by a platform adapter.
+pub(crate) fn probe(
+    command: &mut Command,
+    timeout: std::time::Duration,
+    limit: u64,
+    input: Option<std::fs::File>,
+    is_cancelled: impl Fn() -> bool,
+) -> Result<Output> {
+    captured(studio_core::process::run_bounded(
+        command,
+        timeout,
+        limit,
+        input,
+        is_cancelled,
+    ))
+}
+
 impl Executor {
     /// Convert this executor to always run, even in dry-run mode.
     ///
@@ -218,7 +251,7 @@ impl Executor {
         self.log_command();
         let result = match self {
             Executor::Wet(c) | Executor::Damp(c) => {
-                debug!("Running {:?}", c);
+                debug!("Running {}", crate::command::format_program_and_args(c));
                 // We should use `spawn()` here rather than `spawn_checked()` since
                 // their semantics and behaviors are different.
                 #[expect(clippy::disallowed_methods)]
@@ -228,6 +261,45 @@ impl Executor {
         };
 
         Ok(result)
+    }
+
+    /// Non-interactive probes only. Keep raw bytes and the child's exit status.
+    pub(crate) fn bounded_output(&mut self, timeout: std::time::Duration) -> Result<ExecutorOutput> {
+        self.limited_output(timeout, studio_core::process::OUTPUT_LIMIT as u64, None)
+    }
+
+    /// Redirect stdin only from an inspected file, without re-opening a path.
+    pub(crate) fn limited_output(
+        &mut self,
+        timeout: std::time::Duration,
+        limit: u64,
+        input: Option<std::fs::File>,
+    ) -> Result<ExecutorOutput> {
+        self.observe(|command| probe(command, timeout, limit, input, crate::ctrlc::interrupted))
+    }
+
+    /// Mirror both streams on the first run and retain a diagnostic tail.
+    pub(crate) fn streamed_output(
+        &mut self,
+        stdout: impl std::io::Write + Send + 'static,
+        stderr: impl std::io::Write + Send + 'static,
+    ) -> Result<ExecutorOutput> {
+        self.observe(|command| {
+            captured(studio_core::process::run_streamed(
+                command,
+                crate::ctrlc::interrupted,
+                stdout,
+                stderr,
+            ))
+        })
+    }
+
+    fn observe(&mut self, run: impl FnOnce(&mut Command) -> Result<Output>) -> Result<ExecutorOutput> {
+        self.log_command();
+        match self {
+            Self::Wet(command) | Self::Damp(command) => run(command).map(ExecutorOutput::Wet),
+            Self::Dry(_) => Ok(ExecutorOutput::Dry),
+        }
     }
 
     /// See `std::process::Command::output`
@@ -396,8 +468,8 @@ fn log_command<
         "{}",
         t!(
             prefix,
-            program_name = exec.to_string_lossy(),
-            arguments = shell_words::join(args.into_iter().map(|s| s.as_ref().to_string_lossy()))
+            program_name = studio_core::diagnostics::text(&exec.to_string_lossy()),
+            arguments = crate::command::display_arguments(args)
         )
     );
 
@@ -408,8 +480,8 @@ fn log_command<
             t!(
                 "with env: {env}",
                 env = env_iter
-                    .filter_map(|(key, val)| val.map(|val| (key, val))) // Remove None values
-                    .map(|(key, val)| format!("{:?}={:?}", key, val))
+                    // Report which overrides apply, never their values.
+                    .filter_map(|(key, value)| value.map(|_| format!("{key:?}")))
                     .join(" ")
             )
         )

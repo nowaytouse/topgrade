@@ -176,7 +176,7 @@ pub(super) fn run(check: bool) -> Result<Value> {
     ensure!(exists(&root)? && root.is_dir(), "Krita resource folder not found");
     let rc = env_path("LOCALAPPDATA")?.join("kritarc");
     if exists(&rc)? {
-        let text = fs::read_to_string(rc)?;
+        let text = String::from_utf8(crate::input::read_regular(&rc, 16 << 20)?)?;
         if let Some(dir) = text
             .lines()
             .find_map(|line| line.strip_prefix("ResourceDirectory="))
@@ -197,10 +197,12 @@ pub(super) fn run(check: bool) -> Result<Value> {
         "Interrupted Krita update; inspect pending-update before proceeding"
     );
     let record = state.join(RECORD);
-    let old = exists(&record)?.then(|| fs::read(&record)).transpose()?;
+    let old = exists(&record)?
+        .then(|| crate::input::read_regular(&record, 64 << 20))
+        .transpose()?;
     let original: Receipt = old
         .as_deref()
-        .map(serde_json::from_slice)
+        .map(crate::strict_json::decode)
         .transpose()?
         .unwrap_or_default();
     let work = if check {
@@ -231,7 +233,7 @@ pub(super) fn run(check: bool) -> Result<Value> {
         super::write_report(&path, &serde_json::to_value(&next)?)?;
         plan.changes
             .push(Change::new(record.clone(), path, old.as_deref().map(digest))?);
-        transaction::apply(
+        let outcome = transaction::apply(
             &state,
             &plan.changes,
             || {
@@ -242,7 +244,7 @@ pub(super) fn run(check: bool) -> Result<Value> {
             },
             || {
                 ensure!(
-                    serde_json::from_slice::<Receipt>(&fs::read(&record)?)? == next,
+                    crate::strict_json::decode::<Receipt>(&crate::input::read_regular(&record, 64 << 20)?)? == next,
                     "Krita receipt mismatch"
                 );
                 if pending {
@@ -250,7 +252,16 @@ pub(super) fn run(check: bool) -> Result<Value> {
                 }
                 Ok(())
             },
-        )?;
+        );
+        if let Err(error) = outcome {
+            if state.join(PENDING).symlink_metadata().is_ok()
+                || plan.changes.iter().any(|change| change.check().is_err())
+            {
+                let path = work.keep();
+                return Err(error.wrap_err(format!("Krita stage retained for review in {}", path.display())));
+            }
+            return Err(error);
+        }
         if pending {
             status = "Updated";
         }

@@ -6,7 +6,7 @@ use crate::{
 use anyhow::{Context, Result, ensure};
 use std::{
     borrow::Cow,
-    fs::{self, File, OpenOptions},
+    fs::{self, File},
     io,
     path::{Path, PathBuf},
     sync::{Arc, atomic::AtomicBool},
@@ -14,6 +14,71 @@ use std::{
 };
 use studio_core::{Hive, Plan, RegistryChange, Target};
 use winreg::{RegKey, RegValue, enums::*};
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetSystemWindowsDirectoryW(buffer: *mut u16, size: u32) -> u32;
+}
+
+pub fn windows_directory() -> Result<PathBuf> {
+    use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+    let mut buffer = [0u16; 32768];
+    // SAFETY: The buffer is writable and the limit is in UTF-16 units.
+    let len = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) };
+    ensure!(
+        len > 0 && (len as usize) < buffer.len(),
+        "GetSystemWindowsDirectoryW failed: {}",
+        std::io::Error::last_os_error()
+    );
+    let path = PathBuf::from(OsString::from_wide(&buffer[..len as usize]));
+    ensure!(
+        path.is_absolute(),
+        "System Windows directory is not absolute"
+    );
+    Ok(path)
+}
+
+/// Only bundled system utilities. App execution aliases and developer
+/// tools have their own discovery policies.
+pub fn system_tool(name: &str) -> Result<PathBuf> {
+    ensure!(
+        name.ends_with(".exe") && name.split('/').all(studio_core::input::portable_component),
+        "Invalid System32 tool name"
+    );
+    let mut path = windows_directory()?.join("System32");
+    for part in name.split('/') {
+        studio_core::input::check_directory(&path)?;
+        path.push(part);
+    }
+    let meta = path
+        .symlink_metadata()
+        .with_context(|| format!("Native System32 {name} is unavailable"))?;
+    ensure!(
+        meta.is_file() && !studio_core::input::is_link(&meta),
+        "Expected a regular System32 executable"
+    );
+    Ok(path)
+}
+
+#[test]
+fn system_commands_resolve_without_search_or_traversal() -> Result<()> {
+    let directory = windows_directory()?.join("System32");
+    for command in ["cmd.exe", "taskkill.exe"] {
+        assert_eq!(system_tool(command)?, directory.join(command));
+    }
+    for bad in [
+        "../cmd.exe",
+        "/cmd.exe",
+        "C:/cmd.exe",
+        "child//cmd.exe",
+        r"folder\cmd.exe",
+        "cmd.exe:extra.exe",
+        "LPT1.exe",
+    ] {
+        assert!(system_tool(bad).is_err());
+    }
+    Ok(())
+}
 
 fn detected_target() -> Result<(Target, String)> {
     let key = RegKey::predef(HKEY_LOCAL_MACHINE)
@@ -183,22 +248,8 @@ fn ensure_directory(path: &Path) -> Result<()> {
 }
 pub(super) fn mutation_lock(directory: &Path) -> Result<File> {
     ensure_directory(directory)?;
-    let path = directory.join("mutation.lock");
-    if path.try_exists()? {
-        ensure!(
-            !fs::symlink_metadata(&path)?.file_type().is_symlink(),
-            "Mutation lock cannot be a symbolic link"
-        );
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(path)?;
-    file.try_lock()
-        .context("Another Topgrade apply or restore is running; mutation is serialized")?;
-    Ok(file)
+    studio_core::locking::lock_empty(&directory.join("mutation.lock"))
+        .context("Cannot acquire the shared Topgrade apply and restore lock")
 }
 fn unique_id() -> Result<String> {
     let mut random = [0u8; 16];

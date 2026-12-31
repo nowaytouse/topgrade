@@ -13,7 +13,6 @@ use color_eyre::eyre::{Context, Result};
 use etcetera::base_strategy::BaseStrategy;
 use rust_i18n::t;
 use semver::Version;
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use std::sync::LazyLock;
@@ -35,24 +34,24 @@ pub(crate) fn run(dry_run: bool) -> Result<()> {
 fn run_in(directory: &Path, dry_run: bool) -> Result<()> {
     let keep_file = directory.join("topgrade_keep");
 
-    // This is the first run of Topgrade, or the first run of Topgrade v17 (which added the current
-    //  breaking changes functionality)
-    if !keep_file.try_exists()? {
-        // If this is the first run of Topgrade, there's no need to notify the user about any changes
-        // If this is the first run of Topgrade v17, there are no breaking changes. We will
-        //  assume every user runs Topgrade v17 before running Topgrade v18, causing a 17.x.x
-        //  version to be written to the keep file, causing v18 to trigger the breaking changes notification.
-        if !dry_run {
-            write_keep_file(directory, &keep_file)?;
+    // The marker can authorize an unattended major upgrade. Reject links,
+    // special files and oversized state before invoking any hook.
+    let previous = match studio_core::input::read_regular(&keep_file, 1024) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            if !dry_run {
+                write_keep_file(directory, &keep_file, None)?;
+            }
+            return Ok(());
         }
-        return Ok(());
-    }
+        Err(error) => return Err(error).wrap_err("Read Topgrade version marker"),
+    };
 
     // If the major version is higher than the major part of the last run version
     //  (this does only show v3 release notes if upgrading from v1 to v3 (skipping v2), but
     //  that isn't going to happen a lot anyway, and this is a lot simpler.)
     if VERSION.major
-        > fs::read_to_string(&keep_file)?
+        > std::str::from_utf8(&previous)?
             .parse::<Version>()
             .wrap_err_with(|| format!("Invalid version in Topgrade keep file at {}", keep_file.display()))?
             .major
@@ -77,7 +76,7 @@ fn run_in(directory: &Path, dry_run: bool) -> Result<()> {
         if prompt_yesno(&t!("Continue?"))
             .wrap_err("Review and acknowledge this major upgrade in an interactive terminal")?
         {
-            write_keep_file(directory, &keep_file)?;
+            write_keep_file(directory, &keep_file, Some(&previous))?;
         } else {
             exit(1);
         }
@@ -90,14 +89,10 @@ fn release_notes_link(version: &str) -> String {
     format!("https://github.com/topgrade-rs/topgrade/releases/tag/v{version}")
 }
 
-fn write_keep_file(directory: &Path, path: &Path) -> Result<()> {
+fn write_keep_file(directory: &Path, path: &Path, previous: Option<&[u8]>) -> Result<()> {
+    use studio_core::output::{Policy, publish};
     fs::create_dir_all(directory)?;
-    let mut stage = tempfile::NamedTempFile::new_in(directory)?;
-    stage.write_all(VERSION_STR.as_bytes())?;
-    stage.as_file().sync_all()?;
-    stage.persist(path)?;
-    #[cfg(unix)]
-    fs::File::open(directory)?.sync_all()?;
+    publish(path, VERSION_STR.as_bytes(), Policy::Reviewed(previous), |_| Ok(()))?;
     Ok(())
 }
 
@@ -119,6 +114,33 @@ pub(crate) fn should_skip() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unsafe_or_changed_markers_cannot_acknowledge_an_upgrade() -> Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path();
+        let marker = root.join("topgrade_keep");
+        fs::write(&marker, b"before")?;
+        assert!(write_keep_file(root, &marker, None).is_err());
+        assert!(write_keep_file(root, &marker, Some(b"stale!")).is_err());
+        assert_eq!(fs::read(&marker)?, b"before");
+        write_keep_file(root, &marker, Some(b"before"))?;
+        assert_eq!(fs::read(&marker)?, VERSION_STR.as_bytes());
+        fs::write(&marker, format!("{VERSION_STR}+{}", "a".repeat(1024)))?;
+        assert!(run_in(root, true).is_err());
+        #[cfg(unix)]
+        {
+            fs::remove_file(&marker)?;
+            let target = root.join("separate");
+            std::os::unix::fs::symlink(&target, &marker)?;
+            assert!(run_in(root, false).is_err());
+            fs::write(&target, VERSION_STR)?;
+            assert!(run_in(root, true).is_err());
+            assert!(marker.is_symlink());
+            assert_eq!(fs::read(&target)?, VERSION_STR.as_bytes());
+        }
+        Ok(())
+    }
 
     #[test]
     fn preview_never_creates_or_acknowledges_major_version_state() -> Result<()> {

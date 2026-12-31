@@ -1,20 +1,48 @@
 //! Native managed-profile operations that keep terminal authorization semantics.
 use super::{gradle, headsync, npm_guard, preview, rolling, skills_profile, sqlite, xcode};
-use crate::{command::CommandExt, execution_context::RunType};
+use crate::{command::CommandExt, execution_context::RunType, maintenance::tool_updates::ToolUpdate};
 use color_eyre::eyre::{Result, WrapErr, bail, ensure};
 use serde::Deserialize;
-use std::{collections::BTreeSet, io::Write, path::Path, thread, time::Duration};
+use std::{collections::BTreeSet, io::Write, path::Path, time::Duration};
 
 const MAS: &str = "/opt/homebrew/bin/mas";
-pub(super) fn run(id: &str, mode: RunType) -> Result<()> {
+// Krita's Mac App Store listing, linked from https://krita.org/en/download/.
+const KRITA_ADAM_ID: u64 = 1_594_607_976;
+
+pub(crate) fn run_verified_mas(mode: RunType, krita_updates: bool) -> Result<()> {
+    mas_verified(Path::new(MAS), mode, krita_updates)
+}
+
+pub(super) fn run(id: &str, mode: RunType, skipped: &[ToolUpdate]) -> Result<()> {
+    // The nested Homebrew update must finish recovery and other formulae even
+    // when LLVM HEAD is excluded. The dry path does not inspect installed kegs.
+    if id == "brew_headsync" {
+        if mode.dry() {
+            println!("Dry running: {id}");
+            if ToolUpdate::LlvmHead.skipped(skipped) {
+                println!("Would skip llvm_head (configured in skip_tool_updates)");
+            }
+            return Ok(());
+        }
+        return headsync::run(headsync::Mode::Upgrade, skipped);
+    }
+    if id == "gradle_nightly" {
+        return ToolUpdate::GradleNightly
+            .run_if_enabled(skipped, || {
+                if mode.dry() {
+                    println!("Dry running: {id}");
+                    Ok(())
+                } else {
+                    gradle::run()
+                }
+            })
+            .map(|_| ());
+    }
     let action: fn() -> Result<()> = match id {
         "betterdisplay_preview" => preview::betterdisplay,
-        "brew_headsync" => || headsync::run(headsync::Mode::Upgrade),
-        "verified_cleanup" => || headsync::run(headsync::Mode::Cleanup),
-        "brew_headsync_recover" => || headsync::run(headsync::Mode::Recover),
-        "gradle_nightly" => gradle::run,
+        "verified_cleanup" => || headsync::run(headsync::Mode::Cleanup, &[]),
+        "brew_headsync_recover" => || headsync::run(headsync::Mode::Recover, &[]),
         "krita_next" => preview::krita_next,
-        "mas_verified" => || mas_verified(Path::new(MAS), RunType::Wet),
         "npm_bundled_security" => npm_guard::run,
         "rolling_projects" => || rolling::run(false),
         "skills_unattended" => skills_profile::update,
@@ -53,8 +81,8 @@ fn mas_rows(stdout: &str, allowed: Option<&BTreeSet<u64>>) -> Result<Vec<MasRow>
         .lines()
         .enumerate()
         .map(|(index, line)| {
-            let row: MasRow =
-                serde_json::from_str(line).wrap_err_with(|| format!("Invalid MAS candidate on line {}", index + 1))?;
+            let row: MasRow = crate::strict_json::decode(line.as_bytes())
+                .wrap_err_with(|| format!("Invalid MAS candidate on line {}", index + 1))?;
             ensure!(
                 row.adam_id > 0 && seen.insert(row.adam_id),
                 "Invalid or duplicate MAS candidate ID"
@@ -184,13 +212,16 @@ fn mas_query_at(
         );
         let delay = delays[attempt];
         println!("MAS: App Store inventory has not caught up; checking again in {delay}s");
-        thread::sleep(Duration::from_secs(delay));
+        crate::ctrlc::backoff(Duration::from_secs(delay));
     }
     bail!("MAS verification did not complete")
 }
 
 // The standalone step also supports older mas versions without JSON queries.
-pub(crate) fn run_mas(executable: &Path, mode: RunType) -> Result<()> {
+pub(crate) fn run_mas(executable: &Path, mode: RunType, krita_updates: bool) -> Result<()> {
+    if mode.dry() && !krita_updates {
+        return mas_verified(executable, mode, false);
+    }
     if !mode.dry() {
         let crate::executor::Executor::Wet(mut command) = RunType::Wet.execute(executable) else {
             unreachable!()
@@ -202,7 +233,14 @@ pub(crate) fn run_mas(executable: &Path, mode: RunType) -> Result<()> {
             "Unable to determine mas capabilities"
         );
         if usage.contains("--accurate") && usage.contains("--inaccurate") && usage.contains("--json") {
-            return mas_verified(executable, mode);
+            return mas_verified(executable, mode, krita_updates);
+        }
+        if !krita_updates {
+            return Err(crate::error::PartialStep(format!(
+                "MAS: {}. Update mas to support accurate JSON queries. No upgrade attempted.",
+                crate::krita_policy::FROZEN
+            ))
+            .into());
         }
         println!("MAS: legacy client without accurate JSON queries, using native upgrade");
     }
@@ -236,7 +274,7 @@ fn mas_installed(executable: &Path, rows: &[MasRow]) -> Result<std::collections:
     );
     let mut versions = std::collections::BTreeMap::new();
     for line in std::str::from_utf8(&output.out)?.lines() {
-        let app: Installed = serde_json::from_str(line)?;
+        let app: Installed = crate::strict_json::decode(line.as_bytes())?;
         ensure!(
             ids.contains(&app.id) && !app.version.trim().is_empty() && versions.insert(app.id, app.version).is_none(),
             "Unexpected or duplicate MAS installation record"
@@ -307,13 +345,28 @@ fn mas_disconnected_result(executable: &Path, rows: &[MasRow], after_upgrade: bo
     )).into())
 }
 
-fn mas_verified(executable: &Path, mode: RunType) -> Result<()> {
-    let rows = mas_query_at(executable, "--inaccurate", None, false, MAS_TIMEOUT).wrap_err(
+fn mas_verified(executable: &Path, mode: RunType, krita_updates: bool) -> Result<()> {
+    if mode.dry() {
+        println!("Dry running: mas_verified");
+        if !krita_updates {
+            println!("MAS: {}", crate::krita_policy::FROZEN);
+        }
+        return Ok(());
+    }
+    let mut rows = mas_query_at(executable, "--inaccurate", None, false, MAS_TIMEOUT).wrap_err(
         crate::error::NoAutomaticRetry("MAS inventory unavailable, no upgrade attempted".into()),
     )?;
     if rows.is_empty() {
         println!("MAS: current (inaccurate catalog found no candidates)");
         return Ok(());
+    }
+    // Filter before the first accurate query, including its failure/readback path.
+    if !krita_updates && rows.iter().any(|row| row.adam_id == KRITA_ADAM_ID) {
+        println!("MAS: {}", crate::krita_policy::FROZEN);
+        rows.retain(|row| row.adam_id != KRITA_ADAM_ID);
+        if rows.is_empty() {
+            return Ok(());
+        }
     }
     let candidates: Vec<_> = rows.iter().map(|row| row.adam_id).collect();
     // Accurate lookup can initiate a download and show an authorization dialog.
@@ -368,6 +421,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn mas_freeze_precedes_accurate_lookup_and_never_upgrades_an_empty_selection() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("mas");
+        let calls = dir.path().join("calls");
+        fs::write(
+            &script,
+            r#"#!/bin/sh
+cd "$(dirname "$0")" || exit 1
+echo "$*" >> calls
+case "$*" in
+  "outdated --help") echo "mas outdated --accurate --inaccurate --json" ;;
+  "outdated --inaccurate --json") cat catalog ;;
+  "outdated --accurate --json 42"|"outdated --accurate --json 1594607976") cat selected ;;
+  "upgrade --accurate 42"|"upgrade --accurate 1594607976") : > selected ;;
+  *) exit 42 ;;
+esac
+"#,
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let krita = r#"{"adamID":1594607976,"name":"Localized","version":"1","newVersion":"2"}"#;
+        let neighbor = r#"{"adamID":42,"name":"Krita Companion","version":"1","newVersion":"2"}"#;
+        let catalog = dir.path().join("catalog");
+        let selected = dir.path().join("selected");
+        let fast = "outdated --inaccurate --json\n";
+        fs::write(&catalog, format!("{krita}\n{neighbor}"))?;
+        fs::write(&selected, neighbor)?;
+        run_mas(&script, RunType::Wet, false)?;
+        let check = "outdated --accurate --json 42\n";
+        assert_eq!(
+            fs::read_to_string(&calls)?,
+            format!("outdated --help\n{fast}{check}upgrade --accurate 42\n{check}")
+        );
+
+        // Reject a client returning the protected ID for a different selection.
+        fs::write(&calls, "")?;
+        fs::write(&selected, krita)?;
+        assert!(mas_verified(&script, RunType::Wet, false).is_err());
+        assert_eq!(fs::read_to_string(&calls)?, format!("{fast}{check}"));
+
+        fs::write(&catalog, krita)?;
+        fs::write(&calls, "")?;
+        mas_verified(&script, RunType::Wet, false)?;
+        assert_eq!(fs::read_to_string(&calls)?, fast);
+        fs::write(&calls, "")?;
+        mas_verified(&script, RunType::Wet, true)?;
+        let check = "outdated --accurate --json 1594607976\n";
+        assert_eq!(
+            fs::read_to_string(&calls)?,
+            format!("{fast}{check}upgrade --accurate 1594607976\n{check}")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_mas_never_falls_back_to_a_bulk_upgrade_while_frozen() -> Result<()> {
+        use std::{fs, os::unix::fs::PermissionsExt};
+        let dir = tempfile::tempdir()?;
+        let script = dir.path().join("mas");
+        let calls = dir.path().join("calls");
+        fs::write(
+            &script,
+            "#!/bin/sh\ncd \"$(dirname \"$0\")\" || exit 1\necho \"$@\" >> calls\necho 'mas outdated'\n",
+        )?;
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o700))?;
+        let error = run_mas(&script, RunType::Wet, false).unwrap_err();
+        assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
+        assert_eq!(fs::read_to_string(&calls)?, "outdated --help\n");
+        run_mas(&script, RunType::Wet, true)?;
+        assert_eq!(
+            fs::read_to_string(&calls)?,
+            "outdated --help\noutdated --help\nupgrade\n"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn disconnected_mas_does_not_upgrade_and_recovers_on_the_next_run() -> Result<()> {
         use std::{fs, os::unix::fs::PermissionsExt};
         let dir = tempfile::tempdir()?;
@@ -403,16 +533,16 @@ esac
             dir.path().join("candidates"),
             r#"{"adamID":42,"name":"Example","version":"1","newVersion":"2"}"#,
         )?;
-        run_mas(&script, RunType::Dry)?;
+        run_mas(&script, RunType::Dry, false)?;
         assert!(!calls.exists());
-        let error = run_mas(&script, RunType::Wet).unwrap_err();
+        let error = run_mas(&script, RunType::Wet, false).unwrap_err();
         assert!(error.downcast_ref::<crate::error::PartialStep>().is_some(), "{error:#}");
         let probe = "outdated --help\noutdated --inaccurate --json\noutdated --accurate --json 42\n";
         assert_eq!(fs::read_to_string(&calls)?, format!("{probe}list --json 42\n"));
         assert!(error.to_string().contains("0/1"));
         // A successful exit cannot turn a failed check's partial stdout into an upgrade.
         fs::write(&disconnected, "0")?;
-        let error = mas_verified(&script, RunType::Wet).unwrap_err();
+        let error = mas_verified(&script, RunType::Wet, false).unwrap_err();
         assert!(error.downcast_ref::<crate::error::PartialStep>().is_some());
         assert_eq!(
             fs::read_to_string(&calls)?,
@@ -422,8 +552,8 @@ esac
         );
         fs::write(&calls, "")?;
         fs::remove_file(disconnected)?;
-        run_mas(&script, RunType::Wet)?;
-        mas_verified(&script, RunType::Wet)?;
+        run_mas(&script, RunType::Wet, false)?;
+        mas_verified(&script, RunType::Wet, false)?;
         assert_eq!(
             fs::read_to_string(&calls)?,
             format!("{probe}upgrade --accurate 42\noutdated --accurate --json 42\noutdated --inaccurate --json\n")
@@ -466,7 +596,7 @@ esac
         let status = dir.path().join("status");
         fs::write(&status, "0")?;
         fs::write(&installed, &both)?;
-        mas_verified(&script, RunType::Wet)?;
+        mas_verified(&script, RunType::Wet, false)?;
         assert_eq!(
             fs::read_to_string(dir.path().join("calls"))?,
             "outdated --inaccurate --json\noutdated --accurate --json 42 43\nupgrade --accurate 42 43\noutdated --accurate --json 42 43\nlist --json 42 43\n"

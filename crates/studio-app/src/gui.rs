@@ -974,7 +974,7 @@ impl Studio {
         F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult> + Send + 'static,
     {
         self.updates.invalidate_check();
-        self.start_worker(label, with_macos_mutation_lock(operation));
+        self.start_worker(label, with_maintenance_lock(operation));
     }
 
     fn start_network_mutating_worker<F>(&mut self, label: &'static str, operation: F)
@@ -982,7 +982,7 @@ impl Studio {
         F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult> + Send + 'static,
     {
         self.updates.invalidate_check();
-        self.start_network_worker(label, with_macos_mutation_lock(operation));
+        self.start_network_worker(label, with_maintenance_lock(operation));
     }
 
     fn start_worker<F>(&mut self, label: &'static str, operation: F)
@@ -1255,9 +1255,7 @@ impl Studio {
                             }
                             if self.navigation_groups[index] {
                                 for &page in pages {
-                                    if page == Page::Updates
-                                        && !cfg!(any(target_os = "macos", windows))
-                                    {
+                                    if page == Page::Updates && !updates::AVAILABLE {
                                         continue;
                                     }
                                     if navigation_button(
@@ -1378,12 +1376,11 @@ impl Studio {
                         },
                         if matches!(
                             self.page,
-                            Page::Backup
-                                | Page::Environment
-                                | Page::Network
-                                | Page::Updates
-                                | Page::Status
+                            Page::Backup | Page::Environment | Page::Network | Page::Status
                         ) && cfg!(any(target_os = "macos", windows))
+                            || (self.page == Page::Updates && updates::AVAILABLE)
+                            || matches!(self.page, Page::Environment | Page::Backup)
+                                && studio_deployment::environment::NATIVE_RUNTIMES
                         {
                             tx("本机开发环境", "Local developer environment")
                         } else if self.host.can_apply {
@@ -2810,22 +2807,23 @@ impl Drop for Studio {
     }
 }
 
-fn with_macos_mutation_lock<F>(
+fn with_maintenance_lock<F>(
     operation: F,
 ) -> impl FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult>
 where
     F: FnOnce(Arc<AtomicBool>) -> anyhow::Result<WorkerResult>,
 {
     move |cancel| {
-        let _lock = if cfg!(target_os = "macos") {
-            anyhow::ensure!(
-                !cancel.load(Ordering::Acquire),
-                "Operation cancelled before acquiring the macOS maintenance lock"
-            );
-            Some(maintenance::acquire_mutation_lock()?)
-        } else {
-            None
-        };
+        anyhow::ensure!(
+            !cancel.load(Ordering::Acquire),
+            "Operation cancelled before acquiring the maintenance lock"
+        );
+        #[cfg(any(windows, target_os = "macos", target_os = "linux"))]
+        let _lock = maintenance::acquire_mutation_lock()?;
+        anyhow::ensure!(
+            !cancel.load(Ordering::Acquire),
+            "Operation cancelled before starting maintenance"
+        );
         operation(cancel)
     }
 }

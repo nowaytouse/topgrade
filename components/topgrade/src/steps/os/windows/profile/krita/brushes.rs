@@ -28,7 +28,7 @@ pub(super) fn check_collisions(root: &Path, added: &BTreeSet<(String, String)>) 
         }
     }
     for path in paths(root)? {
-        let zip = zip::ZipArchive::new(fs::File::open(path)?)?;
+        let zip = crate::maintenance::archive::open(crate::input::open_regular(&path)?, 50_000)?;
         for file in zip.file_names_raw() {
             ensure!(
                 !alias(std::str::from_utf8(file)?).is_some_and(|key| added.contains(&key)),

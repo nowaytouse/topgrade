@@ -1,26 +1,22 @@
 //! Select an installed, versioned Xcode beta in the terminal.
 
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, IsTerminal, Read, Seek};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io::{self, IsTerminal};
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-use color_eyre::eyre::{Context, OptionExt, Result, bail, ensure, eyre};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
+use color_eyre::eyre::{Context, OptionExt, Result, ensure, eyre};
 use regex::Regex;
 use serde::Deserialize;
 
-use super::{command, tool_command, wait_until};
+use super::{command, plist_output as plist, tool_command};
 use crate::command::CommandExt as _;
 
 const XCODE_SELECT: &str = "/usr/bin/xcode-select";
 const XCODEBUILD: &str = "/usr/bin/xcodebuild";
-const PLUTIL: &str = "/usr/bin/plutil";
 const SUDO: &str = "/usr/bin/sudo";
-const PLIST_LIMIT: u64 = 4 * 1024 * 1024;
 const VERSION_OUTPUT_LIMIT: u64 = 64 * 1024;
 
 #[derive(Debug)]
@@ -36,8 +32,7 @@ fn candidate(applications: &Path) -> Result<Option<Candidate>> {
         Regex::new(r"(?i)\AXcode-([0-9]+(?:\.[0-9]+)*)-Beta([0-9]+)(?:-([0-9A-Za-z]+))?\.app\z")
             .expect("valid Xcode bundle name pattern")
     });
-    let mut best: Option<Candidate> = None;
-    let mut ambiguous = false;
+    let mut best = crate::revision::Latest::default();
     for entry in fs::read_dir(applications)? {
         let entry = entry?;
         let name = entry.file_name();
@@ -65,44 +60,21 @@ fn candidate(applications: &Path) -> Result<Option<Candidate>> {
                 .collect::<std::result::Result<Vec<u64>, _>>()?,
             parts[2].parse()?,
         );
-        match best.as_ref().map(|best| key.cmp(&best.key)) {
-            Some(std::cmp::Ordering::Less) => {}
-            Some(std::cmp::Ordering::Equal) => ambiguous = true,
-            None | Some(std::cmp::Ordering::Greater) => {
-                ambiguous = false;
-                best = Some(Candidate {
-                    name: name.to_owned(),
-                    developer,
-                    key,
-                    build: parts.get(3).map(|build| build.as_str().to_owned()),
-                });
-            }
-        }
+        best.consider(
+            key.clone(),
+            Candidate {
+                name: name.to_owned(),
+                developer,
+                key,
+                build: parts.get(3).map(|build| build.as_str().to_owned()),
+            },
+            |_, _| false,
+        );
     }
-    ensure!(
-        !ambiguous,
-        "Multiple Xcode bundles claim the highest version and beta number"
-    );
-    Ok(best)
-}
-
-fn plist(path: &Path, args: &[&str]) -> Result<String> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)?;
-    let metadata = file.metadata()?;
-    ensure!(
-        metadata.is_file() && metadata.len() <= PLIST_LIMIT && path.canonicalize()? == path,
-        "Unsafe Xcode property list: {}",
-        path.display()
-    );
-    Ok(tool_command(Path::new(PLUTIL))?
-        .args(args)
-        .args(["--", "-"])
-        .stdin(Stdio::from(file))
-        .output_checked_utf8()?
-        .stdout)
+    Ok(best
+        .finish()
+        .wrap_err("Multiple Xcode bundles claim the highest version and beta number")?
+        .map(|(_, candidate)| candidate))
 }
 
 fn inspect_bundle(target: &Candidate) -> Result<String> {
@@ -128,10 +100,9 @@ fn inspect_bundle(target: &Candidate) -> Result<String> {
     }
     let version = contents.join("version.plist");
     let metadata = if super::exists(&version)? {
-        Some(serde_json::from_str::<Version>(&plist(
-            &version,
-            &["-convert", "json", "-o", "-"],
-        )?)?)
+        Some(crate::strict_json::decode::<Version>(
+            plist(&version, &["-convert", "json", "-o", "-"])?.as_bytes(),
+        )?)
     } else {
         None
     };
@@ -164,7 +135,17 @@ fn inspect_bundle(target: &Candidate) -> Result<String> {
 }
 
 fn active() -> Result<PathBuf> {
-    let output = tool_command(Path::new(XCODE_SELECT))?.arg("-p").output_checked_utf8()?;
+    let output = super::readback(
+        tool_command(Path::new(XCODE_SELECT))?.arg("-p"),
+        Duration::from_secs(15),
+        VERSION_OUTPUT_LIMIT,
+        None,
+    )?;
+    ensure!(
+        output.status.success(),
+        "Could not read the active Xcode directory ({})",
+        output.status
+    );
     let path = Path::new(output.stdout.trim());
     ensure!(
         path.is_absolute() && path.is_dir(),
@@ -173,40 +154,24 @@ fn active() -> Result<PathBuf> {
     Ok(path.canonicalize()?)
 }
 
-fn read_output(mut file: File) -> Result<String> {
-    file.rewind()?;
-    let mut output = String::new();
-    file.take(VERSION_OUTPUT_LIMIT + 1).read_to_string(&mut output)?;
-    ensure!(
-        output.len() as u64 <= VERSION_OUTPUT_LIMIT,
-        "Xcode version output exceeds its limit"
-    );
-    Ok(output)
-}
-
 fn version(developer: Option<&Path>, expected: &str) -> Result<String> {
-    let stdout = tempfile::tempfile()?;
-    let stderr = tempfile::tempfile()?;
     let mut command = tool_command(Path::new(XCODEBUILD))?;
     if let Some(path) = developer {
         command.env("DEVELOPER_DIR", path);
     }
-    let mut child = command
-        .arg("-version")
-        .stdout(Stdio::from(stdout.try_clone()?))
-        .stderr(Stdio::from(stderr.try_clone()?))
-        .spawn_checked()?;
-    let Some(status) = wait_until(&mut child, Instant::now() + Duration::from_secs(60))? else {
-        let _ = child.kill();
-        child.wait().wrap_err("Could not reap timed-out xcodebuild")?;
-        bail!("Xcode version check timed out");
-    };
+    let probe = super::readback(
+        command.arg("-version"),
+        Duration::from_secs(60),
+        VERSION_OUTPUT_LIMIT,
+        None,
+    )?;
     ensure!(
-        status.success(),
-        "xcodebuild -version failed ({status}): {}",
-        read_output(stderr)?.trim()
+        probe.status.success(),
+        "xcodebuild -version failed ({}): {}",
+        probe.status,
+        studio_core::diagnostics::text(probe.stderr.trim())
     );
-    let output = read_output(stdout)?;
+    let output = probe.stdout;
     let build = format!("Build version {expected}");
     ensure!(
         output.lines().any(|line| line == build),
@@ -291,7 +256,7 @@ fn select(
 
 pub(super) fn run() -> Result<()> {
     let Some(target) = candidate(Path::new("/Applications"))? else {
-        println!("Xcode Auto Select: SKIPPED — 未发现已安装的版本化 Beta");
+        println!("Xcode Auto Select: SKIPPED — no versioned Xcode Beta installation found");
         return Ok(());
     };
     let expected_build = inspect_bundle(&target)?;
@@ -305,6 +270,7 @@ mod tests {
     use std::os::unix::fs::symlink;
 
     use super::*;
+    use color_eyre::eyre::bail;
 
     fn bundle(root: &Path, name: &str) -> PathBuf {
         let developer = root.join(name).join("Contents/Developer");

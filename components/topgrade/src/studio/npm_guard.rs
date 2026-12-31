@@ -2,23 +2,21 @@
 mod advisory;
 mod transaction;
 
-use super::{account_home, check_dir, check_file, exists, is_hex, open_file, tool_command, user_only};
+use super::{account_home, check_dir, exists, is_hex, open_file, tool_command, user_only};
 use crate::command::CommandExt as _;
 use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs::{self, DirBuilder, File, OpenOptions},
+    fs,
     io::{self, Read},
-    os::unix::fs::{DirBuilderExt, OpenOptionsExt},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
 
 const REGISTRY: &str = "https://registry.npmjs.org";
-const NAMES: [&str; 2] = ["undici", "ip-address"];
+use crate::maintenance::npm::{NAMES, strict};
 const LIVE: &str = "/opt/homebrew/lib/node_modules/npm";
 const FILE_LIMIT: u64 = 32 * 1024 * 1024;
 const JSON_LIMIT: u64 = 4 * 1024 * 1024;
@@ -105,14 +103,12 @@ fn tree(root: &Path) -> Result<Tree> {
 }
 
 fn bytes(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let mut bytes = Vec::new();
-    open_file(path, false, limit)?.take(limit + 1).read_to_end(&mut bytes)?;
-    ensure!(bytes.len() as u64 <= limit, "npm reference exceeds its byte limit");
-    Ok(bytes)
+    crate::input::bounded(open_file(path, false, limit)?, limit)
+        .wrap_err("npm reference exceeds its byte limit or could not be read")
 }
 
 fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
-    advisory::strict(&bytes(path, JSON_LIMIT)?)
+    strict(&bytes(path, JSON_LIMIT)?)
 }
 
 fn manifest(path: &Path) -> Result<Tree> {
@@ -233,16 +229,7 @@ fn receipt(probe: &Path, staging: &Path) -> Result<Vec<u8>> {
 }
 
 fn directory(home: &Path, suffix: &str) -> Result<PathBuf> {
-    let mut path = home.to_path_buf();
-    for part in suffix.split('/') {
-        path.push(part);
-        if !exists(&path)? {
-            DirBuilder::new().mode(0o700).create(&path)?;
-            File::open(path.parent().context("Missing npm state parent")?)?.sync_all()?;
-        }
-        check_dir(&path, false)?;
-    }
-    Ok(path)
+    crate::input::owned_directories(home, Path::new(suffix), true)
 }
 
 pub(super) fn run() -> Result<()> {
@@ -258,16 +245,7 @@ pub(super) fn run() -> Result<()> {
         "Refusing a relocated npm profile or npm root"
     );
     let lock_path = base.join("lock");
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&lock_path)?;
-    check_file(&lock, &lock_path, true, 0)?;
-    lock.try_lock().wrap_err("Another npm security guard is running")?;
+    let _lock = studio_core::locking::lock_empty(&lock_path).wrap_err("Cannot acquire the npm security guard lock")?;
     transaction::recover(&base, live)?;
     for (name, expected) in REFERENCES {
         ensure!(

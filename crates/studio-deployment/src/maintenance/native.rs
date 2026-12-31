@@ -5,12 +5,8 @@ use serde::Deserialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{c_char, c_int, c_void},
-    fs::{self, DirBuilder, File, Metadata, OpenOptions},
-    io::{Read, Write},
-    os::{
-        fd::AsRawFd,
-        unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt},
-    },
+    fs::{self, File, Metadata},
+    os::{fd::AsRawFd, unix::fs::MetadataExt},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::atomic::{AtomicBool, Ordering},
@@ -18,20 +14,17 @@ use std::{
 };
 use studio_maintenance_protocol::{Step as EngineStep, valid_hex};
 
+use studio_core::input::{self, Access};
+
 mod run;
 pub(super) use run::{history, output_excerpt, run};
 
 const PATH: &str = "/opt/homebrew/bin:/opt/homebrew/sbin:/usr/bin:/bin:/usr/sbin:/sbin";
 use super::MAX_ENGINE_BYTES;
 const JSON_LIMIT: u64 = 128 * 1024;
-const NO_FOLLOW_NONBLOCK: i32 = 0x100 | 0x4;
-const ASSETS: [&str; 5] = [
-    ".config/topgrade.toml",
-    ".config/topgrade.d/90-brew-headsync.toml",
-    ".config/topgrade.d/90-skills-coverage.toml",
-    ".config/topgrade.d/90-xcode-beta-select.toml",
-    ".config/topgrade.d/95-skills-unattended.toml",
-];
+use studio_maintenance_protocol::{
+    ENGINE_ASSETS as ASSETS, ENGINE_RECEIPT_LIMIT, ENGINE_RECEIPT_XATTR, EngineReceipt as Receipt,
+};
 
 pub(super) fn account_home() -> Result<PathBuf> {
     let record = Command::new("/usr/bin/id")
@@ -79,25 +72,13 @@ fn same_file(left: &Metadata, right: &Metadata) -> bool {
     left.dev() == right.dev() && left.ino() == right.ino()
 }
 
-fn unchanged(left: &Metadata, right: &Metadata) -> bool {
-    same_file(left, right)
-        && left.len() == right.len()
-        && left.mtime() == right.mtime()
-        && left.mtime_nsec() == right.mtime_nsec()
-        && left.ctime() == right.ctime()
-        && left.ctime_nsec() == right.ctime_nsec()
-}
-
-fn open_regular(path: &Path, limit: u64) -> Result<(File, Metadata)> {
+fn open_regular(path: &Path, limit: u64, access: Access) -> Result<(File, Metadata)> {
     let before = real_metadata(path)?;
     ensure!(
         before.is_file() && before.nlink() == 1 && before.len() <= limit,
         "Maintenance input is not a bounded regular file"
     );
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(NO_FOLLOW_NONBLOCK)
-        .open(path)?;
+    let file = input::open(path, limit, access)?;
     let opened = file.metadata()?;
     ensure!(
         opened.is_file()
@@ -110,67 +91,26 @@ fn open_regular(path: &Path, limit: u64) -> Result<(File, Metadata)> {
 }
 
 fn read_regular(path: &Path, limit: u64) -> Result<Vec<u8>> {
-    let (file, before) = open_regular(path, limit)?;
-    let mut bytes = Vec::new();
-    file.take(limit + 1).read_to_end(&mut bytes)?;
+    let (file, before) = open_regular(path, limit, Access::Snapshot)?;
+    let bytes = input::read_named(path, &file, limit)?;
     ensure!(
-        bytes.len() as u64 <= limit && unchanged(&before, &real_metadata(path)?),
+        bytes.len() as u64 == before.len()
+            && input::unchanged(&before, &file.metadata()?)?
+            && input::unchanged(&before, &real_metadata(path)?)?,
         "Maintenance file changed while reading"
     );
     Ok(bytes)
 }
 
-fn hash_command() -> Command {
-    let mut command = Command::new("/usr/bin/shasum");
-    command
-        .args(["-a", "256"])
-        .env_clear()
-        .current_dir("/")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-    command
-}
-
-fn hash_output(output: std::process::Output) -> Result<String> {
-    let text = std::str::from_utf8(&output.stdout).context("Invalid SHA-256 output")?;
-    let digest = text
-        .strip_suffix("  -\n")
-        .context("Unexpected SHA-256 output")?;
-    ensure!(
-        output.status.success() && valid_hex(digest, 64),
-        "SHA-256 calculation failed"
-    );
-    Ok(digest.into())
-}
-
 pub(super) fn sha256_file(path: &Path) -> Result<String> {
-    let (file, before) = open_regular(path, MAX_ENGINE_BYTES)?;
-    let output = hash_command()
-        .stdin(file)
-        .output()
-        .context("Hash maintenance file")?;
+    let (file, before) = open_regular(path, MAX_ENGINE_BYTES, Access::Snapshot)?;
+    let digest = input::hash_snapshot(path, &file).context("Hash maintenance file")?;
     ensure!(
-        unchanged(&before, &real_metadata(path)?),
+        input::unchanged(&before, &file.metadata()?)?
+            && input::unchanged(&before, &real_metadata(path)?)?,
         "Maintenance file changed while hashing"
     );
-    hash_output(output)
-}
-
-fn sha256_bytes(bytes: &[u8]) -> Result<String> {
-    let mut child = hash_command()
-        .stdin(Stdio::piped())
-        .spawn()
-        .context("Start receipt hashing")?;
-    let written = child
-        .stdin
-        .take()
-        .context("Missing hash input")?
-        .write_all(bytes);
-    let output = child
-        .wait_with_output()
-        .context("Wait for receipt hashing")?;
-    written.context("Write receipt hash input")?;
-    hash_output(output)
+    Ok(digest)
 }
 
 fn present(path: &Path) -> Result<bool> {
@@ -182,7 +122,7 @@ fn present(path: &Path) -> Result<bool> {
 }
 
 fn data_dir(home: &Path) -> PathBuf {
-    home.join("Library/Application Support/LTSC Studio")
+    home.join(studio_core::locking::MAC_STATE)
 }
 
 fn no_pending(home: &Path) -> Result<()> {
@@ -206,13 +146,11 @@ fn ensure_dir(path: &Path, private: bool) -> Result<()> {
         parent_metadata.is_dir(),
         "Maintenance directory parent must be a real directory"
     );
-    if !present(path)? {
-        match DirBuilder::new().mode(0o700).create(path) {
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            result => result.context("Create maintenance directory")?,
-        }
-        File::open(parent)?.sync_all()?;
-    }
+    studio_core::output::user_directories(
+        parent,
+        path.strip_prefix(parent)?,
+        studio_core::output::Directories::Create,
+    )?;
     let metadata = real_metadata(path)?;
     ensure!(
         metadata.is_dir()
@@ -224,51 +162,26 @@ fn ensure_dir(path: &Path, private: bool) -> Result<()> {
 }
 
 fn ensure_data(home: &Path) -> Result<PathBuf> {
-    for path in [
-        "Library",
-        "Library/Application Support",
-        "Library/Application Support/LTSC Studio",
-    ] {
-        ensure_dir(&home.join(path), false)?;
-    }
-    Ok(data_dir(home))
+    use studio_core::output::{Directories, user_directories};
+    real_metadata(home)?;
+    let data = user_directories(
+        home,
+        Path::new(studio_core::locking::MAC_STATE),
+        Directories::Create,
+    )?;
+    real_metadata(&data)?;
+    Ok(data)
 }
 
 pub(super) fn acquire_mutation_lock() -> Result<File> {
     let home = account_home()?;
     let data = ensure_data(&home)?;
-    let path = data.join("maintenance.lock");
-    let uid = real_metadata(&home)?.uid();
-    let valid = |metadata: &Metadata| {
-        metadata.is_file()
-            && metadata.uid() == uid
-            && metadata.mode() & 0o077 == 0
-            && metadata.nlink() == 1
-            && metadata.len() == 0
-    };
-    if present(&path)? {
-        let metadata = real_metadata(&path)?;
-        ensure!(
-            valid(&metadata),
-            "Maintenance lock must be a private regular file"
-        );
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(NO_FOLLOW_NONBLOCK)
-        .open(&path)
-        .context("Open the shared macOS maintenance lock")?;
-    let opened = lock.metadata()?;
     ensure!(
-        valid(&opened) && same_file(&opened, &real_metadata(&path)?),
-        "Maintenance lock changed while opening"
+        real_metadata(&data)?.uid() == real_metadata(&home)?.uid(),
+        "Maintenance directory owner changed"
     );
-    lock.try_lock()
-        .context("Another macOS mutation or Topgrade run holds the maintenance lock")?;
+    let lock = studio_core::locking::maintenance(&data)
+        .context("Cannot acquire the shared macOS maintenance lock")?;
     no_pending(&home)?;
     Ok(lock)
 }
@@ -282,48 +195,13 @@ pub(super) fn acquire_engine_activation_lock(home: &Path) -> Result<File> {
         directory.is_dir() && directory.uid() == uid && directory.mode() & 0o022 == 0,
         "Topgrade activation state directory must be user-owned and protected from other writers"
     );
-    let path = base.join("lock");
-    let valid = |metadata: &Metadata| {
-        metadata.is_file()
-            && metadata.uid() == uid
-            && metadata.nlink() == 1
-            && metadata.mode() & 0o077 == 0
-    };
-    if present(&path)? {
-        ensure!(
-            valid(&real_metadata(&path)?),
-            "Unsafe Topgrade activation lock"
-        );
-    }
-    let lock = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(NO_FOLLOW_NONBLOCK)
-        .open(&path)
-        .context("Open the Topgrade activation lock")?;
-    let opened = lock.metadata()?;
+    let lock = studio_core::locking::lock_private_state(&base.join("lock"))
+        .context("Cannot acquire the Topgrade engine activation lock")?;
     ensure!(
-        valid(&opened) && same_file(&opened, &real_metadata(&path)?),
-        "Topgrade activation lock changed while opening"
+        lock.metadata()?.uid() == uid,
+        "Topgrade activation lock owner changed"
     );
-    lock.try_lock()
-        .context("Another run or engine switch holds the Topgrade activation lock")?;
     Ok(lock)
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Receipt {
-    schema_version: u8,
-    studio_commit: String,
-    component_tree: String,
-    binary_sha256: String,
-    profile_sha256: String,
-    profile_version: u32,
-    assets: BTreeMap<String, String>,
 }
 
 struct VerifiedEngine {
@@ -387,12 +265,12 @@ unsafe extern "C" {
 }
 
 fn engine_receipt(file: &File) -> Result<Vec<u8>> {
-    let mut bytes = vec![0; JSON_LIMIT as usize];
+    let mut bytes = vec![0; ENGINE_RECEIPT_LIMIT];
     // The descriptor remains open and the buffer is writable for its entire length.
     let len = unsafe {
         fgetxattr(
             file.as_raw_fd(),
-            c"org.devenv-studio.topgrade-engine".as_ptr(),
+            ENGINE_RECEIPT_XATTR.as_ptr(),
             bytes.as_mut_ptr().cast(),
             bytes.len(),
             0,
@@ -418,35 +296,17 @@ fn inspect_engine(home: &Path, binary: &Path, cancel: &AtomicBool) -> Result<Ver
         directory.is_dir() && directory.uid() == uid && directory.mode() & 0o022 == 0,
         "Invalid Topgrade executable directory"
     );
-    let (file, executable) = open_regular(binary, MAX_ENGINE_BYTES)?;
+    let (file, executable) = open_regular(binary, MAX_ENGINE_BYTES, Access::Snapshot)?;
     ensure!(
         executable.uid() == uid && executable.mode() & 0o022 == 0 && executable.mode() & 0o111 != 0,
         "Unsafe Topgrade executable"
     );
     let bytes = engine_receipt(&file)?;
-    let receipt: Receipt = serde_json::from_slice(&bytes)
-        .map_err(|_| anyhow::anyhow!("Invalid Studio engine receipt schema"))?;
+    let receipt = Receipt::decode(&bytes).context("Invalid Studio engine receipt")?;
+    let digest =
+        input::hash_snapshot(binary, &file).context("Hash the verified Topgrade executable")?;
     ensure!(
-        receipt.schema_version == 1
-            && receipt.profile_version == 1
-            && valid_hex(&receipt.component_tree, 40)
-            && valid_hex(&receipt.studio_commit, 40)
-            && valid_hex(&receipt.binary_sha256, 64)
-            && valid_hex(&receipt.profile_sha256, 64)
-            && receipt.assets.len() == ASSETS.len()
-            && ASSETS.iter().all(|name| receipt
-                .assets
-                .get(*name)
-                .is_some_and(|hash| valid_hex(hash, 64))),
-        "Studio engine receipt has an unexpected provenance or asset set"
-    );
-    let output = hash_command()
-        .stdin(file)
-        .output()
-        .context("Hash the verified Topgrade executable")?;
-    ensure!(
-        hash_output(output)? == receipt.binary_sha256
-            && unchanged(&executable, &real_metadata(binary)?),
+        digest == receipt.binary_sha256 && input::unchanged(&executable, &real_metadata(binary)?)?,
         "Managed Topgrade binary has drifted"
     );
     let output = run_configured(
@@ -467,7 +327,7 @@ fn inspect_engine(home: &Path, binary: &Path, cancel: &AtomicBool) -> Result<Ver
         output.code == 0
             && !output.cancelled
             && !output.timed_out
-            && unchanged(&executable, &real_metadata(binary)?),
+            && input::unchanged(&executable, &real_metadata(binary)?)?,
         "Managed Topgrade version probe failed or the executable changed"
     );
     let version = output
@@ -486,7 +346,7 @@ fn inspect_engine(home: &Path, binary: &Path, cancel: &AtomicBool) -> Result<Ver
             upstream_version: version.into(),
             profile_version: receipt.profile_version,
         },
-        digest: sha256_bytes(&bytes)?,
+        digest: input::sha256(bytes.as_slice(), bytes.len() as u64)?,
         assets: receipt.assets,
         metadata: executable,
     })
@@ -517,7 +377,7 @@ fn profile_proof(home: PathBuf, engine: &VerifiedEngine, cancel: &AtomicBool) ->
         );
     }
     ensure!(
-        unchanged(&engine.metadata, &real_metadata(&engine.identity.binary)?),
+        input::unchanged(&engine.metadata, &real_metadata(&engine.identity.binary)?)?,
         "Managed Topgrade executable changed during verification"
     );
     no_pending(&home)?;
@@ -609,7 +469,8 @@ fn parse_inventory(bytes: &[u8]) -> Result<Vec<Step>> {
         bytes.len() as u64 <= JSON_LIMIT,
         "Topgrade inventory is too large"
     );
-    let inventory: Inventory = serde_json::from_slice(bytes).context("Parse Topgrade inventory")?;
+    let inventory: Inventory =
+        studio_core::json::decode(bytes).context("Parse Topgrade inventory")?;
     ensure!(
         inventory.schema_version == 1 && (1..=512).contains(&inventory.steps.len()),
         "Unsupported Topgrade inventory"
@@ -753,8 +614,8 @@ fn review_proof(selected: &[String], cancel: &AtomicBool) -> Result<Proof> {
             "LLVM candidate unavailable: {}",
             output.stderr.trim()
         );
-        let plan: LlvmPlan =
-            serde_json::from_str(&output.stdout).context("Invalid LLVM review output")?;
+        let plan: LlvmPlan = studio_core::json::decode(output.stdout.as_bytes())
+            .context("Invalid LLVM review output")?;
         ensure!(
             valid_hex(&plan.digest, 64)
                 && (1..=600).contains(&plan.detail.len())

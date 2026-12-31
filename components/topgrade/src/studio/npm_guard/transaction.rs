@@ -3,13 +3,8 @@ use crate::command::CommandExt as _;
 use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use serde::{Deserialize, Serialize};
 use std::{
-    ffi::CString,
     fs::{self, File},
-    io::{self, Write},
-    os::unix::{
-        ffi::OsStrExt,
-        fs::{MetadataExt, symlink},
-    },
+    os::unix::fs::{MetadataExt, symlink},
     path::{Path, PathBuf},
 };
 use walkdir::WalkDir;
@@ -34,26 +29,10 @@ fn directory_sync(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn write(path: &Path, data: &[u8], replace: bool) -> Result<()> {
-    let parent = path.parent().context("Missing npm transaction parent")?;
-    let mut staged = tempfile::NamedTempFile::new_in(parent)?;
-    staged.write_all(data)?;
-    staged.as_file().sync_all()?;
-    if replace {
-        staged.persist(path)?;
-    } else {
-        staged.persist_noclobber(path)?;
-    }
-    directory_sync(parent)
-}
+use crate::maintenance::state::publish as write;
 
 fn exchange(stage: &Path, target: &Path) -> Result<()> {
-    let source = CString::new(stage.as_os_str().as_bytes())?;
-    let destination = CString::new(target.as_os_str().as_bytes())?;
-    // Darwin's same-volume directory exchange preserves both complete trees.
-    if unsafe { nix::libc::renamex_np(source.as_ptr(), destination.as_ptr(), nix::libc::RENAME_SWAP) } != 0 {
-        return Err(io::Error::last_os_error()).wrap_err("Exchange verified npm leaves");
-    }
+    crate::maintenance::state::move_directory(stage, target, true).wrap_err("Exchange verified npm leaves")?;
     directory_sync(stage.parent().context("Missing staged leaf parent")?)?;
     directory_sync(target.parent().context("Missing npm leaf parent")?)?;
     Ok(())

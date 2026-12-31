@@ -22,6 +22,7 @@ use strum::IntoEnumIterator;
 use tracing::{debug, error};
 
 use crate::execution_context::RunType;
+use crate::maintenance::tool_updates::ToolUpdate;
 use crate::step::{DEPRECATED_STEPS, Step};
 use crate::sudo::SudoKind;
 use crate::terminal::print_warning;
@@ -393,6 +394,8 @@ pub struct Vim {
 pub struct Misc {
     allow_root: Option<bool>,
 
+    krita_updates: Option<bool>,
+
     pre_sudo: Option<bool>,
 
     sudo_loop: Option<bool>,
@@ -403,6 +406,9 @@ pub struct Misc {
 
     #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
     disable: Option<Vec<Step>>,
+
+    #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
+    skip_tool_updates: Option<Vec<ToolUpdate>>,
 
     #[merge(strategy = crate::utils::merge_strategies::vec_prepend_opt)]
     first: Option<Vec<Step>>,
@@ -860,7 +866,7 @@ impl ConfigFile {
             result.merge(&mut contents);
         }
 
-        debug!("Loaded configuration: {:?}", result);
+        debug!("Loaded Topgrade configuration");
         Ok(result)
     }
 
@@ -1035,10 +1041,24 @@ pub struct CommandLineArgs {
     pub gen_manpage: bool,
 }
 
+pub(crate) fn validate_environment_pair(name: &str, value: &str) -> Result<()> {
+    color_eyre::eyre::ensure!(
+        !name.is_empty() && !name.contains(['\0', '=']) && !value.contains('\0'),
+        "Invalid environment variable name or value"
+    );
+    #[cfg(windows)]
+    color_eyre::eyre::ensure!(
+        name.encode_utf16().count() < 32767 && value.encode_utf16().count() < 32767,
+        "Environment entry exceeds Windows limit"
+    );
+    Ok(())
+}
+
 fn env_args_parser(arg: &str) -> Result<(String, String)> {
     let (key, value) = arg
         .split_once("=")
         .ok_or_eyre("Environment variable must be in the format NAME=VALUE")?;
+    validate_environment_pair(key, value)?;
     Ok((key.to_string(), value.to_string()))
 }
 
@@ -1231,6 +1251,15 @@ impl Config {
     /// or the `disable` option in the configuration, the function returns false.
     pub fn should_run(&self, step: Step) -> bool {
         self.allowed_steps.contains(&step)
+    }
+
+    /// Tool-level exclusions for explicitly managed rolling update operations.
+    pub(crate) fn skip_tool_updates(&self) -> &[ToolUpdate] {
+        self.config_file
+            .misc
+            .as_ref()
+            .and_then(|misc| misc.skip_tool_updates.as_deref())
+            .unwrap_or_default()
     }
 
     fn allowed_steps(opt: &CommandLineArgs, config_file: &ConfigFile) -> Vec<Step> {
@@ -2102,6 +2131,15 @@ impl Config {
             .unwrap_or(true)
     }
 
+    /// Selecting a step (including --only) does not override the application freeze.
+    pub(crate) fn krita_updates(&self) -> bool {
+        self.config_file
+            .misc
+            .as_ref()
+            .and_then(|misc| misc.krita_updates)
+            .unwrap_or(false)
+    }
+
     pub fn allow_root(&self) -> bool {
         self.opt.allow_root
             || self
@@ -2736,6 +2774,31 @@ mod test {
     }
 
     #[test]
+    fn krita_requires_an_explicit_opt_in_even_for_existing_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("topgrade.toml");
+        for (setting, enabled) in [
+            ("", false),
+            ("krita_updates = false", false),
+            ("krita_updates = true", true),
+        ] {
+            std::fs::write(&path, format!("[misc]\n{setting}\n[windows]\nprofile_steps=['windows_krita_next','windows_krita_resources']\n[commands]\nrenamed='@studio:krita_next'\n")).unwrap();
+            for step in ["windows_krita_next", "windows_krita_resources", "custom_commands"] {
+                let args = CommandLineArgs::parse_from([
+                    "topgrade",
+                    "--config",
+                    path.to_str().unwrap(),
+                    "--only",
+                    step,
+                    "--yes",
+                ]);
+                let config = Config::load(args).unwrap();
+                assert_eq!(config.krita_updates(), enabled);
+            }
+        }
+    }
+
+    #[test]
     fn custom_commands_can_own_their_retry_budget() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("topgrade.toml");
@@ -2772,6 +2835,11 @@ x = "cmd_x"
 
     #[test]
     fn test_env_variable_parser() {
+        for arg in ["=blank", "N\0AME=value", "NAME=one\0two"] {
+            assert!(super::env_args_parser(arg).is_err());
+        }
+        assert_eq!(super::env_args_parser("NAME=a=b").unwrap().1, "a=b");
+        assert_eq!(super::env_args_parser("NAME=").unwrap().1, "");
         let mut config = config();
         config.opt = CommandLineArgs::parse_from(["topgrade", "--env", "VAR1=foo", "--env", "VAR2=bar"]);
         let env_vars = config.env_variables();
@@ -2786,6 +2854,17 @@ x = "cmd_x"
             config_file: toml::from_str(toml_str).expect("toml parse error"),
             allowed_steps: Vec::new(),
         }
+    }
+
+    #[test]
+    fn tool_skip_config_is_exact_opt_in_and_independent_of_step_disable() {
+        assert!(config_from_toml("").skip_tool_updates().is_empty());
+        let config = config_from_toml("[misc]\nskip_tool_updates = ['llvm_head', 'dotnet_daily']\n");
+        assert_eq!(
+            config.skip_tool_updates(),
+            &[ToolUpdate::LlvmHead, ToolUpdate::DotnetDaily]
+        );
+        assert!(toml::from_str::<ConfigFile>("[misc]\nskip_tool_updates = ['llvm-headd']\n").is_err());
     }
 
     #[test]

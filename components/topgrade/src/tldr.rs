@@ -2,14 +2,17 @@
 use std::{
     collections::BTreeSet,
     fs::{self, File},
-    io::{self, Read},
-    path::Path,
+    io,
+    path::{Path, PathBuf},
 };
 
+use crate::maintenance::archive as package;
 use color_eyre::eyre::{Context, Result, bail, ensure};
-use zip::ZipArchive;
+use studio_core::input::portable_component as page_segment;
 
-use super::{check_dir, exists, move_directory, tool_command};
+use crate::input::{check_dir, exists, is_link};
+#[cfg(unix)]
+use crate::maintenance::state::move_directory;
 use crate::{
     command::{CommandExt, display_output},
     error::NoAutomaticRetry,
@@ -18,6 +21,85 @@ use crate::{
 
 const RELEASE: &str = "https://github.com/tldr-pages/tldr/releases/latest/download";
 const SOURCE: &str = "https://codeload.github.com/tldr-pages/tldr/zip/refs/heads/main";
+
+pub(crate) fn roots() -> Option<(PathBuf, PathBuf)> {
+    let directory = |key: &str| std::env::var_os(key).map(PathBuf::from).filter(|p| p.is_absolute());
+    #[cfg(windows)]
+    return Some((directory("APPDATA")?, directory("LOCALAPPDATA")?));
+    #[cfg(unix)]
+    {
+        use etcetera::BaseStrategy as _;
+        #[cfg(target_os = "linux")]
+        let fallback = || crate::HOME_DIR.join(".cache");
+        #[cfg(target_os = "macos")]
+        let fallback = || crate::HOME_DIR.join("Library/Caches");
+        Some((
+            crate::XDG_DIRS.config_dir(),
+            directory("XDG_CACHE_HOME").unwrap_or_else(fallback),
+        ))
+    }
+}
+
+fn curl() -> Result<Executor> {
+    #[cfg(target_os = "macos")]
+    return Ok(Executor::Wet(crate::studio::tool_command(Path::new("/usr/bin/curl"))?));
+    #[cfg(not(target_os = "macos"))]
+    Ok(crate::execution_context::RunType::Wet.execute(crate::utils::require("curl")?))
+}
+
+#[cfg(unix)]
+fn cache_lock(cache: &Path) -> Result<File> {
+    let lock = File::open(cache)?;
+    lock.try_lock().wrap_err("Another TLDR update is active")?;
+    Ok(lock)
+}
+
+#[cfg(windows)]
+fn cache_lock(cache: &Path) -> Result<File> {
+    crate::maintenance::lock(cache)
+}
+
+#[cfg(windows)]
+fn move_directory(source: &Path, dest: &Path, swap: bool) -> Result<()> {
+    swap_with_rollback(source, dest, swap, crate::maintenance::state::move_exclusive)
+}
+
+// Windows has no atomic directory exchange. Never move the old directory
+// into disposable staging until the new one is live. An interrupted rollback
+// leaves a visible, non-overwritable backup beside the cache.
+#[cfg(any(windows, test))]
+fn swap_with_rollback(
+    source: &Path,
+    dest: &Path,
+    swap: bool,
+    rename: impl Fn(&Path, &Path) -> Result<()>,
+) -> Result<()> {
+    let backup = dest.with_file_name(".topgrade-previous-pages");
+    ensure!(
+        !exists(&backup)?,
+        "Review interrupted TLDR update at {}",
+        backup.display()
+    );
+    if !swap {
+        return rename(source, dest);
+    }
+    rename(dest, &backup)?;
+    if let Err(error) = rename(source, dest) {
+        rename(&backup, dest).wrap_err_with(|| {
+            format!(
+                "TLDR installation failed ({error}), restore the previous cache from {}",
+                backup.display()
+            )
+        })?;
+        return Err(error);
+    }
+    rename(&backup, source).wrap_err_with(|| {
+        format!(
+            "New TLDR cache is active. Previous cache retained at {}",
+            backup.display()
+        )
+    })
+}
 
 fn languages(config: &str) -> Option<BTreeSet<String>> {
     let config = config.parse::<toml::Table>().ok()?;
@@ -57,7 +139,13 @@ pub(crate) fn update(config_root: &Path, cache_root: &Path, make: impl Fn() -> R
     let mut command = make()?;
     let config = config_root.join("tealdeer/config.toml");
     let cache = cache_root.join("tealdeer");
-    let Some(requested) = fs::read_to_string(&config).ok().and_then(|s| languages(&s)) else {
+    const CONFIG_LIMIT: u64 = 1024 * 1024;
+    let original = match crate::input::read_regular(&config, CONFIG_LIMIT) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return command.arg("--update").status_checked(),
+        Err(error) => return Err(error).wrap_err("Could not verify tealdeer configuration"),
+    };
+    let Some(requested) = languages(std::str::from_utf8(&original)?) else {
         return command.arg("--update").status_checked();
     };
     // Only manage the standard layout when the selected client confirms both paths.
@@ -74,14 +162,26 @@ pub(crate) fn update(config_root: &Path, cache_root: &Path, make: impl Fn() -> R
     if !matches("Config path:", &config) || !matches("Cache dir:", &cache) {
         return command.arg("--update").status_checked();
     }
-    stage(&mut command, &cache, &requested).wrap_err(NoAutomaticRetry("TLDR cache update failed".into()))
+    stage(&mut command, &cache, &requested, || {
+        ensure!(
+            crate::input::read_regular(&config, CONFIG_LIMIT)? == original,
+            "Tealdeer configuration changed during staging"
+        );
+        Ok(())
+    })
+    .wrap_err(NoAutomaticRetry("TLDR cache update failed".into()))
 }
 
-fn stage(command: &mut Executor, cache: &Path, requested: &BTreeSet<String>) -> Result<()> {
+fn stage(
+    command: &mut Executor,
+    cache: &Path,
+    requested: &BTreeSet<String>,
+    verify: impl Fn() -> Result<()>,
+) -> Result<()> {
     fs::create_dir_all(cache)?;
     check_dir(cache, false)?;
-    let lock = File::open(cache)?;
-    lock.try_lock().wrap_err("Another TLDR update is active")?;
+    let _lock = cache_lock(cache)?;
+    verify()?;
     let live = cache.join("tldr-pages");
     let replacing = exists(&live)?;
     if replacing {
@@ -94,6 +194,7 @@ fn stage(command: &mut Executor, cache: &Path, requested: &BTreeSet<String>) -> 
             .ok_or_else(|| color_eyre::eyre::eyre!("Invalid cache path"))?
             .into(),
     );
+    crate::ctrlc::check()?;
     let result = command
         .arg("--override-config")
         .arg(format!("directories.cache_dir = {location}"))
@@ -108,7 +209,8 @@ fn stage(command: &mut Executor, cache: &Path, requested: &BTreeSet<String>) -> 
         }
         eprintln!("TLDR release transfer interrupted. Fetching the official tldr-pages main snapshot via codeload.");
         let archive = temp.path().join("pages.zip");
-        tool_command(Path::new("/usr/bin/curl"))?
+        crate::ctrlc::check()?;
+        curl()?
             .args([
                 "-q",
                 "--fail",
@@ -131,6 +233,8 @@ fn stage(command: &mut Executor, cache: &Path, requested: &BTreeSet<String>) -> 
         extract(&archive, &fallback, requested)?;
         fallback
     };
+    crate::ctrlc::check()?;
+    verify()?;
     publish(&candidate, &live, requested, replacing)?;
     println!(
         "TLDR cache updated for {}",
@@ -145,37 +249,42 @@ fn publish(candidate: &Path, live: &Path, requested: &BTreeSet<String>, replacin
         let dir = candidate.join(format!("pages.{language}"));
         check_dir(&dir, false)?;
         let mut found = false;
-        for page in walkdir::WalkDir::new(&dir).min_depth(2).max_depth(2) {
+        for page in walkdir::WalkDir::new(&dir).min_depth(1).max_depth(2) {
             let page = page?;
-            if page.file_type().is_file()
+            ensure!(!is_link(&page.path().symlink_metadata()?), "Unsafe link in TLDR pages");
+            if page.depth() == 2
+                && page.file_type().is_file()
                 && page.path().extension().is_some_and(|ext| ext == "md")
                 && page.metadata()?.len() > 0
             {
                 found = true;
-                break;
             }
         }
         ensure!(found, "No usable TLDR pages for {language}");
     }
+    ensure!(exists(live)? == replacing, "TLDR cache changed during staging");
+    if replacing {
+        check_dir(live, false)?;
+    }
+    crate::ctrlc::check()?;
     move_directory(candidate, live, replacing)
 }
 
 fn extract(file: &Path, dest: &Path, requested: &BTreeSet<String>) -> Result<()> {
-    let mut zip = ZipArchive::new(File::open(file)?)?;
-    ensure!(zip.len() <= 150_000, "Too many TLDR entries");
-    zip.validate_header_consistency()?;
+    let mut zip = package::open(studio_core::input::open_regular(file)?, 150_000)?;
     let mut remaining = 128 * 1024 * 1024u64;
     let mut license = Vec::new();
-    zip.by_name("tldr-main/LICENSE.md")?
-        .take(65537)
-        .read_to_end(&mut license)?;
+    let mut entry = zip.by_name("tldr-main/LICENSE.md")?;
     ensure!(
-        (1..=65536).contains(&license.len()),
+        package::inspect(&mut entry)? == "tldr-main/LICENSE.md" && (1..=65536).contains(&entry.size()),
         "Missing or oversized TLDR license"
     );
+    package::copy(entry, &mut license, &mut remaining, crate::ctrlc::interrupted)?;
+    let mut pages = BTreeSet::new();
     for i in 0..zip.len() {
-        let entry = zip.by_index(i)?;
-        let Some(path) = std::str::from_utf8(entry.name_raw())?.strip_prefix("tldr-main/") else {
+        let mut entry = zip.by_index(i)?;
+        let key = package::inspect(&mut entry)?;
+        let Some(path) = key.strip_prefix("tldr-main/") else {
             continue;
         };
         let Some((folder, path)) = path.split_once('/') else {
@@ -195,26 +304,17 @@ fn extract(file: &Path, dest: &Path, requested: &BTreeSet<String>) -> Result<()>
             bail!("Unexpected TLDR page layout")
         };
         ensure!(
-            !entry.is_symlink()
-                && !matches!(platform, "" | "." | "..")
+            page_segment(platform)
+                && page_segment(name)
                 && name.ends_with(".md")
-                && !name.contains('/')
-                && !path.contains(['\\', ':', '\0']),
+                && pages.insert(format!("pages.{lang}/{platform}/{name}").to_lowercase()),
             "Unsafe TLDR entry"
         );
         let directory = dest.join(format!("pages.{lang}")).join(platform);
         fs::create_dir_all(&directory)?;
-        let size = entry.size();
-        ensure!(
-            size > 0 && size <= remaining && size <= 1024 * 1024,
-            "Invalid TLDR page size"
-        );
+        ensure!((1..=1024 * 1024).contains(&entry.size()), "Invalid TLDR page size");
         let mut output = File::create_new(directory.join(name))?;
-        ensure!(
-            io::copy(&mut entry.take(size + 1), &mut output)? == size,
-            "Incomplete TLDR page"
-        );
-        remaining -= size;
+        package::copy(entry, &mut output, &mut remaining, crate::ctrlc::interrupted)?;
     }
     for lang in requested {
         fs::write(dest.join(format!("pages.{lang}/LICENSE.md")), &license)?;
@@ -293,6 +393,61 @@ mod tests {
         assert!(live.join("pages.zh/common/git.md").is_file());
         assert!(candidate.join("previous").is_file());
         Ok(())
+    }
+
+    #[test]
+    fn failed_swap_recovers_and_never_overwrites_a_pending_backup() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let live = root.path().join("tldr-pages");
+        let staged = root.path().join("candidate");
+        fs::create_dir(&live)?;
+        fs::create_dir(&staged)?;
+        fs::write(live.join("last"), b"original")?;
+        let backup = root.path().join(".topgrade-previous-pages");
+        for rollback_fails in [false, true] {
+            let result = swap_with_rollback(&staged, &live, true, |from, to| {
+                if from == staged || (rollback_fails && from == backup) {
+                    bail!("injected move failure");
+                }
+                Ok(fs::rename(from, to)?)
+            });
+            assert!(result.is_err());
+            let previous = if rollback_fails { &backup } else { &live };
+            assert_eq!(fs::read(previous.join("last"))?, b"original");
+        }
+        assert!(
+            swap_with_rollback(&staged, &live, false, |_, _| panic!(
+                "pending backup must block publish"
+            ))
+            .is_err()
+        );
+        assert_eq!(fs::read(backup.join("last"))?, b"original");
+        Ok(())
+    }
+
+    #[test]
+    fn cache_paths_reject_aliases_and_device_names() {
+        for unsafe_name in [
+            "",
+            ".",
+            "..",
+            ".. ",
+            "aux.md",
+            "CoM1.md",
+            "lpt4.txt",
+            "NUL",
+            "x:y",
+            "a/b",
+            "a\\b",
+            "COM¹.md",
+            "Lpt³.doc",
+            "nul .txt",
+            "CONIN$.md",
+            "has*wildcard",
+        ] {
+            assert!(!page_segment(unsafe_name), "{unsafe_name}");
+        }
+        assert!(page_segment("command.md") && page_segment("common"));
     }
 
     #[test]

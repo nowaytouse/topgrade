@@ -1,5 +1,4 @@
 use super::*;
-use anyhow::Context;
 use std::collections::BTreeSet;
 use studio_deployment::npm_tools as native;
 
@@ -17,29 +16,7 @@ impl UiState {
         &self,
         snapshot: &studio_deployment::backup::Snapshot,
     ) -> anyhow::Result<native::Request> {
-        anyhow::ensure!(
-            snapshot.platform == "macos",
-            "A saved Mac inventory is required"
-        );
-        let provider = snapshot
-            .providers
-            .iter()
-            .find(|provider| provider.kind == "npm")
-            .context("The saved Mac inventory has no npm source")?;
-        anyhow::ensure!(
-            provider.status == "complete",
-            "A complete npm inventory is required before deployment"
-        );
-        let packages: Vec<_> = provider
-            .packages
-            .iter()
-            .filter(|package| self.selected.contains(&package.name))
-            .cloned()
-            .collect();
-        anyhow::ensure!(
-            packages.len() == self.selected.len(),
-            "Every selected package must still appear in the saved inventory"
-        );
+        let packages = super::backup::selected_packages(snapshot, "npm", &self.selected)?;
         let request = native::Request {
             packages,
             tag: (!self.tag.trim().is_empty()).then(|| self.tag.trim().to_owned()),
@@ -51,32 +28,21 @@ impl UiState {
 
 impl Studio {
     fn start_npm_redeploy(&mut self) {
-        if !cfg!(target_os = "macos") || self.worker.is_some() || !self.backup.npm_tools.confirmed {
+        if !studio_deployment::environment::NATIVE_RUNTIMES
+            || self.worker.is_some()
+            || !self.backup.npm_tools.confirmed
+        {
             return;
         }
-        let prepared = (|| -> anyhow::Result<_> {
-            let snapshot = self
-                .backup
-                .snapshot
-                .as_ref()
-                .context("Capture or load a Mac inventory first")?;
-            let request = self.backup.npm_tools.request(snapshot)?;
-            let path = self
-                .backup
-                .path
-                .as_ref()
-                .context("Save the Mac inventory before deployment")?;
-            anyhow::ensure!(
-                studio_deployment::backup::load(path)? == *snapshot,
-                "Saved Mac inventory changed; capture or load it again"
-            );
-            Ok(request)
-        })();
+        let prepared = self
+            .backup
+            .local_snapshot()
+            .and_then(|snapshot| self.backup.npm_tools.request(snapshot));
         match prepared {
             Ok(request) => {
                 self.backup.npm_tools.confirmed = false;
                 self.backup.npm_tools.report = None;
-                self.start_mutating_worker(
+                self.start_network_mutating_worker(
                     tx("正在重部署 NPM 全局包", "Redeploying npm global packages"),
                     move |cancel| native::configure(request, cancel).map(WorkerResult::NpmTools),
                 );
@@ -96,17 +62,17 @@ impl Studio {
                 ui,
                 tx("尚无环境清单", "No environment inventory yet"),
                 tx(
-                    "先采集或载入 Mac 备份，再逐项选择 NPM 全局包。",
-                    "Capture or load a Mac backup, then select npm global packages.",
+                    "先采集或载入本平台的备份，再逐项选择 npm 全局包。",
+                    "Capture or load a backup for this platform, then select global npm packages.",
                 ),
             );
             return;
         };
-        if snapshot.platform != "macos" {
+        if snapshot.platform != std::env::consts::OS {
             ui.label(
                 RichText::new(tx(
-                    "此恢复面板需要 macOS 清单。Windows 的 NPM 任务在 Windows 配置工作区中审核。",
-                    "This restore panel requires a macOS inventory. Review Windows npm tasks in the Windows configuration workspace.",
+                    "请使用当前平台上保存的清单。",
+                    "Use a saved inventory for this platform.",
                 ))
                 .color(palette().muted),
             );
@@ -258,9 +224,25 @@ impl Studio {
         {
             ui.colored_label(palette().danger, error.to_string());
         }
+        ui.label(if cfg!(windows) {
+            tx(
+                "只操作用户的 Roaming AppData 下的 npm 前缀。",
+                "Only the npm prefix under Roaming AppData is in scope.",
+            )
+        } else if cfg!(target_os = "macos") {
+            tx(
+                "只操作当前 Homebrew 的 npm 前缀。",
+                "Only the current Homebrew npm prefix is in scope.",
+            )
+        } else {
+            tx(
+                "只操作 ~/.local 前缀。",
+                "Only the ~/.local prefix is in scope.",
+            )
+        });
         ui.label(RichText::new(tx(
-            "使用现有 Homebrew Node.js / npm 前缀；写入前保存基线，安装后回读核验。安装脚本默认关闭，依赖脚本的包可能无法工作；私有源认证不导入，传递依赖不锁定；不会自动回滚。",
-            "Uses the existing Homebrew Node.js / npm prefix, records a baseline and verifies the installed state. Lifecycle scripts are disabled; packages that need them may not work. Private registry credentials are not imported and transitive versions are not locked. No automatic rollback is available.",
+            "安装前保存本机清单并一次确定每个包的目标版本。回读所有选中版本。生命周期脚本已关闭，依赖脚本的包可能无法工作。不导入私有源认证，不锁定传递依赖，无法自动回滚。",
+            "Records a baseline and pins each target before installation. Verifies every selected version. Packages requiring lifecycle scripts may fail because scripts are disabled. Private credentials are excluded. Transitive versions can change. No automatic rollback is available.",
         )).size(12.0).color(palette().muted));
         ui.checkbox(
             &mut self.backup.npm_tools.confirmed,
@@ -272,10 +254,10 @@ impl Studio {
         if primary(
             ui,
             tx(
-                "在这台 Mac 上重部署所选 NPM 包",
-                "Redeploy selected npm packages on this Mac",
+                "在本机重部署所选 npm 包",
+                "Redeploy selected npm packages on this device",
             ),
-            cfg!(target_os = "macos")
+            studio_deployment::environment::NATIVE_RUNTIMES
                 && self.worker.is_none()
                 && request.is_ok()
                 && self.backup.path.is_some()
@@ -323,7 +305,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn request_requires_complete_saved_mac_inventory_and_opt_in_packages() {
+    fn request_requires_complete_local_inventory_and_only_reviewed_packages() {
         let package = studio_deployment::backup::Package {
             name: "@scope/tool".into(),
             version: "1.2.3".into(),
@@ -333,8 +315,8 @@ mod tests {
         let mut snapshot = studio_deployment::backup::Snapshot {
             schema_version: 1,
             captured_at: "1".into(),
-            platform: "macos".into(),
-            providers: studio_deployment::backup::provider_kinds("macos")
+            platform: std::env::consts::OS.into(),
+            providers: studio_deployment::backup::provider_kinds(std::env::consts::OS)
                 .unwrap()
                 .iter()
                 .map(|kind| studio_deployment::backup::ProviderSnapshot {
@@ -351,7 +333,23 @@ mod tests {
             warnings: vec![],
         };
         assert!(state.request(&snapshot).is_ok());
-        snapshot.platform = "windows".into();
+        state.selected.insert("unreviewed".into());
+        assert!(state.request(&snapshot).is_err());
+        state.selected.remove("unreviewed");
+        let npm = snapshot
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == "npm")
+            .unwrap();
+        npm.status = "failed".into();
+        assert!(state.request(&snapshot).is_err());
+        snapshot
+            .providers
+            .iter_mut()
+            .find(|p| p.kind == "npm")
+            .unwrap()
+            .status = "complete".into();
+        snapshot.platform = if cfg!(windows) { "macos" } else { "windows" }.into();
         assert!(state.request(&snapshot).is_err());
     }
 }

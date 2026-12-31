@@ -3,88 +3,28 @@ mod archive;
 mod transport;
 
 use color_eyre::eyre::{Context, Result, ensure, eyre};
-use nix::libc::{self, O_NOFOLLOW, O_NONBLOCK};
-use regex::Regex;
-use serde::Deserialize;
+use nix::libc;
 use std::{
-    fs::{self, DirBuilder, File, OpenOptions},
-    io::{self, Read, Write},
-    os::unix::{
-        fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
-        process::CommandExt as _,
-    },
+    fs::{self, File},
+    io::{self, Read},
+    os::unix::{fs::MetadataExt, process::CommandExt as _},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{LazyLock, mpsc},
+    sync::mpsc,
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-use super::{account_home, check_dir, check_file, command, move_directory, open_file, user_only};
+use super::{account_home, check_dir, command, open_file, user_only};
 use crate::command::CommandExt as _;
+use crate::maintenance::state::{directory_id, publish_runtime};
 use transport::{Failure, Transport};
 
-const API: &str = "https://services.gradle.org/versions/nightly";
+use crate::maintenance::gradle::{API, Nightly, VERSION, valid_version};
 const MAX_LAUNCHER: u64 = 8192;
-static VERSION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"[0-9]+(?:\.[0-9]+){1,2}-[0-9]{14}\+[0-9]{4}").expect("static Gradle version pattern")
-});
-
-#[derive(Deserialize)]
-#[serde(rename_all = "camelCase")]
-struct Nightly {
-    version: String,
-    download_url: String,
-    checksum: String,
-}
-
-fn valid_version(version: &str) -> bool {
-    version.len() <= 96 && VERSION.find(version).is_some_and(|found| found.as_str() == version)
-}
-
-impl Nightly {
-    fn validate(mut self) -> Result<Self> {
-        ensure!(valid_version(&self.version), "Invalid Gradle Nightly version");
-        self.checksum.make_ascii_lowercase();
-        ensure!(
-            self.checksum.len() == 64 && self.checksum.bytes().all(|byte| byte.is_ascii_hexdigit()),
-            "Invalid Gradle Nightly SHA-256"
-        );
-        ensure!(
-            self.download_url
-                == format!(
-                    "https://services.gradle.org/distributions-snapshots/gradle-{}-bin.zip",
-                    self.version
-                ),
-            "Gradle Nightly metadata did not name its official immutable ZIP"
-        );
-        Ok(self)
-    }
-}
-
-fn directory(path: &Path) -> Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
-        Err(error) => return Err(error.into()),
-    }
-    check_dir(path, false)
-}
-
 fn lock(root: &Path) -> Result<File> {
     let path = root.join(".update.lock");
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(&path)?;
-    check_file(&file, &path, false, 0)?;
-    file.try_lock()
-        .wrap_err("Another Gradle Nightly update may be running")?;
-    Ok(file)
+    studio_core::locking::lock_legacy_empty(&path).wrap_err("Cannot acquire the Gradle Nightly update lock")
 }
 
 fn java_home() -> Result<PathBuf> {
@@ -117,14 +57,8 @@ fn read_launcher(path: &Path) -> Result<Option<Vec<u8>>> {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => return Err(error.into()),
     }
-    let mut bytes = Vec::new();
-    open_file(path, false, MAX_LAUNCHER)?
-        .take(MAX_LAUNCHER + 1)
-        .read_to_end(&mut bytes)?;
-    ensure!(
-        bytes.len() as u64 <= MAX_LAUNCHER,
-        "Gradle Nightly launcher is too large"
-    );
+    let (bytes, metadata) = crate::studio::owned_snapshot(path, false, MAX_LAUNCHER)?;
+    ensure!(metadata.mode() & 0o111 != 0, "Unsafe Gradle Nightly launcher");
     Ok(Some(bytes))
 }
 
@@ -209,14 +143,13 @@ fn verify_runtime(root: &Path, version: &str, java: &Path) -> Result<()> {
         let result = pipe.take(64 * 1024 + 1).read_to_end(&mut bytes).map(|_| bytes);
         let _ = tx.send(result);
     });
-    let deadline = Instant::now() + Duration::from_secs(90);
     let result = (|| -> Result<()> {
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            ensure!(Instant::now() < deadline, "Gradle runtime verification timed out");
-            thread::sleep(Duration::from_millis(50));
+        use studio_core::process::{Wait, wait_child};
+        // Finish the post-install probe before returning to the transaction.
+        let Wait::Exited(status) =
+            wait_child(&mut child, Duration::from_secs(90), Duration::from_millis(50), || false)?
+        else {
+            return Err(eyre!("Gradle runtime verification timed out"));
         };
         let output = rx
             .recv_timeout(Duration::from_secs(2))
@@ -248,76 +181,14 @@ fn activate(link: &Path, before: Option<&[u8]>, contents: &[u8]) -> Result<()> {
     if before == Some(contents) {
         return Ok(());
     }
-    let parent = link
-        .parent()
-        .ok_or_else(|| eyre!("Gradle launcher has no parent directory"))?;
-    let mut staged = tempfile::Builder::new()
-        .prefix(".gradle-nightly-")
-        .tempfile_in(parent)?;
-    staged.write_all(contents)?;
-    staged.as_file().set_permissions(fs::Permissions::from_mode(0o755))?;
-    staged.as_file().sync_all()?;
-    ensure!(
-        read_launcher(link)?.as_deref() == before,
-        "Gradle launcher changed before activation"
-    );
-    staged.persist(link)?;
-    Ok(())
-}
-
-fn directory_id(path: &Path) -> Result<(u64, u64)> {
-    check_dir(path, false)?;
-    let metadata = fs::symlink_metadata(path)?;
-    Ok((metadata.dev(), metadata.ino()))
-}
-
-fn publish(
-    stage: tempfile::TempDir,
-    candidate: &Path,
-    target: &Path,
-    previous: Option<(u64, u64)>,
-    validate: impl FnOnce() -> Result<()>,
-) -> Result<()> {
-    let proposed = directory_id(candidate)?;
-    if let Some(previous) = previous {
-        ensure!(
-            directory_id(target)? == previous,
-            "Existing Gradle runtime changed before repair"
-        );
-    }
-    move_directory(candidate, target, previous.is_some())?;
-    let result = (|| {
-        ensure!(directory_id(target)? == proposed, "Published Gradle runtime changed");
-        validate()
-    })();
-    if let Err(error) = result {
-        let restored = (|| {
-            ensure!(
-                directory_id(target)? == proposed,
-                "Published Gradle runtime changed before rollback"
-            );
-            if let Some(previous) = previous {
-                ensure!(
-                    directory_id(candidate)? == previous,
-                    "Preserved Gradle runtime changed before rollback"
-                );
-            }
-            move_directory(target, candidate, previous.is_some())
-        })();
-        if let Err(rollback) = restored {
-            let retained = stage.keep();
-            return Err(eyre!(
-                "{error:#}; Gradle rollback could not complete: {rollback:#}. Staging retained at {}",
-                retained.display()
-            ));
+    use studio_core::output::{Policy, publish_unix};
+    publish_unix(link, contents, Policy::Reviewed(before), 0o755, None, |_| {
+        let current = read_launcher(link).map_err(|e| io::Error::other(e.to_string()))?;
+        if current.as_deref() != before {
+            return Err(io::Error::other("Gradle launcher changed before activation"));
         }
-        return Err(error);
-    }
-    if previous.is_some() {
-        // The original is in the staging directory after an atomic exchange. Keep it for recovery.
-        let retained = stage.keep();
-        println!("Gradle: previous runtime retained at {}", retained.display());
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 
@@ -345,7 +216,7 @@ fn run_update(root: &Path, link: &Path, transport: &Transport) -> std::result::R
     let zip = transport.download(&nightly, stage.path())?;
     let candidate = archive::extract(zip, &stage.path().join("extracted"), &nightly.version)?;
     verify_runtime(&candidate, &nightly.version, &java).wrap_err("Staged Gradle runtime failed verification")?;
-    publish(stage, &candidate, &target, previous, || {
+    publish_runtime("Gradle", stage, &candidate, &target, previous, || {
         File::open(root)?.sync_all()?;
         verify_runtime(&target, &nightly.version, &java).wrap_err("Installed Gradle runtime failed verification")?;
         activate(link, previous_launcher.as_deref(), &contents)
@@ -369,11 +240,8 @@ fn verified_cached(root: &Path, link: &Path) -> Result<String> {
 pub(super) fn run() -> Result<()> {
     user_only()?;
     let home = account_home()?;
-    let root = home.join(".local/opt/gradle-nightly");
-    let bin = home.join(".local/bin");
-    for path in [&home.join(".local"), &home.join(".local/opt"), &root, &bin] {
-        directory(path)?;
-    }
+    let root = crate::input::owned_directories(&home, Path::new(".local/opt/gradle-nightly"), true)?;
+    let bin = crate::input::owned_directories(&home, Path::new(".local/bin"), true)?;
     let _lock = lock(&root)?;
     let link = bin.join("gradle-nightly");
     match run_update(&root, &link, &Transport::new()) {
@@ -432,7 +300,7 @@ mod tests {
             fs::write(path.join("version"), text)?;
         }
         let previous = directory_id(&target)?;
-        let failed = publish(stage, &candidate, &target, Some(previous), || {
+        let failed = publish_runtime("Gradle", stage, &candidate, &target, Some(previous), || {
             assert_eq!(fs::read_to_string(target.join("version"))?, "replacement");
             Err(eyre!("verification failed"))
         });

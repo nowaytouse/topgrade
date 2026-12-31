@@ -1,22 +1,37 @@
 //! Verify the public Bitnami index before delegating changes to native Helm.
 
 use std::collections::HashSet;
-use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::fs::File;
+use std::io::{self, Read, Seek};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::LazyLock;
+use std::time::Instant;
+use studio_core::network::{checked_redirect, trusted_https};
 
 use color_eyre::eyre::{Context, Result, ensure, eyre};
-use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use regex::bytes::Regex;
 use serde::Deserialize;
 
-use super::{resolve_tool, sha256, tool_command};
-use crate::{command::CommandExt as _, error::SkipStep};
+#[cfg(target_os = "macos")]
+use crate::studio::{resolve_tool, tool_command};
+use crate::{
+    command::CommandExt as _,
+    error::SkipStep,
+    input::{read_regular as read_file, sha256},
+};
+
+#[cfg(not(target_os = "macos"))]
+fn tool_command(executable: &Path) -> Result<Command> {
+    let crate::executor::Executor::Wet(mut cmd) = crate::execution_context::RunType::Wet.execute(executable) else {
+        unreachable!()
+    };
+    cmd.stdin(Stdio::null());
+    Ok(cmd)
+}
 
 const MAX_INDEX: u64 = 64 * 1024 * 1024;
+#[cfg(target_os = "macos")]
 const CURL: &str = "/usr/bin/curl";
 const PUBLIC: [&str; 2] = [
     "https://charts.bitnami.com/bitnami",
@@ -38,73 +53,33 @@ fn valid_name(name: &str) -> bool {
 }
 
 fn read_regular(path: &Path) -> io::Result<Vec<u8>> {
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(O_NOFOLLOW | O_NONBLOCK)
-        .open(path)?;
-    let before = file.metadata()?;
-    if !before.is_file() || before.len() > MAX_INDEX {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "repository file is not regular or is too large",
-        ));
-    }
-    let mut source = file.take(MAX_INDEX + 1);
-    let mut data = Vec::new();
-    source.read_to_end(&mut data)?;
-    let after = source.into_inner().metadata()?;
-    if data.len() as u64 != before.len()
-        || (
-            before.len(),
-            before.mtime(),
-            before.mtime_nsec(),
-            before.ctime(),
-            before.ctime_nsec(),
-        ) != (
-            after.len(),
-            after.mtime(),
-            after.mtime_nsec(),
-            after.ctime(),
-            after.ctime_nsec(),
-        )
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "repository file changed while reading",
-        ));
-    }
-    Ok(data)
+    read_file(path, MAX_INDEX)
 }
 
 fn invoke(command: &mut Command) -> Result<Output> {
     // Listing failures can delegate. Keep the streams and exit status for the caller to classify.
+    crate::ctrlc::check()?;
     command.output_checked_with(|_| Ok(()))
 }
 
-fn native(helm: &Path, names: &[&str]) -> Result<()> {
-    let result = invoke(tool_command(helm)?.args(["repo", "update"]).args(names))?;
-    if names.is_empty()
-        && result.status.code() == Some(1)
-        && result.stdout.iter().all(u8::is_ascii_whitespace)
-        && String::from_utf8_lossy(&result.stderr).trim()
-            == "Error: no repositories found. You must add one before updating"
-    {
-        return Err(SkipStep("No configured Helm repositories".into()).into());
-    }
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(&result.stdout)?;
-    stdout.flush()?;
-    let mut stderr = io::stderr().lock();
-    stderr.write_all(&result.stderr)?;
-    stderr.flush()?;
+pub(crate) fn empty(output: &Output, accept_legacy: bool) -> bool {
+    output.status.code() == Some(1)
+        && ((output.stdout.trim_ascii().is_empty()
+            && output.stderr.trim_ascii() == b"Error: no repositories found. You must add one before updating")
+            || (accept_legacy
+                && output.stderr.trim_ascii().is_empty()
+                && output.stdout.trim_ascii() == b"no repositories found"))
+}
 
+pub(crate) fn verify_update(result: &Output) -> Result<()> {
+    crate::command::display_output(result)?;
     ensure!(
         result.status.success(),
         "Helm repository update exited with {}",
         result.status
     );
     static FAILED: LazyLock<Regex> = LazyLock::new(|| {
-        Regex::new(r"(?im)Unable to get an update|failed to fetch|^Error:").expect("valid Helm diagnostic pattern")
+        Regex::new(r"(?im)Unable to get an update|failed to fetch|^\s*Error:").expect("valid Helm diagnostic pattern")
     });
     ensure!(
         !FAILED.is_match(&result.stdout) && !FAILED.is_match(&result.stderr),
@@ -113,75 +88,101 @@ fn native(helm: &Path, names: &[&str]) -> Result<()> {
     Ok(())
 }
 
-fn validate_response(response: &str) -> Result<()> {
-    let mut lines = response.lines();
-    ensure!(lines.next() == Some("200"), "Unexpected Helm index HTTP response");
+fn native(helm: &Path, names: &[&str]) -> Result<()> {
+    let result = invoke(tool_command(helm)?.args(["repo", "update"]).args(names))?;
+    if names.is_empty() && empty(&result, false) {
+        return Err(SkipStep("No configured Helm repositories".into()).into());
+    }
+    verify_update(&result)
+}
+
+const INDEX_HOSTS: &[&str] = &["charts.bitnami.com", "repo.broadcom.com"];
+
+fn validate_response<'a>(metadata: &'a str, url: &str) -> Result<Option<&'a str>> {
+    let mut lines = metadata.lines();
+    let status = lines.next().unwrap_or_default();
     let scheme = lines.next();
     let host = lines.next();
+    let location = lines.next().unwrap_or_default();
     ensure!(lines.next().is_none(), "Unexpected Helm index HTTP response metadata");
     ensure!(
-        scheme == Some("https")
-            && host.is_some_and(|host| {
-                ["charts.bitnami.com", "repo.broadcom.com"]
-                    .iter()
-                    .any(|official| host.eq_ignore_ascii_case(official))
-            }),
-        "Helm index redirect left the official HTTPS hosts"
+        scheme == Some("https") && host.is_some_and(|host| url.split('/').nth(2) == Some(host)),
+        "Unexpected Helm index response origin"
     );
-    Ok(())
+    Ok(checked_redirect(status, location, INDEX_HOSTS)?)
 }
 
 fn fetch_index(curl: &Path, url: &str, limit: u64) -> Result<Option<File>> {
-    let mut body = tempfile::tempfile()?;
-    let mut response = tempfile::tempfile()?;
-    let mut child = tool_command(curl)?
-        .args([
-            "--disable",
-            "--silent",
-            "--fail",
-            "--location",
-            "--compressed",
-            "--proto",
-            "=https",
-            "--proto-redir",
-            "=https",
-            "--max-redirs",
-            "3",
-            "--connect-timeout",
-            "15",
-            "--max-time",
-            "90",
-            "--max-filesize",
-        ])
-        .arg(limit.to_string())
-        .args([
-            "--write-out",
-            "%{stderr}%{http_code}\\n%{urle.scheme}\\n%{urle.host}\\n",
-            "--",
-        ])
-        .arg(format!("{url}/index.yaml"))
-        .stdout(Stdio::piped())
-        .stderr(Stdio::from(response.try_clone()?))
-        .spawn_checked()?;
-    let stream = child.stdout.take().expect("piped curl output");
-    let copied = io::copy(&mut stream.take(limit + 1), &mut body);
-    // --max-filesize can apply to the compressed size. Bound the decoded stream ourselves.
-    if !matches!(copied, Ok(size) if size <= limit) {
-        let _ = child.kill();
+    let mut target = format!("{url}/index.yaml");
+    let started = Instant::now();
+    // curl's --location would contact every intermediate destination before
+    // reporting the final origin. Keep one deadline for all verified hops.
+    for _ in 0..=3 {
+        crate::ctrlc::check()?;
+        ensure!(trusted_https(&target, INDEX_HOSTS), "Unexpected Helm index source");
+        let remaining = 90u64.saturating_sub(started.elapsed().as_secs());
+        ensure!(remaining != 0, "Helm index transfer deadline exceeded");
+        let mut body = tempfile::tempfile()?;
+        let mut response = tempfile::tempfile()?;
+        let mut child = tool_command(curl)?
+            .args([
+                "--disable",
+                "--silent",
+                "--fail",
+                "--no-location",
+                "--globoff",
+                "--compressed",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                "3",
+                "--connect-timeout",
+                "15",
+                "--max-time",
+            ])
+            .arg(remaining.to_string())
+            .arg("--max-filesize")
+            .arg(limit.to_string())
+            .args([
+                "--write-out",
+                "%{stderr}%{http_code}\\n%{urle.scheme}\\n%{urle.host}\\n%{redirect_url}",
+                "--",
+            ])
+            .arg(&target)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::from(response.try_clone()?))
+            .spawn_checked()?;
+        let stream = child.stdout.take().expect("piped curl output");
+        let copied = io::copy(&mut stream.take(limit + 1), &mut body);
+        // --max-filesize can apply to the compressed size. Bound the decoded stream ourselves.
+        if !matches!(copied, Ok(size) if size <= limit) {
+            let _ = child.kill();
+        }
+        let status = child.wait()?;
+        crate::ctrlc::check()?;
+        ensure!(copied? <= limit, "Helm index exceeds the decoded size limit");
+        ensure!(
+            !matches!(status.code(), Some(51 | 58 | 59 | 60 | 77 | 82 | 83 | 90 | 91)),
+            "Helm index certificate verification failed"
+        );
+        if !status.success() {
+            println!("Helm: compressed freshness check unavailable; delegating to native Helm");
+            return Ok(None);
+        }
+        response.rewind()?;
+        let mut metadata = String::new();
+        response.take(1025).read_to_string(&mut metadata)?;
+        ensure!(metadata.len() <= 1024, "Helm index HTTP response metadata is too large");
+        if let Some(next) = validate_response(&metadata, &target)? {
+            target = next.to_owned();
+            continue;
+        }
+        body.rewind()?;
+        return Ok(Some(body));
     }
-    let status = child.wait()?;
-    ensure!(copied? <= limit, "Helm index exceeds the decoded size limit");
-    if !status.success() {
-        println!("Helm: compressed freshness check unavailable; delegating to native Helm");
-        return Ok(None);
-    }
-    response.rewind()?;
-    let mut metadata = String::new();
-    response.take(1025).read_to_string(&mut metadata)?;
-    ensure!(metadata.len() <= 1024, "Helm index HTTP response metadata is too large");
-    validate_response(&metadata)?;
-    body.rewind()?;
-    Ok(Some(body))
+    Err(eyre!("Too many Helm index redirects"))
 }
 
 fn unchanged_public_index(repo: &Repository, cache: &Path, curl: &Path, helm: &Path) -> Result<Option<String>> {
@@ -208,7 +209,7 @@ fn unchanged_public_index(repo: &Repository, cache: &Path, curl: &Path, helm: &P
     ensure!(
         parsed.status.success()
             && parsed.stderr.iter().all(u8::is_ascii_whitespace)
-            && serde_json::from_slice::<Vec<serde_json::Value>>(&parsed.stdout).is_ok(),
+            && crate::strict_json::decode::<Vec<serde_json::Value>>(&parsed.stdout).is_ok(),
         "Native Helm could not validate the current repository index"
     );
     ensure!(
@@ -225,7 +226,7 @@ fn run_with_tools(helm: &Path, curl: Option<&Path>) -> Result<()> {
         return native(helm, &[]);
     }
     let repos: Vec<Repository> =
-        serde_json::from_slice(&listing.stdout).map_err(|_| eyre!("Invalid Helm repository listing"))?;
+        crate::strict_json::decode(&listing.stdout).map_err(|_| eyre!("Invalid Helm repository listing"))?;
     if repos.is_empty() {
         // Helm's listing also returns [] when it cannot read or parse its configuration.
         return native(helm, &[]);
@@ -235,7 +236,7 @@ fn run_with_tools(helm: &Path, curl: Option<&Path>) -> Result<()> {
     for repo in &repos {
         let name = repo.name.as_str();
         ensure!(
-            valid_name(name) && seen.insert(name),
+            valid_name(name) && seen.insert(name.to_ascii_lowercase()),
             "Unsafe or duplicate Helm repository name"
         );
         names.push(name);
@@ -249,9 +250,17 @@ fn run_with_tools(helm: &Path, curl: Option<&Path>) -> Result<()> {
     let cache = PathBuf::from(std::str::from_utf8(&cache_info.stdout)?.trim());
     let config = PathBuf::from(std::str::from_utf8(&config_info.stdout)?.trim());
     ensure!(
-        cache.is_absolute() && config.is_absolute() && !cache.is_symlink(),
+        cache.is_absolute() && config.is_absolute(),
         "Unexpected Helm repository paths"
     );
+    match cache.symlink_metadata() {
+        Ok(meta) => ensure!(
+            meta.is_dir() && !crate::input::is_link(&meta),
+            "Unsafe Helm cache directory"
+        ),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return native(helm, &names),
+        Err(error) => return Err(error.into()),
+    }
     let config_before = read_regular(&config).wrap_err("Could not safely read Helm repository configuration")?;
     let mut pending = Vec::new();
     for repo in &repos {
@@ -282,12 +291,20 @@ fn run_with_tools(helm: &Path, curl: Option<&Path>) -> Result<()> {
     }
 }
 
-pub(super) fn run() -> Result<()> {
+#[cfg(target_os = "macos")]
+pub(crate) fn run() -> Result<()> {
     let curl = Path::new(CURL);
     run_with_tools(&resolve_tool("helm")?, curl.is_file().then_some(curl))
 }
 
-#[cfg(test)]
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn run() -> Result<()> {
+    let helm = crate::utils::require("helm")?;
+    let curl = crate::utils::which("curl")?;
+    run_with_tools(&helm, curl.as_deref())
+}
+
+#[cfg(all(test, unix))]
 mod tests {
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -317,7 +334,7 @@ mod tests {
                 br#"[{"name":"bitnami","url":"https://charts.bitnami.com/bitnami/"}]"#,
             )
             .unwrap();
-            fs::write(root.join("response"), b"200\nhttps\nrepo.broadcom.com\n").unwrap();
+            fs::write(root.join("response"), b"200\nhttps\ncharts.bitnami.com\n").unwrap();
             fs::write(root.join("native-code"), b"0\n").unwrap();
             fs::write(root.join("native-diagnostic"), b"").unwrap();
             let helm = Self::script(
@@ -403,6 +420,9 @@ if [ -e transfer-error ]; then exit 18; fi
         assert_eq!(fs::metadata(&index).unwrap().modified().unwrap(), modified);
         let arguments = fs::read_to_string(fixture.file("curl-args")).unwrap();
         assert!(arguments.starts_with("--disable\n"));
+        assert!(arguments.lines().any(|arg| arg == "--no-location"));
+        assert!(!arguments.lines().any(|arg| arg == "--location"));
+        assert!(arguments.contains("%{redirect_url}"));
         assert!(arguments.contains("--compressed\n--proto\n=https\n--proto-redir\n=https\n--max-redirs\n3\n"));
         assert!(arguments.contains("--connect-timeout\n15\n--max-time\n90\n--max-filesize\n67108864\n"));
         assert!(arguments.contains("%{http_code}\\n%{urle.scheme}\\n%{urle.host}\\n"));
@@ -460,7 +480,7 @@ if [ -e transfer-error ]; then exit 18; fi
             assert!(fixture.run().is_err());
             assert!(!fixture.file("native-calls").exists());
         }
-        fs::write(fixture.file("response"), b"200\nhttps\nrepo.broadcom.com\n").unwrap();
+        fs::write(fixture.file("response"), b"200\nhttps\ncharts.bitnami.com\n").unwrap();
         fs::write(fixture.file("parser-warning"), b"WARNING: corrupt index\n").unwrap();
         let error = fixture.run().unwrap_err().to_string();
         assert!(error.contains("could not validate"), "{error}");

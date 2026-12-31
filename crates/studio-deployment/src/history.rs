@@ -4,13 +4,14 @@ use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 use std::{
     collections::BTreeSet,
-    fs::{self, File, Metadata, OpenOptions},
+    fs::{self, File},
     io::{BufRead, BufReader, Read},
     path::{Path, PathBuf},
 };
 use studio_core::Target;
+use studio_core::input::is_link;
 
-const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
+pub(crate) const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_FILES: usize = 256;
 const MAX_EVENTS: usize = 2048;
@@ -74,17 +75,6 @@ fn real_directory(path: &Path) -> Result<Option<PathBuf>> {
         }
     }
 }
-fn is_link(metadata: &Metadata) -> bool {
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::MetadataExt;
-        metadata.file_attributes() & 0x400 != 0
-    }
-    #[cfg(not(windows))]
-    {
-        metadata.file_type().is_symlink()
-    }
-}
 fn history_in(data: &Path) -> Result<Vec<HistoryRecord>> {
     let Some(data_root) = real_directory(data)? else {
         return Ok(Vec::new());
@@ -146,39 +136,9 @@ fn open_history(path: &Path, root: &Path) -> Result<File> {
         "History file exceeds 32 MiB: {}",
         path.display()
     );
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(0x100); // O_NOFOLLOW
-    }
-    #[cfg(any(target_os = "linux", target_os = "android"))]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(linux_nofollow_flag(std::env::consts::ARCH)?);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::fs::OpenOptionsExt;
-        options.custom_flags(0x00200000); // FILE_FLAG_OPEN_REPARSE_POINT
-    }
-    let file = options
-        .open(path)
+    studio_core::input::verify_evidence_abi()?;
+    let file = studio_core::input::open(path, MAX_FILE_BYTES, studio_core::input::Access::LiveLog)
         .with_context(|| format!("Open history {}", path.display()))?;
-    let opened = file.metadata()?;
-    ensure!(
-        !is_link(&opened) && opened.is_file(),
-        "Opened history is not a regular file"
-    );
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        ensure!(
-            before.dev() == opened.dev() && before.ino() == opened.ino(),
-            "History file changed while opening"
-        );
-    }
     let after = fs::symlink_metadata(path)?;
     ensure!(
         !is_link(&after) && path.canonicalize()?.parent() == Some(root),
@@ -187,17 +147,8 @@ fn open_history(path: &Path, root: &Path) -> Result<File> {
     Ok(file)
 }
 
-#[cfg(any(target_os = "linux", target_os = "android", test))]
-fn linux_nofollow_flag(architecture: &str) -> Result<i32> {
-    // Linux/AOSP fcntl.h assigns different O_NOFOLLOW bits to ARM and x86.
-    match architecture {
-        "x86" | "x86_64" => Ok(0x20000),
-        "arm" | "aarch64" => Ok(0x8000),
-        _ => anyhow::bail!(
-            "No verified O_NOFOLLOW flag for Linux/Android architecture {architecture}"
-        ),
-    }
-}
+#[cfg(test)]
+use studio_core::input::linux_nofollow_flag;
 
 fn filename_timestamp(path: &Path) -> Result<u128> {
     let stem = path
@@ -333,7 +284,8 @@ fn read_record(
             "History has an incomplete trailing event; completion cannot be established"
         );
         ensure!(events < MAX_EVENTS, "History has too many events");
-        let value: Value = serde_json::from_slice(&line).context("Malformed history JSON event")?;
+        let value: Value = studio_core::json::parse::<{ usize::MAX }>(&line)
+            .context("Malformed history JSON event")?;
         let event = string(&value, "event")?;
         ensure!(!finished, "History has events after its final result");
         if events == 0 {
@@ -496,7 +448,9 @@ fn read_record(
                     };
                     format!(
                         "{program}\nargv: {}{environment}\n{}",
-                        serde_json::to_string(args)?,
+                        serde_json::to_string(&studio_core::diagnostics::arguments(
+                            args.iter().filter_map(Value::as_str)
+                        ))?,
                         string(&value, "warning")?
                     )
                 } else {
@@ -580,7 +534,8 @@ fn read_record(
                 task.evidence.push(HistoryEvidence {
                     event: event.into(),
                     state,
-                    detail,
+                    // Read the restart code above before hiding any historical payload.
+                    detail: studio_core::diagnostics::text(&detail).to_owned(),
                 });
             }
         }
@@ -713,12 +668,51 @@ mod tests {
         assert_eq!(r.status, "interrupted");
     }
     #[test]
+    fn older_history_is_filtered_only_for_display_after_reading_restart_status() {
+        let f = Fixture::new();
+        let mut action = intent();
+        action["args"] = serde_json::json!(["install", "--token", "fixture-old"]);
+        let path=f.write(vec![header(),inspected(),action,serde_json::json!({"event":"command_result","task_id":id(),"detail":"exit=0x8A150109; cancelled=false; timed_out=false\nstdout:\nCookie: fixture-old\nstderr:\n"})]);
+        let before = fs::read(&path).unwrap();
+        let record = history_in(&f.0).unwrap().remove(0);
+        assert!(record.restart_required && record.tasks[0].restart_required);
+        assert!(
+            record.tasks[0]
+                .evidence
+                .iter()
+                .all(|item| !item.detail.contains("fixture-old"))
+        );
+        assert_eq!(fs::read(path).unwrap(), before);
+    }
+
+    #[test]
     fn missing_directory_is_empty_and_no_directory_is_created() {
         let f = Fixture::new();
         assert!(history_in(&f.0).unwrap().is_empty());
         assert!(!f.0.join("deployment-history").exists());
         assert!(history_in(&f.0.join("missing")).unwrap().is_empty());
     }
+    #[test]
+    fn duplicate_keys_cannot_mask_historical_events_or_nested_evidence() {
+        let f = Fixture::new();
+        let path = f.write(vec![header(), inspected()]);
+        let text = fs::read_to_string(&path).unwrap();
+        assert!(history_in(&f.0).is_ok());
+        for altered in [
+            text.replacen(
+                r#""event":"plan""#,
+                r#""event":"finished","ev\u0065nt":"plan""#,
+                1,
+            ),
+            text.replacen(r#""title":"#, r#""t\u0069tle":"another title","title":"#, 1),
+        ] {
+            assert_ne!(text, altered);
+            fs::write(&path, &altered).unwrap();
+            assert!(history_in(&f.0).is_err());
+            assert_eq!(fs::read_to_string(&path).unwrap(), altered);
+        }
+    }
+
     #[test]
     fn malformed_incomplete_and_false_success_are_errors() {
         let f = Fixture::new();

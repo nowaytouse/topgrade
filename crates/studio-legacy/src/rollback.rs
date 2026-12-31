@@ -29,16 +29,19 @@ pub struct RollbackJournal {
     pub actions: Vec<RollbackAction>,
     #[serde(skip)]
     path: PathBuf,
+    #[serde(skip)]
+    reviewed: Option<Vec<u8>>,
 }
 
 impl RollbackJournal {
     pub fn create(profile_version: &str) -> anyhow::Result<Self> {
         let directory = journal_directory();
+        studio_core::input::absolute_directory_path(&directory)?;
         crate::utils::reject_links(&directory)?;
         std::fs::create_dir_all(&directory)?;
         let stamp = chrono::Local::now().format("%Y%m%d-%H%M%S-%3f");
         let path = directory.join(format!("rollback-{stamp}.json"));
-        let journal = Self {
+        let mut journal = Self {
             schema_version: 1,
             created_at: chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
             profile_version: profile_version.to_string(),
@@ -46,6 +49,7 @@ impl RollbackJournal {
             restored: false,
             actions: Vec::new(),
             path,
+            reviewed: None,
         };
         journal.save()?;
         Ok(journal)
@@ -53,6 +57,8 @@ impl RollbackJournal {
 
     pub fn load_latest() -> anyhow::Result<Self> {
         let directory = journal_directory();
+        studio_core::input::absolute_directory_path(&directory)?;
+        crate::utils::reject_links(&directory)?;
         let mut paths = std::fs::read_dir(&directory)?
             .filter_map(Result::ok)
             .map(|entry| entry.path())
@@ -73,11 +79,13 @@ impl RollbackJournal {
     }
 
     pub fn load(path: &Path) -> anyhow::Result<Self> {
-        let mut journal: Self = serde_json::from_slice(&std::fs::read(path)?)?;
+        let bytes = crate::utils::read_bytes_bounded(path)?;
+        let mut journal: Self = studio_core::json::decode(&bytes)?;
         if journal.schema_version != 1 {
             anyhow::bail!("不支持的回滚账本版本：{}", journal.schema_version);
         }
         journal.path = path.to_path_buf();
+        journal.reviewed = Some(bytes);
         Ok(journal)
     }
 
@@ -141,8 +149,19 @@ impl RollbackJournal {
         &self.path
     }
 
-    fn save(&self) -> anyhow::Result<()> {
-        crate::utils::write_atomic(&self.path, &serde_json::to_vec_pretty(self)?)?;
+    fn save(&mut self) -> anyhow::Result<()> {
+        let bytes = serde_json::to_vec_pretty(self)?;
+        anyhow::ensure!(
+            bytes.len() as u64 <= crate::utils::MAX_CONFIG_BYTES,
+            "Rollback journal exceeds 4 MiB"
+        );
+        studio_core::output::publish(
+            &self.path,
+            &bytes,
+            studio_core::output::Policy::Reviewed(self.reviewed.as_deref()),
+            |_| crate::utils::reject_links(&self.path),
+        )?;
+        self.reviewed = Some(bytes);
         Ok(())
     }
 }
@@ -185,6 +204,7 @@ mod tests {
             restored: false,
             actions: Vec::new(),
             path: path.clone(),
+            reviewed: None,
         };
         let action = RollbackAction::RegistryDword {
             hive: RegistryHive::CurrentUser,
@@ -205,8 +225,41 @@ mod tests {
     }
 
     #[test]
+    fn reviewed_journal_refuses_an_external_change_without_overwriting_it() {
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
+            "studio-rollback-guard-{}-{}.json",
+            std::process::id(),
+            std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos()
+        ));
+        let original = r#"{"schema_version":1,"created_at":"fixture","profile_version":"2.2.0","completed":false,"actions":[]}"#;
+        std::fs::write(&path, original).unwrap();
+        let mut journal = RollbackJournal::load(&path).unwrap();
+        let other = original.replace("fixture", "changed");
+        std::fs::write(&path, &other).unwrap();
+        assert!(journal.finish().is_err());
+        assert!(!journal.completed);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        let mut fresh = RollbackJournal::load(&path).unwrap();
+        fresh.reviewed = None;
+        assert!(fresh.finish().is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), other);
+        std::fs::write(
+            &path,
+            original.replace(r#""actions":[]"#, r#""actions":[],"act\u0069ons":[]"#),
+        )
+        .unwrap();
+        assert!(RollbackJournal::load(&path).is_err());
+        std::fs::File::create(&path)
+            .unwrap()
+            .set_len(crate::utils::MAX_CONFIG_BYTES + 1)
+            .unwrap();
+        assert!(RollbackJournal::load(&path).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn journal_keeps_only_the_first_value_for_each_registry_key() {
-        let path = std::env::temp_dir().join(format!(
+        let path = std::env::temp_dir().canonicalize().unwrap().join(format!(
             "ltsc-rollback-test-{}-{}.json",
             std::process::id(),
             std::time::SystemTime::now()
@@ -222,6 +275,7 @@ mod tests {
             restored: false,
             actions: Vec::new(),
             path: path.clone(),
+            reviewed: None,
         };
         journal.save().unwrap();
         let first = RollbackAction::RegistryDword {

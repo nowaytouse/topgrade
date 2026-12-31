@@ -2,9 +2,9 @@
 
 简体中文 · [English](README.en.md)
 
-用 Rust 构建的 macOS 与 Windows 开发环境备份、配置工作台。两端均可采集本机开发工具并选择 mise 核心运行时重部署；macOS 另有 Homebrew Bundle、NPM 全局包与 VS Code 扩展重部署，Windows 提供 WinGet、Cargo、uv、Pip、NPM 和 VS Code 的可信任务。Windows LTSC 系统设置继续作为独立区域，Linux 可载入、预览和导出。
+用 Rust 构建的开发环境备份与配置工作台。macOS、Windows 和 Linux 均可在环境配置页审核并部署 Rust 工具链、uv 命令工具和 mise 核心运行时。三平台都支持备份本机 Cargo、uv、npm 全局包和 VS Code 扩展。三平台还可从本平台的完整清单中选包重部署 npm 和 VS Code 扩展。macOS 另有 Homebrew Bundle，Windows 提供 WinGet、Cargo、uv、Pip、NPM 和 VS Code 的可信任务。Windows LTSC 系统设置继续作为独立区域，Linux 可载入备份、预览 Windows 方案和导出。
 
-当前开发基线为 **0.10.0**；更名及后续改进记录在 **Unreleased**，不会随每轮对话递增版本。正式版本只在经过审查的发布检查点确定，规则见[版本与发布](docs/RELEASING.md)。
+当前开发基线为 **0.11.0**。后续改进记录在 **Unreleased**。正式版本只在经过审查的发布检查点确定，规则见[版本与发布](docs/RELEASING.md)。
 
 将多个上游的配置和软件选择整合为同一套 Rust 清单、配置档案、计划与执行流程。系统设置提供 58 个选项，覆盖 40 组独立设置；另有 234 个 WinGet 软件包、63 个开发工具/Python包/扩展、7 个 Windows 可选功能、4 个系统维护任务、4 个存储分析/优化任务，以及五组16个插电电源选项。所有选择默认关闭。
 
@@ -34,13 +34,17 @@ Mac 还可按 Rust、Python、Web 用途准备基础依赖，按钮说明列出�
 
 备份页按“获取工具清单 → 检查范围并保存 → 选择后续流程”引导，持续显示完整、部分、未找到、失败的来源数；清单不完整时仍可保存已有记录。成功换一份清单会清除旧搜索与相关待审选择，载入失败或任务忙碌时保留原工作。后续入口按本机和清单平台提示 Mac 配置或 Windows 映射，载入与进入审核都不自动安装。
 
-环境备份页在 macOS 采集 Homebrew formula/cask、Cargo、uv、NPM 全局包、VS Code 扩展；Windows 采集 Cargo、uv、NPM、一个已注册标准 CPython 可见的 Pip 分发、VS Code 扩展及 Scoop 清单。mise core 已安装运行时在环境配置页单独只读采集；可选择显示版本并保存为严格请求，作为后续重部署备份。采集使用本地有界命令，不安装、更新或引导工具。每类来源显示完整、未找到或失败；失败和取消保留上次结果，未找到不等于软件已卸载。Windows 软件全集、所有 Python 环境和项目依赖不在备份范围内。
+Linux 在环境备份页采集 Cargo、uv、用户前缀下的 npm 全局包和 VS Code 稳定版扩展，兼容早期只包含 Cargo 和 uv 的清单。macOS 采集 Homebrew formula/cask、Cargo、uv、NPM 全局包、VS Code 扩展；Windows 采集 Cargo、uv、NPM、一个已注册标准 CPython 可见的 Pip 分发、VS Code 扩展及 Scoop 清单。mise core 已安装运行时在环境配置页单独只读采集；可选择显示版本并保存为严格请求，作为后续重部署备份。采集使用本地有界命令，不安装、更新或引导工具。每类来源显示完整、未找到或失败；失败和取消保留上次结果，未找到不等于软件已卸载。Windows 软件全集、所有 Python 环境和项目依赖不在备份范围内。
 
-环境配置页提供 macOS 基础工具一键预选和 Windows 用途方案入口；它们只准备待审选择，不会跳过变更计划的核对与确认。采集后可搜索、保存新 JSON 备份、重新载入，再进入环境配置：Mac 选择基础工具或备份中的 Homebrew 项目，审核生成的 Brewfile，导出或明确在本机配置；mise 可在 macOS/Windows 安装选中的核心运行时。Windows 从备份审核可信任务，也可选择现有混合组合和软件目录；迁移初始不勾选。mise 安装不会修改 Shell 激活或项目/全局配置，完成后导出的固定版 mise.toml 与锁文件需一并审核和放入目标项目。只有完整采集的来源参与映射；包版本保留为观测信息，不被偷换成 Windows 版本锁定。备份只包含工具清单和版本，不复制二进制、项目、密钥、配置文件或虚拟环境，也不是一键精确还原。文件保留在本地，不上传 GitHub。Mac 执行前需保存并审核 Homebrew 清单，使用私有生成的 Brewfile，先 Bundle install --no-upgrade，再独立 check；依赖仍可能改变，没有自动回滚。Cargo 可在 Mac 按审核目录选择滚动版、精确版本或固定上游 Git HEAD 重部署；VS Code 扩展可从完整 Mac 清单逐项选取，精确版本或 Marketplace 当前版本重部署并回读默认稳定版配置文件。扩展具有与 VS Code 相同的权限且无法自动回滚；扩展部署本身不恢复编辑器设置或账号。另有独立的编辑器设置档案：支持 VS Code 稳定版、Insiders 与 Cursor 的默认用户配置，覆盖 macOS/Windows/Linux 的 21 项通用白名单 JSONC 合并，由用户逐项审核；不迁移工作区/命名 Profile、扩展账号、密钥或代理。NPM 可从已保存的 Mac 清单逐项恢复精确版本或自选 dist-tag；安装脚本关闭并回读核验。可单独导出选中 Windows 软件的原生 WinGet JSON，跨工具档案继续保留其他提供程序。完整范围见[环境备份说明](docs/MAC_BACKUP.md)与[成熟项目接入契约](docs/ENVIRONMENT_SOURCES.md)。
+环境配置页提供 macOS 基础工具一键预选和 Windows 用途方案入口；它们只准备待审选择，不会跳过变更计划的核对与确认。采集后可搜索、保存新 JSON 备份、重新载入，再进入环境配置：Mac 选择基础工具或备份中的 Homebrew 项目，审核生成的 Brewfile，导出或明确在本机配置；mise 可在三个平台安装选中的核心运行时。Windows 从备份审核可信任务，也可选择现有混合组合和软件目录；迁移初始不勾选。mise 安装不会修改 Shell 激活或项目/全局配置，完成后导出的固定版 mise.toml 与锁文件需一并审核和放入目标项目。只有完整采集的来源参与映射；包版本保留为观测信息，不被偷换成 Windows 版本锁定。备份只包含工具清单和版本，不复制二进制、项目、密钥、配置文件或虚拟环境，也不是一键精确还原。文件保留在本地，不上传 GitHub。Mac 执行前需保存并审核 Homebrew 清单，使用私有生成的 Brewfile，先 Bundle install --no-upgrade，再独立 check；依赖仍可能改变，没有自动回滚。三平台都可按 Cargo 审核目录选择滚动版、精确版本或固定上游 Git HEAD 重部署。已安装的完整提交、来源和程序记录一致时跳过重复构建；VS Code 扩展可从完整 Mac 清单逐项选取，精确版本或 Marketplace 当前版本重部署并回读默认稳定版配置文件。扩展具有与 VS Code 相同的权限且无法自动回滚；扩展部署本身不恢复编辑器设置或账号。另有独立的编辑器设置档案：支持 VS Code 稳定版、Insiders 与 Cursor 的默认用户配置，覆盖 macOS/Windows/Linux 的 21 项通用白名单 JSONC 合并，由用户逐项审核；不迁移工作区/命名 Profile、扩展账号、密钥或代理。NPM 可从已保存的 Mac 清单逐项恢复精确版本或自选 dist-tag；安装脚本关闭并回读核验。可单独导出选中 Windows 软件的原生 WinGet JSON，跨工具档案继续保留其他提供程序。完整范围见[环境备份说明](docs/MAC_BACKUP.md)与[成熟项目接入契约](docs/ENVIRONMENT_SOURCES.md)。
 
 ## 更新中心与 Topgrade 环境迁移
 
+Topgrade 默认冻结受管的 Krita 自动更新。要恢复已选的更新步骤，在引擎配置的 `[misc]` 下设置 `krita_updates = true`。移除此项或设为 `false` 可重新冻结。冻结期间，Topgrade 保留已安装的 Krita 和自定义配置。适用范围见[更新中心说明](docs/TOPGRADE_MAINTENANCE.md)。
+
 在 Apple Silicon macOS 上，「更新中心」读取 Topgrade 引擎自己的步骤目录。六项可在 GUI 审核后直接执行，其余步骤和本机托管任务可搜索或复制终端预演命令。Homebrew 本机清单可查看已安装的 Formula、Cask、链接及固定版本。执行记录独立可查。详细运行和回退说明见 [Topgrade 更新中心](docs/TOPGRADE_MAINTENANCE.md)。
+
+Linux 默认打开环境页。侧栏的「更新中心」可按需读取本机 Linuxbrew 清单，在已安装软件中搜索并查看版本、链接和固定状态。这里不执行升级，维护任务在终端使用 `topgrade` 运行。支持范围与预演示例见[三平台维护路径](docs/TOPGRADE_MAINTENANCE.md#三平台维护路径)。
 
 Windows 的同一入口可读取和搜索 WinGet 导出的本机软件、来源和版本。对身份明确的官方社区包提供单包核对和终端升级命令。软件部署、系统配置、维护与执行记录沿用原有的审核流程。WinGet 匹配清单的范围及 Windows LTSC 的设备验收要求见 [跨平台更新中心](docs/TOPGRADE_MAINTENANCE.md)。
 
@@ -54,11 +58,11 @@ Windows 的同一入口可读取和搜索 WinGet 导出的本机软件、来源�
 
 环境配置页新增 Homebrew 的补齐、滚动更新和 HEAD 三种策略。HEAD 使用原生安装/更新命令并独立读取已安装渠道，不能只靠普通 Bundle 存在检查；稳定版链接冲突会停止。所有策略先保存基线与请求，不强制切换、清理或卸载。滚动更新使用当前本地配方元数据，不保证网络此刻最新版本。
 
-同一页提供 macOS/Windows 共用的 Rust 工具链重部署：读取已安装渠道，选择 stable、beta、nightly、精确版本或按日期 nightly，保存/载入请求，审核后明确安装。使用标准位置现有 rustup 和已有官方默认工具链；安装 minimal profile、不自更新，独立核对安装身份、默认工具链未变及实际编译器版本/完整提交标识/日期，持久化结果后才显示成功。额外 targets、自定义组件、任意 Git URL 与首次 rustup 引导不在本轮范围。
+同一页可在三平台重部署 Rust 工具链。读取已安装渠道，选择 stable、beta、nightly、精确版本或按日期 nightly，保存/载入请求，审核后明确安装。使用标准位置现有 rustup 和已有官方默认工具链；安装 minimal profile、不自更新，独立核对安装身份、默认工具链未变及实际编译器版本/完整提交标识/日期，持久化结果后才显示成功。额外 targets、自定义组件、任意 Git URL 与首次 rustup 引导不在本轮范围。
 
 所选请求可以导出原生 rust-toolchain.toml、Rust mise.toml、mise core 运行时请求与锁定结果，配合现有 Brewfile、WinGet 清单组成多个成熟项目的实际交换入口。mise core 仅管理经核对的运行时，不导入任意配置、插件或任务；锁文件不覆盖项目依赖和完整构建输入。
 
-Python 工具区新增 macOS/Windows 共用的 uv 命令行工具重部署：读取 uv 清单，逐项选择固定版本或滚动最新版，保存/载入请求并回读安装结果。只管理所选独立 PyPI 命令工具；需要本机已有 uv 和 Python，pipx、项目依赖与 Python 运行时不自动导入。见[重部署契约](docs/REDEPLOYMENT.md)与[成熟项目接入取舍](docs/ENVIRONMENT_SOURCES.md)。
+Python 工具区可在三平台重部署 uv 命令工具。读取 uv 清单，逐项选择固定版本或滚动最新版，保存/载入请求并回读安装结果。只管理所选独立 PyPI 命令工具；需要本机已有 uv 和 Python，pipx、项目依赖与 Python 运行时不自动导入。见[重部署契约](docs/REDEPLOYMENT.md)与[成熟项目接入取舍](docs/ENVIRONMENT_SOURCES.md)。
 
 ## 开发网络环境
 
@@ -66,7 +70,7 @@ Python 工具区新增 macOS/Windows 共用的 uv 命令行工具重部署：读
 
 网络页先选择连接方式，再核对并启用；软件源位于高级折叠区，草稿摘要和真实适用范围保持可见。启用前会在写锁内检查已启用方案是否仍与审核时一致；其他实例或外部工具改变有效设置后，本次启用会停止，需重新读取、审核和确认，避免旧草稿覆盖较新的设置。
 
-网络方案实际接入本应用的 Homebrew、rustup、mise、uv、macOS Cargo，以及 Windows Cargo/npm/Pip/uv 部署。每次任务固定一份配置，传入真实参数与子进程环境，并写入部署证据；保持 npm 禁脚本、Pip wheel-only 等既有保护。它不修改系统代理、DNS、VPN、SSH、WinGet、DISM 或 VS Code 网络，也不提供网络隔离。官方 Cargo 请求仍可能受已有本地 source 配置影响；自定义 mirror 使用明确 source replacement。详见[网络配置范围与原生契约](docs/NETWORK.md)。
+网络方案实际接入本应用的 Homebrew、rustup、mise、uv、Cargo、npm 与 Windows Pip 部署。每次任务固定一份配置，传入真实参数与子进程环境，并写入部署证据；保持 npm 禁脚本、Pip wheel-only 等既有保护。它不修改系统代理、DNS、VPN、SSH、WinGet、DISM 或 VS Code 网络，也不提供网络隔离。官方 Cargo 请求仍可能受已有本地 source 配置影响；自定义 mirror 使用明确 source replacement。详见[网络配置范围与原生契约](docs/NETWORK.md)。
 
 ## 配置覆盖
 
@@ -98,7 +102,7 @@ Windows 开发环境提供Cargo、uv、Pip、NPM和Microsoft VS Code五个实际
 
 目录来自固定WinUtil版本的全部234个有效WinGet包标识，排除了两个msstore来源项。软件实际版本、操作系统兼容性、硬件、许可和安装条件由执行时的来源与安装器检查；目录可选不等于已在LTSC设备验收。每次执行/检查最多128个部署任务，较大选择可保存/导出后拆分操作。
 
-NPM仅使用官方Node.js安装中的node.exe与随附npm-cli.js，以固定的当前用户`%APPDATA%\npm`为前缀。检查和安装使用相同前缀与官方registry，不读取用户npm配置，不修改PATH、镜像或项目依赖，并禁用生命周期脚本。已安装包保留；结果核对精确包身份和版本，不能替代命令运行验收。目录中的全局工具适合独立使用，项目应继续锁定自己的依赖。较大的档案可以完整保存/导出；超过128个部署任务时，界面提示拆分并禁止启动执行。
+NPM仅使用官方Node.js安装中的node.exe与随附npm-cli.js，以固定的当前用户`%APPDATA%\npm`为前缀。检查和安装使用相同前缀，默认使用官方 registry，明确启用的应用网络方案可切换来源，不读取用户npm配置，不修改PATH、镜像或项目依赖，并禁用生命周期脚本。已安装包保留；结果核对精确包身份和版本，不能替代命令运行验收。目录中的全局工具适合独立使用，项目应继续锁定自己的依赖。较大的档案可以完整保存/导出；超过128个部署任务时，界面提示拆分并禁止启动执行。
 
 ## Pip 与 Python 数据环境
 
@@ -141,15 +145,15 @@ Pip任务使用已安装、注册的64位标准CPython 3.11–3.14，明确显�
 - 软件安装和系统任务另存持久执行历史，写入前记意图、结束后检查结果；执行历史不冒充卸载或系统修复回滚。
 - 后台任务支持协作式取消，保留已执行部分的恢复信息。
 
-macOS与Windows均有本机开发清单采集入口，Mac可明确执行Homebrew Bundle配置；Windows配置部分在macOS/Linux仍为交互预览，不能修改Windows，也不会把预览结果显示为Windows系统检测结果。Windows 端按真实版本和版本编号检查兼容性；当前只开放 19044 与 26100 的 LTSC 客户端，不将普通家庭版、专业版或服务器当作已支持目标。
+macOS、Windows 与 Linux 均有本机开发清单采集入口，Mac可明确执行Homebrew Bundle配置；Windows配置部分在macOS/Linux仍为交互预览，不能修改Windows，也不会把预览结果显示为Windows系统检测结果。Windows 端按真实版本和版本编号检查兼容性；当前只开放 19044 与 26100 的 LTSC 客户端，不将普通家庭版、专业版或服务器当作已支持目标。
 
 ## 多项目如何融合
 
 | 来源 | 本项目吸收的能力 | 整合方式 |
 | --- | --- | --- |
 | [Homebrew Bundle](https://github.com/Homebrew/brew) | Mac工具声明与配置 | 生成受限Brewfile，原生安装与独立检查；不执行任意导入脚本 |
-| [rustup](https://github.com/rust-lang/rustup) | macOS/Windows Rust 渠道与固定版本重部署 | 原生安装、默认保护、工具链身份与实际 rustc 版本/提交回读 |
-| [mise](https://github.com/jdx/mise) | 原生 Rust 工具链声明及 macOS/Windows 核心运行时重部署 | 受限 core 清单、精确/渠道请求、跨平台锁定、locked 安装与回读；不导入配置、插件或任务 |
+| [rustup](https://github.com/rust-lang/rustup) | 三平台 Rust 渠道与固定版本重部署 | 原生安装、默认保护、工具链身份与实际 rustc 版本/提交回读 |
+| [mise](https://github.com/jdx/mise) | 原生 Rust 工具链声明及 三平台核心运行时重部署 | 受限 core 清单、精确/渠道请求、跨平台锁定、locked 安装与回读；不导入配置、插件或任务 |
 | [WinGet](https://github.com/microsoft/winget-cli) | Windows软件身份、安装及原生清单交换 | 可信任务执行与选中软件的packages schema2.0导出 |
 | [LTSC_Tools_Backup](https://github.com/nowaytouse/LTSC_Tools_Backup) | SetupProfile 迁移、Mac 清单映射、Cargo/uv/VS Code 工作流，以及选择与恢复设计 | 能力已映射到同一混合工作区；旧仓库已归档，历史与来源保留在本项目 |
 | [WinUtil](https://github.com/ChrisTitusTech/winutil) | 固定版本的 234 个 WinGet 软件标识，以及拆分审查的隐私和桌面偏好 | 软件与配置进入同一份清单，由原生 Rust 引擎执行 |
@@ -166,7 +170,7 @@ macOS与Windows均有本机开发清单采集入口，Mac可明确执行Homebrew
 cargo run -p devenv-studio
 ```
 
-本地打包需要 Python 3.11 或更新版本。需要应用包时，在完成构建后运行 `python3 scripts/package_macos.py --profile debug`。它首先生成 `target/dist/Topgrade 0.10.0.app`；同名产物已存在时，使用 `Topgrade 0.10.0-preview-<UTC>.app` 保存新的预览，保留旧包。这个时间标签用于区分构建，不递增发布版本；源码提交标识用于追溯实际代码，签名和公证另行处理。
+本地打包需要 Python 3.11 或更新版本。需要应用包时，在完成构建后运行 `python3 scripts/package_macos.py --profile debug`。它首先生成 `target/dist/Topgrade 0.11.0.app`。同名产物已存在时，使用 `Topgrade 0.11.0-preview-<UTC>.app` 保存新的预览，保留旧包。这个时间标签用于区分构建，不递增发布版本。源码提交标识用于追溯实际代码，签名和公证另行处理。
 
 开发截图使用 `cargo run -p devenv-studio -- --screenshot preview.png`。此入口用内置清单和默认界面数据渲染，屏蔽交互，只在指定的新路径保存 PNG。用户偏好、网络配置、工具探测和恢复记录都不会进入截图会话。
 
@@ -213,7 +217,7 @@ sudo apt-get install libxkbcommon-dev libwayland-dev libegl1-mesa-dev libfontcon
 
 ## 开发与交付
 
-本地安装 [Smart Build](https://github.com/nowaytouse/smart-build) 0.6.0 或更高版本。发布任务单独使用 `.github/smart-build-revision` 中的提交。
+本地安装 [Smart Build](https://github.com/nowaytouse/smart-build) 0.12.1 或更高版本。发布任务单独使用 `.github/smart-build-revision` 中的提交。
 
 ```sh
 cargo fmt --all -- --check

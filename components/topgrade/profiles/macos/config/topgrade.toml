@@ -1,4 +1,5 @@
 [misc]
+# Krita Next stays frozen until you explicitly set krita_updates = true here.
 assume_yes = true
 ask_retry = false
 auto_retry = 1
