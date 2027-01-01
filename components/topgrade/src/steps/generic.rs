@@ -44,6 +44,8 @@ use crate::{
     terminal::print_warning,
 };
 
+#[cfg(target_os = "macos")]
+mod cargo_linkage;
 mod cargo_output;
 mod cursor_output;
 mod editor_update;
@@ -62,7 +64,7 @@ pub fn run_cargo_update(ctx: &ExecutionContext) -> Result<()> {
     let cargo_dir = env::var_os("CARGO_HOME")
         .map_or_else(|| HOME_DIR.join(".cargo"), PathBuf::from)
         .require()?;
-    require("cargo").or_else(|_| {
+    let cargo = require("cargo").or_else(|_| {
         require_option(
             cargo_dir.join("bin/cargo").if_exists(),
             String::from("No cargo detected"),
@@ -88,7 +90,14 @@ pub fn run_cargo_update(ctx: &ExecutionContext) -> Result<()> {
         return Err(SkipStep(message).into());
     };
 
+    #[cfg(target_os = "macos")]
+    cargo_linkage::repair(ctx, &cargo, &cargo_dir, &cargo_update)?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = cargo;
+
     let mut command = ctx.execute(cargo_update);
+    #[cfg(target_os = "macos")]
+    command.env("LIBGIT2_NO_PKG_CONFIG", "1");
     command
         .args(["install-update", "--all"])
         .arg_if(ctx.config().cargo_update_git(), "--git")
