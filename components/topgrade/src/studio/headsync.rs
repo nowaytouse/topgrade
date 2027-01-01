@@ -403,42 +403,12 @@ impl Headsync {
         // HEAD revision equality does not establish that its linked provider
         // still exports the dylib names the binary was built against.
         self.repair_protobuf_consumers(installed)?;
+        self.prepare_libgit2(installed, pins)?;
         // Normalize the active provider before any managed consumer can be
         // rebuilt. Install an outdated zvbi separately, never in the same
         // batch as FFmpeg: Homebrew otherwise starts configure immediately.
         self.prepare_zvbi(installed, pins)?;
         if has_compatibility_llvm {
-            // Brewed Cargo loads libgit2 during LLVM verification. Update its consumer bottle
-            // before another formula can replace llhttp with an ABI the old bottle cannot load.
-            if installed
-                .iter()
-                .any(|f| matches!(f.as_str(), "rust" | "homebrew/core/rust"))
-                && let Some(libgit2) = installed
-                    .iter()
-                    .find(|f| matches!(f.as_str(), "libgit2" | "homebrew/core/libgit2"))
-                && !pins.iter().any(|f| basename(f) == "libgit2")
-            {
-                let pending = self.outdated(&[libgit2])?;
-                if !pending.is_empty() {
-                    println!("Updating Homebrew Cargo dependency {libgit2} before LLVM verification");
-                    let prefix = command_path(self.brew(&["--prefix"]))?;
-                    self.prefetch_formulae(&prefix, &pending)?;
-                    self.apply_formula_batch(
-                        &prefix,
-                        &[libgit2],
-                        &[
-                            ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
-                            ("HOMEBREW_NO_AUTOREMOVE", "1"),
-                        ],
-                        || {},
-                    )
-                    .wrap_err_with(|| format!("Homebrew upgrade of {libgit2} failed"))?;
-                    ensure!(
-                        self.outdated(&[libgit2])?.is_empty(),
-                        "{libgit2} remains outdated after its upgrade"
-                    );
-                }
-            }
             self.update_llvm(super::Step::LlvmStable)?;
         }
         ensure!(
@@ -530,6 +500,58 @@ impl Headsync {
             }
         }
         Ok(incomplete)
+    }
+
+    fn prepare_libgit2(&self, installed: &[String], pins: &[String]) -> Result<()> {
+        if !installed.iter().any(|name| basename(name) == "libgit2") {
+            return Ok(());
+        }
+        // Upgrade consumers first so a libgit2 ABI change cannot strand brewed Cargo.
+        let consumers = names(&command_text(self.brew(&[
+            "uses",
+            "--installed",
+            "--formula",
+            "libgit2",
+        ]))?)?;
+        if consumers.is_empty() {
+            return Ok(());
+        }
+        let candidates: Vec<_> = consumers.iter().map(String::as_str).collect();
+        let pending = self.outdated(&candidates)?;
+        ensure!(
+            !pending
+                .iter()
+                .any(|name| pins.iter().any(|pin| basename(pin) == basename(name))),
+            "A pinned libgit2 consumer needs an update before Homebrew maintenance"
+        );
+        if !pending.is_empty() {
+            println!(
+                "Updating libgit2 consumers before Homebrew providers: {}",
+                pending.join(", ")
+            );
+            let prefix = command_path(self.brew(&["--prefix"]))?;
+            self.prefetch_formulae(&prefix, &pending)?;
+            let batch: Vec<_> = pending.iter().map(String::as_str).collect();
+            self.apply_formula_batch(
+                &prefix,
+                &batch,
+                &[
+                    ("HOMEBREW_NO_INSTALLED_DEPENDENTS_CHECK", "1"),
+                    ("HOMEBREW_NO_AUTOREMOVE", "1"),
+                ],
+                || {},
+            )?;
+        }
+        let linkage = self
+            .brew(&["linkage", "--test"])
+            .args(&consumers)
+            .envs([("LANG", "C"), ("LC_ALL", "C")])
+            .output_checked_with(|_| Ok(()))?;
+        ensure!(
+            !super::diagnostics::linkage_failed(&linkage),
+            "libgit2 consumers still have broken linkage; repair them before upgrading providers"
+        );
+        Ok(())
     }
 
     fn prepare_zvbi(&self, installed: &[String], pins: &[String]) -> Result<()> {

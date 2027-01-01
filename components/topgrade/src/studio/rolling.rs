@@ -17,7 +17,7 @@ use std::{
 };
 
 use chrono::Local;
-use color_eyre::eyre::{Context, Result, ensure};
+use color_eyre::eyre::{Context, ContextCompat, Result, ensure};
 use nix::libc::{O_NOFOLLOW, O_NONBLOCK};
 use serde::{Deserialize, Serialize};
 
@@ -186,6 +186,37 @@ fn cargo_failure(output: &process::Output) -> (Status, &'static str) {
     (status, reason)
 }
 
+fn cargo_git_names(lock: &str) -> Result<BTreeSet<String>> {
+    let lock: toml::Value = toml::from_str(lock).wrap_err("Invalid Cargo lockfile")?;
+    let packages = lock
+        .get("package")
+        .and_then(toml::Value::as_array)
+        .context("Missing Cargo packages")?;
+    let mut names = BTreeSet::new();
+    for package in packages {
+        if package
+            .get("source")
+            .and_then(toml::Value::as_str)
+            .is_some_and(|s| s.starts_with("git+"))
+        {
+            let name = package
+                .get("name")
+                .and_then(toml::Value::as_str)
+                .context("Missing Cargo package name")?;
+            ensure!(
+                !name.is_empty()
+                    && !name.starts_with('-')
+                    && name
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+                "Invalid Cargo package name"
+            );
+            names.insert(name.to_owned());
+        }
+    }
+    Ok(names)
+}
+
 fn run_cargo(
     executable: &Path,
     root: &Path,
@@ -196,6 +227,37 @@ fn run_cargo(
     let _guard = CARGO_LOCK
         .lock()
         .map_err(|_| color_eyre::eyre::eyre!("Cargo update lock was poisoned"))?;
+    let lock = root.join("Cargo.lock");
+    let edge = args.windows(2).any(|pair| pair == ["--recursive", "true"]);
+    if edge && lock.try_exists()? {
+        let content = files::read(&lock, crate::project_cache::MAX_DEPENDENCY_BYTES)?;
+        let names = cargo_git_names(std::str::from_utf8(&content.bytes)?)?;
+        let mut upgrade = args.to_vec();
+        // cargo-edit's recursive update can confuse Git and registry packages with the same name.
+        let recursive = upgrade
+            .iter()
+            .position(|arg| arg == "--recursive")
+            .context("Missing recursive flag")?;
+        upgrade[recursive + 1] = "false".into();
+        for name in names.iter().filter(|name| name.as_str() != "bincode") {
+            upgrade.extend(["--exclude".into(), name.clone()]);
+        }
+        if let Some(failure) = run_cargo_command(executable, root, &upgrade, log, &unchanged)? {
+            return Ok(Some(failure));
+        }
+        writeln!(log, "Updating Cargo.lock with Cargo's full resolver")?;
+        return run_cargo_command(executable, root, &["update".into()], log, &unchanged);
+    }
+    run_cargo_command(executable, root, args, log, &unchanged)
+}
+
+fn run_cargo_command(
+    executable: &Path,
+    root: &Path,
+    args: &[String],
+    log: &mut File,
+    unchanged: impl Fn() -> Result<bool>,
+) -> Result<Option<(Status, String)>> {
     let mut can_retry = true;
     loop {
         crate::ctrlc::check()?;
@@ -569,6 +631,26 @@ mod tests {
             assert_eq!(result.is_none(), unchanged);
             assert_eq!(std::fs::read_to_string(temp.path().join("count"))?, attempts);
         }
+        Ok(())
+    }
+
+    #[test]
+    fn cargo_git_names_exclude_registry_packages_and_reject_invalid_names() -> Result<()> {
+        let lock = r#"
+            [[package]]
+            name = "anyhow"
+            version = "1.0.0"
+            source = "git+https://example.invalid/anyhow#012345"
+            [[package]]
+            name = "anyhow"
+            version = "1.0.0"
+            source = "registry+https://example.invalid/index"
+            [[package]]
+            name = "bincode"
+            version = "1.0.0"
+        "#;
+        assert_eq!(cargo_git_names(lock)?, BTreeSet::from(["anyhow".to_owned()]));
+        assert!(cargo_git_names("[[package]]\nname = '--bad'\nsource = 'git+example'").is_err());
         Ok(())
     }
 

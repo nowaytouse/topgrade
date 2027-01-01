@@ -188,6 +188,43 @@ fn legacy_fixture_parity() {
 }
 
 #[test]
+fn libgit2_repair_stops_for_pinned_or_broken_consumers() -> color_eyre::Result<()> {
+    use std::{fs, os::unix::fs::PermissionsExt};
+
+    let root = tempfile::tempdir()?;
+    let sync = Headsync {
+        brew: root.path().join("brew"),
+        state: root.path().to_owned(),
+        git_config_index: None,
+        rolling_z3_for_llvm: false,
+    };
+    fs::write(
+        &sync.brew,
+        r#"#!/bin/sh
+set -eu
+case "$1" in
+    uses) printf '%s\n' rust ;;
+    outdated)
+        if [ -e "$(dirname "$0")/current" ]; then
+            printf '%s\n' '{"formulae":[],"casks":[]}'
+        else
+            printf '%s\n' '{"formulae":[{"name":"rust","pinned":false,"current_version":"2","installed_versions":["1"]}],"casks":[]}'
+            exit 1
+        fi ;;
+    linkage) printf '%s\n' 'Broken dependencies:'; exit 1 ;;
+    *) exit 2 ;;
+esac
+"#,
+    )?;
+    fs::set_permissions(&sync.brew, fs::Permissions::from_mode(0o755))?;
+    let installed = vec!["libgit2".into(), "rust".into()];
+    assert!(sync.prepare_libgit2(&installed, &["rust".into()]).is_err());
+    fs::write(root.path().join("current"), "")?;
+    assert!(sync.prepare_libgit2(&installed, &[]).is_err());
+    Ok(())
+}
+
+#[test]
 fn protobuf_repair_is_scoped_to_the_installed_provider_and_consumer_names() -> color_eyre::Result<()> {
     use std::{fs, os::unix::fs::PermissionsExt};
     let root = tempfile::tempdir()?;
